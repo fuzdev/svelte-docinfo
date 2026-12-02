@@ -843,6 +843,10 @@ gro test      # run tests
 gro gen       # run code generators
 ```
 
+`gro check` and `gro gen` run on the Node gro here (`npm run check`,
+`node_modules/.bin/gro gen`): on gro, `extraction_data.gen.json.ts` and
+`dependency_graph.gen.json.ts` fail to load (`node:fs/promises`, `node:path`).
+
 `vite.config.ts` imports the plugin from source (`./src/lib/vite.ts`), not the
 `svelte-docinfo/vite.js` self-reference: Gro resolves the Vite config before building, so
 a `dist/` import breaks `gro check` on a fresh checkout. Restart the dev server to pick up
