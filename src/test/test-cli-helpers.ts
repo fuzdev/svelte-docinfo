@@ -127,6 +127,11 @@ export const runSubprocess = (
 			options.timeoutMs === undefined
 				? undefined
 				: setTimeout(() => proc.kill('SIGKILL'), options.timeoutMs);
+		// a spawn that fails emits `error` and no `close`, so the promise would never settle
+		proc.once('error', (error) => {
+			clearTimeout(deadline);
+			resolve({ code: null, stdout, stderr: stderr + String(error) });
+		});
 		proc.on('close', (code) => {
 			clearTimeout(deadline);
 			resolve({ code, stdout, stderr });

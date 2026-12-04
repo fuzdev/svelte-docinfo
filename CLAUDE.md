@@ -833,13 +833,15 @@ gated canonicals, and the ts side's `external/` maps to `node_modules/`. Rules a
 or one set with `gro task src/test/fixtures/ts/update.task.ts`.
 
 `examples.test.ts` runs the example scripts and needs `npm run build` and
-`npm run setup-examples` first.
+`npm run setup-examples` first. The `examples/api` scripts run in a temporary copy; the
+`examples/vite` build is opt-in with `SVELTE_DOCINFO_EXAMPLE_TESTS=1` (CI sets it).
 
 ## Development
 
 ```bash
 gro check     # typecheck, test, gen --check, format --check
-gro test      # run tests
+gro test      # run tests, skipping the examples/vite build
+SVELTE_DOCINFO_EXAMPLE_TESTS=1 node_modules/.bin/gro test # also run it (Node gro: npx)
 gro gen       # run code generators
 ```
 

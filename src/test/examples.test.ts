@@ -1,8 +1,9 @@
 /** Integration tests for the examples. */
 
-import { test, assert, describe, beforeAll } from 'vitest';
-import { readdir, readFile, rm } from 'node:fs/promises';
+import { test, assert, describe, beforeAll, afterAll } from 'vitest';
+import { cp, mkdtemp, readdir, readFile, rm, symlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 import { parseAnalyzeResult, type AnalyzeResultJson } from '#lib/analyze-core.ts';
@@ -32,6 +33,27 @@ const ensureExampleInstalled = (exampleDir: string, label: string): void => {
 };
 
 /**
+ * Copy an example to a temporary directory, its `node_modules` a symlink to the
+ * example's, so what the example writes lands outside the repo. The copy leaves
+ * out `dist/` and any `output-*.json`, so it starts with no outputs.
+ *
+ * @param exampleDir - the example to copy
+ * @returns the copy's path
+ */
+const copyExample = async (exampleDir: string): Promise<string> => {
+	const dir = await mkdtemp(join(tmpdir(), 'svelte-docinfo-example-'));
+	const skipped = [join(exampleDir, 'node_modules'), join(exampleDir, 'dist')];
+	await cp(exampleDir, dir, {
+		recursive: true,
+		filter: (src) =>
+			!skipped.some((s) => src === s || src.startsWith(s + '/')) &&
+			!/\/output-[^/]*\.json$/.test(src)
+	});
+	await symlink(join(exampleDir, 'node_modules'), join(dir, 'node_modules'));
+	return dir;
+};
+
+/**
  * Read an example output file and validate it against the documented
  * `AnalyzeResultJson` schema — catches accidental drift in what the
  * examples serialize (missing fields, wrong shapes). Returns the parsed
@@ -55,32 +77,32 @@ describe('examples/api', () => {
 		['analyze-session.js', 'output-session.json']
 	];
 
+	// The scripts run in a copy, which holds no stale output-*.json, so the
+	// equivalence test can't pass against old data when a script fails mid-run.
+	let apiDir: string;
 	beforeAll(async () => {
 		ensureBuilt();
 		ensureExampleInstalled(EXAMPLES_API_DIR, 'examples/api');
-		// Wipe any committed/leftover output-*.json so the equivalence test
-		// can't pass against stale data when an example script fails mid-run.
-		await Promise.all(
-			EXAMPLE_SCRIPTS.map(([, output]) => rm(join(EXAMPLES_API_DIR, output), { force: true }))
-		);
+		apiDir = await copyExample(EXAMPLES_API_DIR);
 	});
+	afterAll(() => rm(apiDir, { recursive: true, force: true }));
 
 	test.each(EXAMPLE_SCRIPTS)('%s', { timeout: 30000 }, async (script, output) => {
-		const result = await runScript(script, EXAMPLES_API_DIR);
+		const result = await runScript(script, apiDir);
 		assert.strictEqual(
 			result.code,
 			0,
 			`${script} should exit with code 0\nstderr: ${result.stderr}`
 		);
-		await validateOutput(join(EXAMPLES_API_DIR, output));
+		await validateOutput(join(apiDir, output));
 	});
 
 	test('all outputs are equivalent', { timeout: 30000 }, async () => {
-		const simple = await validateOutput(join(EXAMPLES_API_DIR, 'output-simple.json'));
-		const custom = await validateOutput(join(EXAMPLES_API_DIR, 'output-custom-discovery.json'));
-		const buildTool = await validateOutput(join(EXAMPLES_API_DIR, 'output-build-tool.json'));
-		const diagnostics = await validateOutput(join(EXAMPLES_API_DIR, 'output-diagnostics.json'));
-		const session = await validateOutput(join(EXAMPLES_API_DIR, 'output-session.json'));
+		const simple = await validateOutput(join(apiDir, 'output-simple.json'));
+		const custom = await validateOutput(join(apiDir, 'output-custom-discovery.json'));
+		const buildTool = await validateOutput(join(apiDir, 'output-build-tool.json'));
+		const diagnostics = await validateOutput(join(apiDir, 'output-diagnostics.json'));
+		const session = await validateOutput(join(apiDir, 'output-session.json'));
 
 		assert.deepStrictEqual(simple.modules, custom.modules);
 		assert.deepStrictEqual(custom.modules, buildTool.modules);
@@ -93,7 +115,7 @@ describe('examples/api', () => {
 		// utils.ts file should appear with path "utils.ts" — not "lib/utils.ts"
 		// (sveltekit default) or "src/utils.ts" (unstripped). This is the
 		// differentiator the example exists to demonstrate.
-		const result = await validateOutput(join(EXAMPLES_API_DIR, 'output-non-sveltekit.json'));
+		const result = await validateOutput(join(apiDir, 'output-non-sveltekit.json'));
 		const utils = result.modules.find((m) => m.path === 'utils.ts');
 		assert.ok(
 			utils,
@@ -115,7 +137,11 @@ describe('examples/cli', () => {
 	});
 });
 
-describe('examples/vite', () => {
+// `vite build` runs through npx and writes into the example (`dist/`,
+// `node_modules/.vite-temp/`), so the suite is opt-in; CI sets the variable.
+const RUN_VITE_EXAMPLE = !!process.env.SVELTE_DOCINFO_EXAMPLE_TESTS;
+
+describe.runIf(RUN_VITE_EXAMPLE)('examples/vite', () => {
 	beforeAll(() => {
 		ensureBuilt();
 		ensureExampleInstalled(EXAMPLES_VITE_DIR, 'examples/vite');
