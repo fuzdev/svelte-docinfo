@@ -41,7 +41,7 @@
     "svelte-docinfo": "dist/main.js"
   },
   "dependencies": {
-    "@fuzdev/fuz_schema": "^0.5.7 || ^0.6.0",
+    "@fuzdev/fuz_schema": "^0.5.7 || ^0.6.0 || ^0.7.0",
     "@jridgewell/trace-mapping": "^0.3.25",
     "commander": "^14.0.3",
     "picomatch": "^4.0.4",
@@ -62,10 +62,10 @@
     "@fuzdev/blake3-wasm": "^0.2.1",
     "@fuzdev/fuz_code": "^0.61.0",
     "@fuzdev/fuz_css": "^0.83.0",
-    "@fuzdev/fuz_ui": "^0.232.0",
-    "@fuzdev/fuz_util": "^0.84.0",
-    "@fuzdev/gro": "^0.240.0",
-    "@fuzdev/mdz": "^0.11.0",
+    "@fuzdev/fuz_ui": "^0.237.0",
+    "@fuzdev/fuz_util": "^0.86.0",
+    "@fuzdev/gro": "^0.241.0",
+    "@fuzdev/mdz": "^0.13.0",
     "@ryanatkn/eslint-config": "^0.13.2",
     "@sveltejs/acorn-typescript": "^1.0.9",
     "@sveltejs/adapter-static": "^4.0.1",
