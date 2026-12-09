@@ -1,5 +1,11 @@
 # svelte-docinfo
 
+## 0.20.1
+
+### Patch Changes
+
+- deps: accept `@fuzdev/fuz_schema` 0.7, beside 0.5.7 and up and 0.6, so a consumer on 0.7 installs one copy ([951a3b7](https://github.com/fuzdev/svelte-docinfo/commit/951a3b7))
+
 ## 0.20.0
 
 ### Minor Changes
