@@ -1,0 +1,1 @@
+export{t as component}from"../chunks/Bka12qlp.js";

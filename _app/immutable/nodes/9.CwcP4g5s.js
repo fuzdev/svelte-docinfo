@@ -1,0 +1,1 @@
+export{t as component}from"../chunks/F2Y5-GuS.js";
