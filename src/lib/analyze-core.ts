@@ -204,11 +204,9 @@ export interface AnalyzeResultJsonSchema extends s.Schema<
  * `virtual:svelte-docinfo`.
  */
 export const AnalyzeResultJson: AnalyzeResultJsonSchema = s.object(AnalyzeResultJsonEntries);
-export interface AnalyzeResultJson extends s.SchemaStrictObjectOutput<
-	typeof AnalyzeResultJsonEntries
-> {}
+export interface AnalyzeResultJson extends s.SchemaObjectOutput<typeof AnalyzeResultJsonEntries> {}
 /** The input `AnalyzeResultJson` parses, with any field it defaults optional. */
-export interface AnalyzeResultJsonInput extends s.SchemaStrictObjectInput<
+export interface AnalyzeResultJsonInput extends s.SchemaObjectInput<
 	typeof AnalyzeResultJsonEntries
 > {}
 

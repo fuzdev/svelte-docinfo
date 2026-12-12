@@ -189,8 +189,8 @@ test('emitted declarations typecheck for a consumer', { timeout: 120_000 }, () =
 			// schemas are typed by hand-written interfaces of their own)
 			if (declared[1] === `${name}Schema`) {
 				for (const [type, base] of [
-					[name, 'SchemaStrictObjectOutput'],
-					[`${name}Input`, 'SchemaStrictObjectInput']
+					[name, 'SchemaObjectOutput'],
+					[`${name}Input`, 'SchemaObjectInput']
 				]) {
 					assert.match(
 						text,

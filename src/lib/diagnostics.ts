@@ -77,7 +77,7 @@ import { parseWithSummary } from './schema.ts';
  * - `'error'` — analysis failed, declaration may be incomplete or missing data
  * - `'warning'` — partial success, something seems off but analysis continued
  */
-export const DiagnosticSeverity = s.one_of(['error', 'warning']);
+export const DiagnosticSeverity = s.literals(['error', 'warning']);
 export type DiagnosticSeverity = s.Infer<typeof DiagnosticSeverity>;
 
 // Kind
@@ -88,7 +88,7 @@ export type DiagnosticSeverity = s.Infer<typeof DiagnosticSeverity>;
  * Severity is a stable per-kind property: `transform_failed` and
  * `module_unreadable` are always `error`, every other kind always `warning`.
  */
-export const DiagnosticKind = s.one_of([
+export const DiagnosticKind = s.literals([
 	'type_extraction_failed',
 	'signature_analysis_failed',
 	'class_member_failed',
@@ -200,11 +200,11 @@ export interface TypeExtractionDiagnosticSchema extends s.Schema<
 export const TypeExtractionDiagnostic: TypeExtractionDiagnosticSchema = s.object(
 	TypeExtractionDiagnosticEntries
 );
-export interface TypeExtractionDiagnostic extends s.SchemaStrictObjectOutput<
+export interface TypeExtractionDiagnostic extends s.SchemaObjectOutput<
 	typeof TypeExtractionDiagnosticEntries
 > {}
 /** The input `TypeExtractionDiagnostic` parses, with any field it defaults optional. */
-export interface TypeExtractionDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface TypeExtractionDiagnosticInput extends s.SchemaObjectInput<
 	typeof TypeExtractionDiagnosticEntries
 > {}
 
@@ -226,11 +226,11 @@ export interface SignatureAnalysisDiagnosticSchema extends s.Schema<
 export const SignatureAnalysisDiagnostic: SignatureAnalysisDiagnosticSchema = s.object(
 	SignatureAnalysisDiagnosticEntries
 );
-export interface SignatureAnalysisDiagnostic extends s.SchemaStrictObjectOutput<
+export interface SignatureAnalysisDiagnostic extends s.SchemaObjectOutput<
 	typeof SignatureAnalysisDiagnosticEntries
 > {}
 /** The input `SignatureAnalysisDiagnostic` parses, with any field it defaults optional. */
-export interface SignatureAnalysisDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface SignatureAnalysisDiagnosticInput extends s.SchemaObjectInput<
 	typeof SignatureAnalysisDiagnosticEntries
 > {}
 
@@ -254,11 +254,11 @@ export interface ClassMemberDiagnosticSchema extends s.Schema<
 export const ClassMemberDiagnostic: ClassMemberDiagnosticSchema = s.object(
 	ClassMemberDiagnosticEntries
 );
-export interface ClassMemberDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ClassMemberDiagnostic extends s.SchemaObjectOutput<
 	typeof ClassMemberDiagnosticEntries
 > {}
 /** The input `ClassMemberDiagnostic` parses, with any field it defaults optional. */
-export interface ClassMemberDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ClassMemberDiagnosticInput extends s.SchemaObjectInput<
 	typeof ClassMemberDiagnosticEntries
 > {}
 
@@ -293,18 +293,18 @@ export interface SveltePropDiagnosticSchema extends s.Schema<
 export const SveltePropDiagnostic: SveltePropDiagnosticSchema = s.object(
 	SveltePropDiagnosticEntries
 );
-export interface SveltePropDiagnostic extends s.SchemaStrictObjectOutput<
+export interface SveltePropDiagnostic extends s.SchemaObjectOutput<
 	typeof SveltePropDiagnosticEntries
 > {}
 /** The input `SveltePropDiagnostic` parses, with any field it defaults optional. */
-export interface SveltePropDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface SveltePropDiagnosticInput extends s.SchemaObjectInput<
 	typeof SveltePropDiagnosticEntries
 > {}
 
 const ModuleSkippedDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('module_skipped'),
 	/** Reason the module was skipped. */
-	reason: s.one_of(['not_in_program', 'no_analyzer', 'requires_program'])
+	reason: s.literals(['not_in_program', 'no_analyzer', 'requires_program'])
 });
 /** @nodocs */
 export interface ModuleSkippedDiagnosticSchema extends s.Schema<
@@ -330,11 +330,11 @@ export interface ModuleSkippedDiagnosticSchema extends s.Schema<
 export const ModuleSkippedDiagnostic: ModuleSkippedDiagnosticSchema = s.object(
 	ModuleSkippedDiagnosticEntries
 );
-export interface ModuleSkippedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ModuleSkippedDiagnostic extends s.SchemaObjectOutput<
 	typeof ModuleSkippedDiagnosticEntries
 > {}
 /** The input `ModuleSkippedDiagnostic` parses, with any field it defaults optional. */
-export interface ModuleSkippedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ModuleSkippedDiagnosticInput extends s.SchemaObjectInput<
 	typeof ModuleSkippedDiagnosticEntries
 > {}
 
@@ -359,11 +359,11 @@ export interface ModuleUnreadableDiagnosticSchema extends s.Schema<
 export const ModuleUnreadableDiagnostic: ModuleUnreadableDiagnosticSchema = s.object(
 	ModuleUnreadableDiagnosticEntries
 );
-export interface ModuleUnreadableDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ModuleUnreadableDiagnostic extends s.SchemaObjectOutput<
 	typeof ModuleUnreadableDiagnosticEntries
 > {}
 /** The input `ModuleUnreadableDiagnostic` parses, with any field it defaults optional. */
-export interface ModuleUnreadableDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ModuleUnreadableDiagnosticInput extends s.SchemaObjectInput<
 	typeof ModuleUnreadableDiagnosticEntries
 > {}
 
@@ -384,18 +384,18 @@ export interface ImportParseDiagnosticSchema extends s.Schema<
 export const ImportParseDiagnostic: ImportParseDiagnosticSchema = s.object(
 	ImportParseDiagnosticEntries
 );
-export interface ImportParseDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ImportParseDiagnostic extends s.SchemaObjectOutput<
 	typeof ImportParseDiagnosticEntries
 > {}
 /** The input `ImportParseDiagnostic` parses, with any field it defaults optional. */
-export interface ImportParseDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ImportParseDiagnosticInput extends s.SchemaObjectInput<
 	typeof ImportParseDiagnosticEntries
 > {}
 
 const DuplicateCommentDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('duplicate_comment'),
 	/** Which comment type is duplicated. */
-	commentType: s.one_of(['module_comment', 'doc_comment'])
+	commentType: s.literals(['module_comment', 'doc_comment'])
 });
 /** @nodocs */
 export interface DuplicateCommentDiagnosticSchema extends s.Schema<
@@ -411,11 +411,11 @@ export interface DuplicateCommentDiagnosticSchema extends s.Schema<
 export const DuplicateCommentDiagnostic: DuplicateCommentDiagnosticSchema = s.object(
 	DuplicateCommentDiagnosticEntries
 );
-export interface DuplicateCommentDiagnostic extends s.SchemaStrictObjectOutput<
+export interface DuplicateCommentDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateCommentDiagnosticEntries
 > {}
 /** The input `DuplicateCommentDiagnostic` parses, with any field it defaults optional. */
-export interface DuplicateCommentDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface DuplicateCommentDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateCommentDiagnosticEntries
 > {}
 
@@ -442,11 +442,11 @@ export interface ComponentCommentMismatchDiagnosticSchema extends s.Schema<
  */
 export const ComponentCommentMismatchDiagnostic: ComponentCommentMismatchDiagnosticSchema =
 	s.object(ComponentCommentMismatchDiagnosticEntries);
-export interface ComponentCommentMismatchDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ComponentCommentMismatchDiagnostic extends s.SchemaObjectOutput<
 	typeof ComponentCommentMismatchDiagnosticEntries
 > {}
 /** The input `ComponentCommentMismatchDiagnostic` parses, with any field it defaults optional. */
-export interface ComponentCommentMismatchDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ComponentCommentMismatchDiagnosticInput extends s.SchemaObjectInput<
 	typeof ComponentCommentMismatchDiagnosticEntries
 > {}
 
@@ -457,7 +457,7 @@ const MisplacedTagDiagnosticEntries = diagnosticEntries({
 	 * A synonym reports its canonical name: `@return` as `'returns'`,
 	 * `@defaultValue` as `'default'`.
 	 */
-	tagName: s.one_of([
+	tagName: s.literals([
 		'example',
 		'deprecated',
 		'internal',
@@ -515,11 +515,11 @@ export interface MisplacedTagDiagnosticSchema extends s.Schema<
 export const MisplacedTagDiagnostic: MisplacedTagDiagnosticSchema = s.object(
 	MisplacedTagDiagnosticEntries
 );
-export interface MisplacedTagDiagnostic extends s.SchemaStrictObjectOutput<
+export interface MisplacedTagDiagnostic extends s.SchemaObjectOutput<
 	typeof MisplacedTagDiagnosticEntries
 > {}
 /** The input `MisplacedTagDiagnostic` parses, with any field it defaults optional. */
-export interface MisplacedTagDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface MisplacedTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof MisplacedTagDiagnosticEntries
 > {}
 
@@ -553,11 +553,11 @@ export interface ImplementationDocHiddenDiagnosticSchema extends s.Schema<
 export const ImplementationDocHiddenDiagnostic: ImplementationDocHiddenDiagnosticSchema = s.object(
 	ImplementationDocHiddenDiagnosticEntries
 );
-export interface ImplementationDocHiddenDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ImplementationDocHiddenDiagnostic extends s.SchemaObjectOutput<
 	typeof ImplementationDocHiddenDiagnosticEntries
 > {}
 /** The input `ImplementationDocHiddenDiagnostic` parses, with any field it defaults optional. */
-export interface ImplementationDocHiddenDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ImplementationDocHiddenDiagnosticInput extends s.SchemaObjectInput<
 	typeof ImplementationDocHiddenDiagnosticEntries
 > {}
 
@@ -584,11 +584,11 @@ export interface UnknownParamDiagnosticSchema extends s.Schema<
 export const UnknownParamDiagnostic: UnknownParamDiagnosticSchema = s.object(
 	UnknownParamDiagnosticEntries
 );
-export interface UnknownParamDiagnostic extends s.SchemaStrictObjectOutput<
+export interface UnknownParamDiagnostic extends s.SchemaObjectOutput<
 	typeof UnknownParamDiagnosticEntries
 > {}
 /** The input `UnknownParamDiagnostic` parses, with any field it defaults optional. */
-export interface UnknownParamDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface UnknownParamDiagnosticInput extends s.SchemaObjectInput<
 	typeof UnknownParamDiagnosticEntries
 > {}
 
@@ -623,18 +623,18 @@ export interface UnknownCsspropDiagnosticSchema extends s.Schema<
 export const UnknownCsspropDiagnostic: UnknownCsspropDiagnosticSchema = s.object(
 	UnknownCsspropDiagnosticEntries
 );
-export interface UnknownCsspropDiagnostic extends s.SchemaStrictObjectOutput<
+export interface UnknownCsspropDiagnostic extends s.SchemaObjectOutput<
 	typeof UnknownCsspropDiagnosticEntries
 > {}
 /** The input `UnknownCsspropDiagnostic` parses, with any field it defaults optional. */
-export interface UnknownCsspropDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface UnknownCsspropDiagnosticInput extends s.SchemaObjectInput<
 	typeof UnknownCsspropDiagnosticEntries
 > {}
 
 const MalformedTagDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('malformed_tag'),
 	/** The tag name without the `@` prefix; a synonym reports its canonical name. */
-	tagName: s.one_of(['cssprop']),
+	tagName: s.literals(['cssprop']),
 	/** Name of the declaration whose doc comment carries the tag. */
 	declarationName: s.string
 });
@@ -660,18 +660,18 @@ export interface MalformedTagDiagnosticSchema extends s.Schema<
 export const MalformedTagDiagnostic: MalformedTagDiagnosticSchema = s.object(
 	MalformedTagDiagnosticEntries
 );
-export interface MalformedTagDiagnostic extends s.SchemaStrictObjectOutput<
+export interface MalformedTagDiagnostic extends s.SchemaObjectOutput<
 	typeof MalformedTagDiagnosticEntries
 > {}
 /** The input `MalformedTagDiagnostic` parses, with any field it defaults optional. */
-export interface MalformedTagDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface MalformedTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof MalformedTagDiagnosticEntries
 > {}
 
 const DuplicateTagDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('duplicate_tag'),
 	/** The tag name without the `@` prefix; a synonym reports its canonical name. */
-	tagName: s.one_of(['cssprop']),
+	tagName: s.literals(['cssprop']),
 	/** Name of the declaration whose doc comment carries the tags. */
 	declarationName: s.string,
 	/** The repeated key: the custom property's name for `@cssprop`, `--` included. */
@@ -698,11 +698,11 @@ export interface DuplicateTagDiagnosticSchema extends s.Schema<
 export const DuplicateTagDiagnostic: DuplicateTagDiagnosticSchema = s.object(
 	DuplicateTagDiagnosticEntries
 );
-export interface DuplicateTagDiagnostic extends s.SchemaStrictObjectOutput<
+export interface DuplicateTagDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateTagDiagnosticEntries
 > {}
 /** The input `DuplicateTagDiagnostic` parses, with any field it defaults optional. */
-export interface DuplicateTagDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface DuplicateTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateTagDiagnosticEntries
 > {}
 
@@ -742,11 +742,11 @@ export interface CsspropDefaultMismatchDiagnosticSchema extends s.Schema<
 export const CsspropDefaultMismatchDiagnostic: CsspropDefaultMismatchDiagnosticSchema = s.object(
 	CsspropDefaultMismatchDiagnosticEntries
 );
-export interface CsspropDefaultMismatchDiagnostic extends s.SchemaStrictObjectOutput<
+export interface CsspropDefaultMismatchDiagnostic extends s.SchemaObjectOutput<
 	typeof CsspropDefaultMismatchDiagnosticEntries
 > {}
 /** The input `CsspropDefaultMismatchDiagnostic` parses, with any field it defaults optional. */
-export interface CsspropDefaultMismatchDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface CsspropDefaultMismatchDiagnosticInput extends s.SchemaObjectInput<
 	typeof CsspropDefaultMismatchDiagnosticEntries
 > {}
 
@@ -783,11 +783,11 @@ export interface DuplicateDeclarationDiagnosticSchema extends s.Schema<
 export const DuplicateDeclarationDiagnostic: DuplicateDeclarationDiagnosticSchema = s.object(
 	DuplicateDeclarationDiagnosticEntries
 );
-export interface DuplicateDeclarationDiagnostic extends s.SchemaStrictObjectOutput<
+export interface DuplicateDeclarationDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateDeclarationDiagnosticEntries
 > {}
 /** The input `DuplicateDeclarationDiagnostic` parses, with any field it defaults optional. */
-export interface DuplicateDeclarationDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface DuplicateDeclarationDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateDeclarationDiagnosticEntries
 > {}
 
@@ -818,11 +818,11 @@ export interface SourceMapFailedDiagnosticSchema extends s.Schema<
 export const SourceMapFailedDiagnostic: SourceMapFailedDiagnosticSchema = s.object(
 	SourceMapFailedDiagnosticEntries
 );
-export interface SourceMapFailedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface SourceMapFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof SourceMapFailedDiagnosticEntries
 > {}
 /** The input `SourceMapFailedDiagnostic` parses, with any field it defaults optional. */
-export interface SourceMapFailedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface SourceMapFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof SourceMapFailedDiagnosticEntries
 > {}
 
@@ -846,11 +846,11 @@ export interface TransformFailedDiagnosticSchema extends s.Schema<
 export const TransformFailedDiagnostic: TransformFailedDiagnosticSchema = s.object(
 	TransformFailedDiagnosticEntries
 );
-export interface TransformFailedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface TransformFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof TransformFailedDiagnosticEntries
 > {}
 /** The input `TransformFailedDiagnostic` parses, with any field it defaults optional. */
-export interface TransformFailedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface TransformFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof TransformFailedDiagnosticEntries
 > {}
 
@@ -882,11 +882,11 @@ export interface ResolverFailedDiagnosticSchema extends s.Schema<
 export const ResolverFailedDiagnostic: ResolverFailedDiagnosticSchema = s.object(
 	ResolverFailedDiagnosticEntries
 );
-export interface ResolverFailedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface ResolverFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof ResolverFailedDiagnosticEntries
 > {}
 /** The input `ResolverFailedDiagnostic` parses, with any field it defaults optional. */
-export interface ResolverFailedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface ResolverFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof ResolverFailedDiagnosticEntries
 > {}
 
@@ -921,11 +921,11 @@ export interface AliasLostDiagnosticSchema extends s.Schema<
  * Always `warning`, query-time category (recomputed each `query()`).
  */
 export const AliasLostDiagnostic: AliasLostDiagnosticSchema = s.object(AliasLostDiagnosticEntries);
-export interface AliasLostDiagnostic extends s.SchemaStrictObjectOutput<
+export interface AliasLostDiagnostic extends s.SchemaObjectOutput<
 	typeof AliasLostDiagnosticEntries
 > {}
 /** The input `AliasLostDiagnostic` parses, with any field it defaults optional. */
-export interface AliasLostDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface AliasLostDiagnosticInput extends s.SchemaObjectInput<
 	typeof AliasLostDiagnosticEntries
 > {}
 
@@ -959,11 +959,11 @@ export interface CommonjsUnsupportedDiagnosticSchema extends s.Schema<
 export const CommonjsUnsupportedDiagnostic: CommonjsUnsupportedDiagnosticSchema = s.object(
 	CommonjsUnsupportedDiagnosticEntries
 );
-export interface CommonjsUnsupportedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface CommonjsUnsupportedDiagnostic extends s.SchemaObjectOutput<
 	typeof CommonjsUnsupportedDiagnosticEntries
 > {}
 /** The input `CommonjsUnsupportedDiagnostic` parses, with any field it defaults optional. */
-export interface CommonjsUnsupportedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface CommonjsUnsupportedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CommonjsUnsupportedDiagnosticEntries
 > {}
 
@@ -990,11 +990,11 @@ export interface CssParseFailedDiagnosticSchema extends s.Schema<
 export const CssParseFailedDiagnostic: CssParseFailedDiagnosticSchema = s.object(
 	CssParseFailedDiagnosticEntries
 );
-export interface CssParseFailedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface CssParseFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof CssParseFailedDiagnosticEntries
 > {}
 /** The input `CssParseFailedDiagnostic` parses, with any field it defaults optional. */
-export interface CssParseFailedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface CssParseFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CssParseFailedDiagnosticEntries
 > {}
 
@@ -1023,11 +1023,11 @@ export interface CssLangUnsupportedDiagnosticSchema extends s.Schema<
 export const CssLangUnsupportedDiagnostic: CssLangUnsupportedDiagnosticSchema = s.object(
 	CssLangUnsupportedDiagnosticEntries
 );
-export interface CssLangUnsupportedDiagnostic extends s.SchemaStrictObjectOutput<
+export interface CssLangUnsupportedDiagnostic extends s.SchemaObjectOutput<
 	typeof CssLangUnsupportedDiagnosticEntries
 > {}
 /** The input `CssLangUnsupportedDiagnostic` parses, with any field it defaults optional. */
-export interface CssLangUnsupportedDiagnosticInput extends s.SchemaStrictObjectInput<
+export interface CssLangUnsupportedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CssLangUnsupportedDiagnosticEntries
 > {}
 
@@ -1037,7 +1037,7 @@ export interface CssLangUnsupportedDiagnosticInput extends s.SchemaStrictObjectI
  * `resolver_failed`; discovery-time: `module_unreadable`; every other kind is
  * query-time.
  */
-export const Diagnostic = s.variant('kind', [
+export const Diagnostic = s.tagged_union('kind', [
 	TypeExtractionDiagnostic,
 	SignatureAnalysisDiagnostic,
 	ClassMemberDiagnostic,

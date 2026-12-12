@@ -45,7 +45,7 @@ const TsdocParsedCommentJson = s.object({
 	cssPropertyProblems: s.optional(
 		s.array(
 			s.object({
-				kind: s.one_of(['malformed', 'duplicate']),
+				kind: s.literals(['malformed', 'duplicate']),
 				text: s.string,
 				name: s.optional(s.string)
 			})

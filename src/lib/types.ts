@@ -26,14 +26,14 @@
  *
  * ## Discriminated union
  *
- * `DeclarationJson` is an `s.variant` on `kind` over these variants:
+ * `DeclarationJson` is an `s.tagged_union` on `kind` over these variants:
  * `FunctionDeclarationJson`, `ClassDeclarationJson`, `InterfaceDeclarationJson`,
  * `TypeDeclarationJson`, `VariableDeclarationJson`, `EnumDeclarationJson`,
  * `ComponentDeclarationJson`, `SnippetDeclarationJson`, `NamespaceDeclarationJson`.
  * Each variant has only the fields relevant to that kind, enforced by
  * `s.object`. Use `isKind` (in `declaration-helpers.ts`) to narrow.
  *
- * `MemberJson` is similarly an `s.variant` on `kind`, over
+ * `MemberJson` is similarly an `s.tagged_union` on `kind`, over
  * `FunctionMemberJson`, `VariableMemberJson`, `ConstructorMemberJson`.
  * Each variant has only the fields relevant to that member kind.
  *
@@ -60,7 +60,7 @@ import { parseWithSummary } from './schema.ts';
  * (nested in classes, interfaces, or types with construct signatures), never as
  * top-level module exports.
  */
-export const DeclarationKind = s.one_of([
+export const DeclarationKind = s.literals([
 	'type',
 	'function',
 	'variable',
@@ -80,7 +80,7 @@ export type DeclarationKind = s.Infer<typeof DeclarationKind>;
  * Private members (including `#field` syntax) are filtered out during analysis.
  * Protected members are included as part of the extension API.
  */
-export const DeclarationModifier = s.one_of([
+export const DeclarationModifier = s.literals([
 	'public',
 	'protected',
 	'readonly',
@@ -114,7 +114,7 @@ export type DeclarationModifier = s.Infer<typeof DeclarationModifier>;
  * documentation pipelines can capture any rune-shaped declaration their
  * conventions choose to expose.
  */
-export const Reactivity = s.one_of(['$state', '$state.raw', '$derived', '$derived.by']);
+export const Reactivity = s.literals(['$state', '$state.raw', '$derived', '$derived.by']);
 export type Reactivity = s.Infer<typeof Reactivity>;
 
 // Each exported object schema is named through interfaces so the emitted
@@ -128,9 +128,9 @@ export type Reactivity = s.Infer<typeof Reactivity>;
 // `dist-types.test.ts` guards it. `FooSchema` extends `s.Schema` over `Foo`
 // and `FooInput`, not `s.ObjectSchema<typeof FooEntries>`, whose output is the
 // computed type: a schema holding it, like `ModuleJson.declarations`, would
-// print that structurally in place of the name. A variant over such options
+// print that structurally in place of the name. A tagged union over such options
 // needs no annotation: fuz_schema types it
-// `s.VariantSchema<'kind', readonly [FooSchema, …]>`, each option by name.
+// `s.TaggedUnionSchema<'kind', readonly [FooSchema, …]>`, each option by name.
 
 /** A 1-based source line: a positive integer. */
 const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
@@ -425,7 +425,7 @@ export interface TupleElementJson {
 
 // the recursive positions go through `s.lazy`, whose getter runs on first
 // use, after both consts below are initialized
-export const TypeJson: s.Schema<TypeJson> = s.variant('kind', [
+export const TypeJson: s.Schema<TypeJson> = s.tagged_union('kind', [
 	s.object({ kind: s.literal('intrinsic'), text: s.string }),
 	s.object({
 		kind: s.literal('literal'),
@@ -476,7 +476,7 @@ export const TupleElementJson: s.Schema<TupleElementJson> = s.object({
  * A modifier keyword written on a type parameter: `const` (`<const T>`), or
  * the variance annotations `in` and `out` (`interface A<in out T>`).
  */
-export const GenericParamModifier = s.one_of(['const', 'in', 'out']);
+export const GenericParamModifier = s.literals(['const', 'in', 'out']);
 export type GenericParamModifier = s.Infer<typeof GenericParamModifier>;
 
 const GenericParamJsonEntries = {
@@ -520,11 +520,9 @@ export interface GenericParamJsonSchema extends s.Schema<
  * that declare generic type parameters.
  */
 export const GenericParamJson: GenericParamJsonSchema = s.object(GenericParamJsonEntries);
-export interface GenericParamJson extends s.SchemaStrictObjectOutput<
-	typeof GenericParamJsonEntries
-> {}
+export interface GenericParamJson extends s.SchemaObjectOutput<typeof GenericParamJsonEntries> {}
 /** The input `GenericParamJson` parses, with any field it defaults optional. */
-export interface GenericParamJsonInput extends s.SchemaStrictObjectInput<
+export interface GenericParamJsonInput extends s.SchemaObjectInput<
 	typeof GenericParamJsonEntries
 > {}
 
@@ -632,11 +630,9 @@ export interface ParameterJsonSchema extends s.Schema<
  * of its own.
  */
 export const ParameterJson: ParameterJsonSchema = s.object(ParameterJsonEntries);
-export interface ParameterJson extends s.SchemaStrictObjectOutput<typeof ParameterJsonEntries> {}
+export interface ParameterJson extends s.SchemaObjectOutput<typeof ParameterJsonEntries> {}
 /** The input `ParameterJson` parses, with any field it defaults optional. */
-export interface ParameterJsonInput extends s.SchemaStrictObjectInput<
-	typeof ParameterJsonEntries
-> {}
+export interface ParameterJsonInput extends s.SchemaObjectInput<typeof ParameterJsonEntries> {}
 
 const ThrowsJsonEntries = {
 	/** The thrown type as written: a braced type's text, or an unbraced tag's leading word. */
@@ -655,9 +651,9 @@ export interface ThrowsJsonSchema extends s.Schema<
 > {}
 /** One `@throws` tag: the thrown type, when the tag names one, and its description. */
 export const ThrowsJson: ThrowsJsonSchema = s.object(ThrowsJsonEntries);
-export interface ThrowsJson extends s.SchemaStrictObjectOutput<typeof ThrowsJsonEntries> {}
+export interface ThrowsJson extends s.SchemaObjectOutput<typeof ThrowsJsonEntries> {}
 /** The input `ThrowsJson` parses, with any field it defaults optional. */
-export interface ThrowsJsonInput extends s.SchemaStrictObjectInput<typeof ThrowsJsonEntries> {}
+export interface ThrowsJsonInput extends s.SchemaObjectInput<typeof ThrowsJsonEntries> {}
 
 const ReturnPredicateJsonEntries = {
 	/** The parameter the predicate narrows, or `this` for a `this is A` predicate. */
@@ -684,11 +680,11 @@ export interface ReturnPredicateJsonSchema extends s.Schema<
  * `parameterName`, then ` is ` and `type` when there is one.
  */
 export const ReturnPredicateJson: ReturnPredicateJsonSchema = s.object(ReturnPredicateJsonEntries);
-export interface ReturnPredicateJson extends s.SchemaStrictObjectOutput<
+export interface ReturnPredicateJson extends s.SchemaObjectOutput<
 	typeof ReturnPredicateJsonEntries
 > {}
 /** The input `ReturnPredicateJson` parses, with any field it defaults optional. */
-export interface ReturnPredicateJsonInput extends s.SchemaStrictObjectInput<
+export interface ReturnPredicateJsonInput extends s.SchemaObjectInput<
 	typeof ReturnPredicateJsonEntries
 > {}
 
@@ -851,11 +847,9 @@ export interface ComponentPropJsonSchema extends s.Schema<
  * `export let` prop).
  */
 export const ComponentPropJson: ComponentPropJsonSchema = s.object(ComponentPropJsonEntries);
-export interface ComponentPropJson extends s.SchemaStrictObjectOutput<
-	typeof ComponentPropJsonEntries
-> {}
+export interface ComponentPropJson extends s.SchemaObjectOutput<typeof ComponentPropJsonEntries> {}
 /** The input `ComponentPropJson` parses, with any field it defaults optional. */
-export interface ComponentPropJsonInput extends s.SchemaStrictObjectInput<
+export interface ComponentPropJsonInput extends s.SchemaObjectInput<
 	typeof ComponentPropJsonEntries
 > {}
 
@@ -928,11 +922,11 @@ export interface ComponentCssPropertyJsonSchema extends s.Schema<
 export const ComponentCssPropertyJson: ComponentCssPropertyJsonSchema = s.object(
 	ComponentCssPropertyJsonEntries
 );
-export interface ComponentCssPropertyJson extends s.SchemaStrictObjectOutput<
+export interface ComponentCssPropertyJson extends s.SchemaObjectOutput<
 	typeof ComponentCssPropertyJsonEntries
 > {}
 /** The input `ComponentCssPropertyJson` parses, with any field it defaults optional. */
-export interface ComponentCssPropertyJsonInput extends s.SchemaStrictObjectInput<
+export interface ComponentCssPropertyJsonInput extends s.SchemaObjectInput<
 	typeof ComponentCssPropertyJsonEntries
 > {}
 
@@ -967,9 +961,9 @@ export interface OverloadJsonSchema extends s.Schema<
  * is captured here. The implementation signature is excluded.
  */
 export const OverloadJson: OverloadJsonSchema = s.object(OverloadJsonEntries);
-export interface OverloadJson extends s.SchemaStrictObjectOutput<typeof OverloadJsonEntries> {}
+export interface OverloadJson extends s.SchemaObjectOutput<typeof OverloadJsonEntries> {}
 /** The input `OverloadJson` parses, with any field it defaults optional. */
-export interface OverloadJsonInput extends s.SchemaStrictObjectInput<typeof OverloadJsonEntries> {}
+export interface OverloadJsonInput extends s.SchemaObjectInput<typeof OverloadJsonEntries> {}
 
 /**
  * The subset of declaration kinds that appear as nested members in classes, interfaces, and types.
@@ -980,7 +974,7 @@ export interface OverloadJsonInput extends s.SchemaStrictObjectInput<typeof Over
  *
  * Every other `DeclarationKind` is top-level only; nesting is exactly one level deep.
  */
-export const MemberKind = s.one_of(['function', 'variable', 'constructor']);
+export const MemberKind = s.literals(['function', 'variable', 'constructor']);
 export type MemberKind = s.Infer<typeof MemberKind>;
 
 /**
@@ -1115,11 +1109,11 @@ export interface FunctionMemberJsonSchema extends s.Schema<
  * `'(call)'`.
  */
 export const FunctionMemberJson: FunctionMemberJsonSchema = s.object(FunctionMemberJsonEntries);
-export interface FunctionMemberJson extends s.SchemaStrictObjectOutput<
+export interface FunctionMemberJson extends s.SchemaObjectOutput<
 	typeof FunctionMemberJsonEntries
 > {}
 /** The input `FunctionMemberJson` parses, with any field it defaults optional. */
-export interface FunctionMemberJsonInput extends s.SchemaStrictObjectInput<
+export interface FunctionMemberJsonInput extends s.SchemaObjectInput<
 	typeof FunctionMemberJsonEntries
 > {}
 
@@ -1161,11 +1155,11 @@ export interface VariableMemberJsonSchema extends s.Schema<
  * Always `false` for index signatures and enum values.
  */
 export const VariableMemberJson: VariableMemberJsonSchema = s.object(VariableMemberJsonEntries);
-export interface VariableMemberJson extends s.SchemaStrictObjectOutput<
+export interface VariableMemberJson extends s.SchemaObjectOutput<
 	typeof VariableMemberJsonEntries
 > {}
 /** The input `VariableMemberJson` parses, with any field it defaults optional. */
-export interface VariableMemberJsonInput extends s.SchemaStrictObjectInput<
+export interface VariableMemberJsonInput extends s.SchemaObjectInput<
 	typeof VariableMemberJsonEntries
 > {}
 
@@ -1198,11 +1192,11 @@ export interface ConstructorMemberJsonSchema extends s.Schema<
 export const ConstructorMemberJson: ConstructorMemberJsonSchema = s.object(
 	ConstructorMemberJsonEntries
 );
-export interface ConstructorMemberJson extends s.SchemaStrictObjectOutput<
+export interface ConstructorMemberJson extends s.SchemaObjectOutput<
 	typeof ConstructorMemberJsonEntries
 > {}
 /** The input `ConstructorMemberJson` parses, with any field it defaults optional. */
-export interface ConstructorMemberJsonInput extends s.SchemaStrictObjectInput<
+export interface ConstructorMemberJsonInput extends s.SchemaObjectInput<
 	typeof ConstructorMemberJsonEntries
 > {}
 
@@ -1218,7 +1212,7 @@ export interface ConstructorMemberJsonInput extends s.SchemaStrictObjectInput<
  *
  * Nesting is exactly one level deep — members never contain their own members.
  */
-export const MemberJson = s.variant('kind', [
+export const MemberJson = s.tagged_union('kind', [
 	FunctionMemberJson,
 	VariableMemberJson,
 	ConstructorMemberJson
@@ -1301,11 +1295,11 @@ export interface FunctionDeclarationJsonSchema extends s.Schema<
 export const FunctionDeclarationJson: FunctionDeclarationJsonSchema = s.object(
 	FunctionDeclarationJsonEntries
 );
-export interface FunctionDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface FunctionDeclarationJson extends s.SchemaObjectOutput<
 	typeof FunctionDeclarationJsonEntries
 > {}
 /** The input `FunctionDeclarationJson` parses, with any field it defaults optional. */
-export interface FunctionDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface FunctionDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof FunctionDeclarationJsonEntries
 > {}
 
@@ -1376,11 +1370,11 @@ export interface ClassDeclarationJsonSchema extends s.Schema<
 export const ClassDeclarationJson: ClassDeclarationJsonSchema = s.object(
 	ClassDeclarationJsonEntries
 );
-export interface ClassDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface ClassDeclarationJson extends s.SchemaObjectOutput<
 	typeof ClassDeclarationJsonEntries
 > {}
 /** The input `ClassDeclarationJson` parses, with any field it defaults optional. */
-export interface ClassDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface ClassDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof ClassDeclarationJsonEntries
 > {}
 
@@ -1486,11 +1480,11 @@ export interface InterfaceDeclarationJsonSchema extends s.Schema<
 export const InterfaceDeclarationJson: InterfaceDeclarationJsonSchema = s.object(
 	InterfaceDeclarationJsonEntries
 );
-export interface InterfaceDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface InterfaceDeclarationJson extends s.SchemaObjectOutput<
 	typeof InterfaceDeclarationJsonEntries
 > {}
 /** The input `InterfaceDeclarationJson` parses, with any field it defaults optional. */
-export interface InterfaceDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface InterfaceDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof InterfaceDeclarationJsonEntries
 > {}
 
@@ -1570,11 +1564,11 @@ export interface TypeDeclarationJsonSchema extends s.Schema<
 > {}
 /** A type alias declaration. Has `members`, `externalTypes`. */
 export const TypeDeclarationJson: TypeDeclarationJsonSchema = s.object(TypeDeclarationJsonEntries);
-export interface TypeDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface TypeDeclarationJson extends s.SchemaObjectOutput<
 	typeof TypeDeclarationJsonEntries
 > {}
 /** The input `TypeDeclarationJson` parses, with any field it defaults optional. */
-export interface TypeDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface TypeDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof TypeDeclarationJsonEntries
 > {}
 
@@ -1608,11 +1602,11 @@ export interface VariableDeclarationJsonSchema extends s.Schema<
 export const VariableDeclarationJson: VariableDeclarationJsonSchema = s.object(
 	VariableDeclarationJsonEntries
 );
-export interface VariableDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface VariableDeclarationJson extends s.SchemaObjectOutput<
 	typeof VariableDeclarationJsonEntries
 > {}
 /** The input `VariableDeclarationJson` parses, with any field it defaults optional. */
-export interface VariableDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface VariableDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof VariableDeclarationJsonEntries
 > {}
 
@@ -1632,11 +1626,11 @@ export interface EnumDeclarationJsonSchema extends s.Schema<
 > {}
 /** An enum declaration. Has `members` for enum values. */
 export const EnumDeclarationJson: EnumDeclarationJsonSchema = s.object(EnumDeclarationJsonEntries);
-export interface EnumDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface EnumDeclarationJson extends s.SchemaObjectOutput<
 	typeof EnumDeclarationJsonEntries
 > {}
 /** The input `EnumDeclarationJson` parses, with any field it defaults optional. */
-export interface EnumDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface EnumDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof EnumDeclarationJsonEntries
 > {}
 
@@ -1745,7 +1739,7 @@ const ComponentDeclarationJsonEntries = {
 	 */
 	cssCustomProperties: s.with_default_fn(s.array(ComponentCssPropertyJson), () => []),
 	/** Script language. `undefined` means TypeScript (default), `'js'` for JS-only components. */
-	lang: s.optional(s.one_of(['js']))
+	lang: s.optional(s.literals(['js']))
 };
 /** @nodocs */
 export interface ComponentDeclarationJsonSchema extends s.Schema<
@@ -1761,11 +1755,11 @@ export interface ComponentDeclarationJsonSchema extends s.Schema<
 export const ComponentDeclarationJson: ComponentDeclarationJsonSchema = s.object(
 	ComponentDeclarationJsonEntries
 );
-export interface ComponentDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface ComponentDeclarationJson extends s.SchemaObjectOutput<
 	typeof ComponentDeclarationJsonEntries
 > {}
 /** The input `ComponentDeclarationJson` parses, with any field it defaults optional. */
-export interface ComponentDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface ComponentDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof ComponentDeclarationJsonEntries
 > {}
 
@@ -1787,11 +1781,11 @@ export interface SnippetDeclarationJsonSchema extends s.Schema<
 export const SnippetDeclarationJson: SnippetDeclarationJsonSchema = s.object(
 	SnippetDeclarationJsonEntries
 );
-export interface SnippetDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface SnippetDeclarationJson extends s.SchemaObjectOutput<
 	typeof SnippetDeclarationJsonEntries
 > {}
 /** The input `SnippetDeclarationJson` parses, with any field it defaults optional. */
-export interface SnippetDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface SnippetDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof SnippetDeclarationJsonEntries
 > {}
 
@@ -1824,11 +1818,11 @@ export interface NamespaceDeclarationJsonSchema extends s.Schema<
 export const NamespaceDeclarationJson: NamespaceDeclarationJsonSchema = s.object(
 	NamespaceDeclarationJsonEntries
 );
-export interface NamespaceDeclarationJson extends s.SchemaStrictObjectOutput<
+export interface NamespaceDeclarationJson extends s.SchemaObjectOutput<
 	typeof NamespaceDeclarationJsonEntries
 > {}
 /** The input `NamespaceDeclarationJson` parses, with any field it defaults optional. */
-export interface NamespaceDeclarationJsonInput extends s.SchemaStrictObjectInput<
+export interface NamespaceDeclarationJsonInput extends s.SchemaObjectInput<
 	typeof NamespaceDeclarationJsonEntries
 > {}
 
@@ -1838,7 +1832,7 @@ export interface NamespaceDeclarationJsonInput extends s.SchemaStrictObjectInput
  * Discriminated union on `kind` — each variant has only the fields relevant to that kind.
  * Use `isKind` (in `declaration-helpers.ts`) to narrow, or check `declaration.kind` directly.
  */
-export const DeclarationJson = s.variant('kind', [
+export const DeclarationJson = s.tagged_union('kind', [
 	FunctionDeclarationJson,
 	ClassDeclarationJson,
 	InterfaceDeclarationJson,
@@ -1945,9 +1939,9 @@ export interface ReExportJsonSchema extends s.Schema<
  * line and type-only-ness (see `ModuleJson.starExports`).
  */
 export const ReExportJson: ReExportJsonSchema = s.object(ReExportJsonEntries);
-export interface ReExportJson extends s.SchemaStrictObjectOutput<typeof ReExportJsonEntries> {}
+export interface ReExportJson extends s.SchemaObjectOutput<typeof ReExportJsonEntries> {}
 /** The input `ReExportJson` parses, with any field it defaults optional. */
-export interface ReExportJsonInput extends s.SchemaStrictObjectInput<typeof ReExportJsonEntries> {}
+export interface ReExportJsonInput extends s.SchemaObjectInput<typeof ReExportJsonEntries> {}
 
 const ExternalReExportJsonEntries = {
 	/** Public exported name from this module. */
@@ -1993,11 +1987,11 @@ export interface ExternalReExportJsonSchema extends s.Schema<
 export const ExternalReExportJson: ExternalReExportJsonSchema = s.object(
 	ExternalReExportJsonEntries
 );
-export interface ExternalReExportJson extends s.SchemaStrictObjectOutput<
+export interface ExternalReExportJson extends s.SchemaObjectOutput<
 	typeof ExternalReExportJsonEntries
 > {}
 /** The input `ExternalReExportJson` parses, with any field it defaults optional. */
-export interface ExternalReExportJsonInput extends s.SchemaStrictObjectInput<
+export interface ExternalReExportJsonInput extends s.SchemaObjectInput<
 	typeof ExternalReExportJsonEntries
 > {}
 
@@ -2103,9 +2097,9 @@ export interface ModuleJsonSchema extends s.Schema<
  * Each module contains its exported `declarations`, dependency graph, and optional `moduleComment`.
  */
 export const ModuleJson: ModuleJsonSchema = s.object(ModuleJsonEntries);
-export interface ModuleJson extends s.SchemaStrictObjectOutput<typeof ModuleJsonEntries> {}
+export interface ModuleJson extends s.SchemaObjectOutput<typeof ModuleJsonEntries> {}
 /** The input `ModuleJson` parses, with any field it defaults optional. */
-export interface ModuleJsonInput extends s.SchemaStrictObjectInput<typeof ModuleJsonEntries> {}
+export interface ModuleJsonInput extends s.SchemaObjectInput<typeof ModuleJsonEntries> {}
 
 /**
  * Validate a `ModuleJson`, restoring the defaults the wire form omits.

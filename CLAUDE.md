@@ -288,8 +288,8 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   `@nodocs` interface `FooSchema`, over the public interfaces `Foo` (merged with the const,
   so it documents with `mergedValue`, its docs on the const) and `FooInput`, extending the
   output and input `s.object` computes, which the interface path documents as members
-  (computed heritage); variants go unannotated (fuz_schema types them
-  `s.VariantSchema<…>` over the options' names) and the variant unions are written out
+  (computed heritage); tagged unions go unannotated (fuz_schema types them
+  `s.TaggedUnionSchema<…>` over the options' names) and the tagged unions are written out
   over those names; the recursive `TypeJson`/`TupleElementJson` are `s.Schema<…>`.
   That keeps emitted declarations referential and small: unnamed, every container repeats
   the whole tree below it. `diagnostics.ts` (whose shared base fields are a written-out
@@ -523,7 +523,7 @@ module comment's prose), its tag fields `examples`, `deprecatedMessage`, `seeAls
 `starExports`, `reExports`, `externalReExports`, `externalStarExports`, `partial` (a
 placeholder for a Svelte file whose transform threw).
 
-**DeclarationJson** — `v.variant('kind', …)` over strict variants, narrowed with
+**DeclarationJson** — `s.tagged_union('kind', …)` over strict variants, narrowed with
 `isKind(decl, 'function')`. `DeclarationKind`: `'type' | 'function' | 'variable' | 'class' |
 'interface' | 'enum' | 'component' | 'snippet' | 'namespace'`. `MemberKind`:
 `'function' | 'variable' | 'constructor'`.

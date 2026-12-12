@@ -13,7 +13,7 @@
 	export interface A extends s.Infer<typeof A> {}
 
 	/** Description 3 */
-	export interface B extends s.SchemaStrictObjectOutput<typeof AEntries> {}
+	export interface B extends s.SchemaObjectOutput<typeof AEntries> {}
 </script>
 
 <script lang="ts">

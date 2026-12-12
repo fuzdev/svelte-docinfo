@@ -56,12 +56,12 @@
 			"typeSignature": "B",
 			"sourceLine": 16,
 			"extends": [
-				"s.SchemaStrictObjectOutput<typeof AEntries>"
+				"s.SchemaObjectOutput<typeof AEntries>"
 			],
 			"extendsInfo": [
 				{
 					"kind": "reference",
-					"name": "SchemaStrictObjectOutput",
+					"name": "SchemaObjectOutput",
 					"typeArgs": [
 						{
 							"kind": "other",

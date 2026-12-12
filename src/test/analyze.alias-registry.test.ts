@@ -8,7 +8,7 @@
  * What only a real library can lock: the safety gate keyed on
  * `namedSymbolName`'s `__`-prefix rule (real inferred object outputs carry
  * `Mapped | Instantiated`, not `ObjectFlags.Anonymous` — a gate keyed on the
- * flag would silently register nothing), `one_of` non-recovery (interned
+ * flag would silently register nothing), `literals` non-recovery (interned
  * literal unions must never register), the input-side family, and
  * lib-dependent absence flips (`Array<Lost>`, `Promise<Lost>` instantiations
  * don't exist under the stub lib). `s.Infer<typeof S>` is a conditional
@@ -50,7 +50,7 @@ export type WithDefault = s.Infer<typeof WithDefault>;
 export type WithDefaultInput = s.InferInput<typeof WithDefault>;
 
 /** A literal union — interned, never registrable, excluded from the warning. */
-export const Kind = s.one_of(['a', 'b']);
+export const Kind = s.literals(['a', 'b']);
 export type Kind = s.Infer<typeof Kind>;
 
 /** A null-bearing union — the member-set side index's case. */
@@ -272,7 +272,7 @@ describe('alias registry over real fuz_schema', () => {
 		assert.deepStrictEqual(node, schemaRef('Point'));
 	});
 
-	test('one_of outputs never register — interned literal unions expand', () => {
+	test('literals outputs never register — interned literal unions expand', () => {
 		const decl = declOf(consumers, 'parseKind');
 		assert(decl.kind === 'function', 'expected a function');
 		assert(decl.returnTypeInfo?.kind === 'union', 'expected a union tree');
@@ -424,7 +424,7 @@ describe('alias_lost diagnostic', () => {
 		// literal union, not a brand). Everything else self-heals or is excluded:
 		// recoverable losses (Point, WithDefault(+Input), NullablePoint, TwinA),
 		// the recoverable twins suppressed by type identity (PointOutput, TwinB),
-		// `one_of` literal unions (Kind), brands (Uid, Gid: registered, never
+		// `literals` literal unions (Kind), brands (Uid, Gid: registered, never
 		// alias-lost), array-root shapes outside the predicate (Arr),
 		// and `@nodocs` (Hidden). Exactly-one also locks the synthesis dedupe:
 		// the barrel's rename re-analyzes `Id`'s declaration and must not
