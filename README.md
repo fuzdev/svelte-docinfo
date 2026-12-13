@@ -308,6 +308,9 @@ Built on [TypeScript](https://github.com/microsoft/TypeScript) and
 [svelte2tsx](https://github.com/sveltejs/language-tools/tree/master/packages/svelte2tsx),
 see [package.json](package.json) for full dependencies.
 
+svelte-docinfo is part of the [Fuz stack](https://www.fuz.dev/stack)
+([intro post](https://www.fuz.dev/blog/1-fuz-is-a-free-software-stack-for-human-agency), [@fuzdev](https://github.com/fuzdev)).
+
 ## Contributing
 
 [fuz.dev/contributing](https://www.fuz.dev/contributing)
