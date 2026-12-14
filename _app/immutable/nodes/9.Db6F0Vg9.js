@@ -1,0 +1,1 @@
+export{t as component}from"../chunks/DcR2C6b4.js";
