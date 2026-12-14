@@ -976,8 +976,8 @@ export interface CssParseFailedDiagnosticSchema extends s.Schema<
 	typeof CssParseFailedDiagnosticEntries
 > {}
 /**
- * Svelte's parser rejected a component that has a `<style>`, so its styling
- * API (`ComponentDeclarationJson.cssCustomProperties`) isn't read.
+ * Svelte's parser rejected a component that has a `<style>`, so its custom
+ * properties (`ComponentDeclarationJson.cssCustomProperties`) aren't read.
  *
  * Usually malformed CSS; also any template error under a Svelte that predates
  * loose parsing (5.13). The component
@@ -1012,8 +1012,8 @@ export interface CssLangUnsupportedDiagnosticSchema extends s.Schema<
 > {}
 /**
  * A component's `<style>` names a preprocessor language (`lang="scss"`,
- * `type="text/postcss"`), which isn't read: its styling API
- * (`ComponentDeclarationJson.cssCustomProperties`) is left empty. Only
+ * `type="text/postcss"`), which isn't read: its custom properties
+ * (`ComponentDeclarationJson.cssCustomProperties`) are left empty. Only
  * `lang="css"` and `type="text/css"` read as CSS. `line`/`column` point at
  * the style tag.
  *

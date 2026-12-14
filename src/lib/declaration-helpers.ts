@@ -10,6 +10,7 @@
  */
 
 import type {
+	ComponentCssPropertyJsonInput,
 	DeclarationJson,
 	MemberJson,
 	DeclarationKind,
@@ -410,6 +411,37 @@ export const typeJsonToText = (node: TypeJson): string =>
 	typeJsonToTokens(node)
 		.map((t) => (t.kind === 'name' ? t.name : t.text))
 		.join('');
+
+// Component Styling
+
+/**
+ * Whether a component's CSS custom property is likely a styling hook, one
+ * left for a consumer to set, as opposed to a design token the component
+ * reads or its own plumbing.
+ *
+ * A `documented` entry is one on the author's word. An undocumented entry is
+ * read as one when it has a `fallback` (`var(--a, 1px)`, the pattern Svelte's
+ * docs give for a component's styling hooks) or an `@property` `syntax`, and
+ * the component neither sets it itself nor reads it only inside another
+ * read's fallback. That's a reading, not a fact: a global token read with a
+ * fallback passes, and a hook read bare, or set from a prop, doesn't, which
+ * `@cssprop` settles either way.
+ *
+ * Takes wire entries as they are, with or without their defaults restored.
+ *
+ * @param property - an entry of `ComponentDeclarationJson.cssCustomProperties`
+ *
+ * @example
+ * ```ts
+ * const hooks = component.cssCustomProperties.filter(isLikelyStylingHook);
+ * const inferred = hooks.filter((property) => !property.documented);
+ * ```
+ */
+export const isLikelyStylingHook = (property: ComponentCssPropertyJsonInput): boolean =>
+	!!property.documented ||
+	(!property.setLocally &&
+		!property.nestedInFallback &&
+		(property.fallback !== undefined || property.syntax !== undefined));
 
 // Narrowed Declaration Types
 

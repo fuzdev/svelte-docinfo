@@ -253,20 +253,21 @@ Where each behavior is locked. Unit and behavior-level mechanics live in
   - cross-module: `props/cross-module`, `types/cross-module-external`. Deeper
     rename/package variants are in `analyze.props-cross-module.test.ts`, and
     walk internals in `external-properties.test.ts` (synthetic externality)
-- Styling API (`css/*`): fallback reads kept and bare reads, a bare read
-  before a fallback one, and `var(--a,)` (`fallback`, `first-read`); only the
-  outermost `var()`, in `calc()` and comma lists, `VAR(` (`nested-var`); names
-  the style declares, under `:global(:root)` too (`defined-locally`); names set
-  by `style:--a` and `style="--a: …"` on elements and `<svelte:element>` in
-  blocks, and a child component's `--a` attribute not counting
+- Custom properties read (`css/*`): fallback reads and bare reads, a bare read
+  before a fallback one, and `var(--a,)` (`fallback`, `first-read`); reads
+  nested in a fallback as `nestedInFallback`, in `calc()` and comma lists,
+  `VAR(` (`nested-var`); names the style declares as `setLocally`, under
+  `:global(:root)` too (`defined-locally`); names set by `style:--a` and
+  `style="--a: …"` on elements and `<svelte:element>` in blocks as
+  `setLocally`, and a child component's `--a` attribute not counting
   (`set-in-markup`); reads in nested rules, `&`, `@media`, `@container`,
   `@supports`, keyframes, and `:global` (`nested-rules`); comments and strings
-  (`comments-strings`); fallback reads in the markup's static style text, on
+  (`comments-strings`); reads in the markup's static style text, on
   elements' `style` attributes and directives and a child's `style` and `--a`
-  attributes, in source order with the style's, a bare directive read and a
-  set name left out (`markup-reads`); `@property` rules listing bare reads
-  with `syntax` and `initial-value`, the latter over a read's fallback
-  (`at-property`); a legacy component (`legacy`), a template-only one
+  attributes, in source order with the style's, a bare directive read
+  included and a name set and never read left out (`markup-reads`);
+  `@property` rules giving reads their `syntax` and `initial-value`, the
+  latter over a read's fallback (`at-property`); a legacy component (`legacy`), a template-only one
   (`template-only`); a preprocessor `lang` warning `css_lang_unsupported`
   (`lang-postcss`). `@cssprop` tags (`cssprop-*`): in the HTML comment, a
   bare read, a fallback read merging, `@cssproperty` with a `{<color>}` syntax,
@@ -275,9 +276,9 @@ Where each behavior is locked. Unit and behavior-level mechanics live in
   and an undocumented read listed after (`cssprop-html`); in the in-script
   JSDoc, winning over the HTML comment's tags (`cssprop-script`), and a
   tags-only JSDoc winning with `duplicate_comment`
-  (`cssprop-script-tags-only`); reads that count only for tags, nested in a
-  fallback, set by the component itself, and bare in the markup's static
-  style text (`cssprop-other-reads`); a tag default against the read's
+  (`cssprop-script-tags-only`); tags over reads nested in a fallback, set by
+  the component itself, and bare in the markup's static style text, keeping
+  the read's flags (`cssprop-other-reads`); a tag default against the read's
   fallback, equal but for whitespace, against a bare read, and against an
   `@property` initial value (`cssprop-default-mismatch`); malformed and
   repeated tags warning `malformed_tag` and `duplicate_tag` at their own

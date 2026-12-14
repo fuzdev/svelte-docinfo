@@ -144,9 +144,10 @@ export interface SvelteVirtualFile {
 	 */
 	scriptTags?: ReadonlyArray<SvelteScriptTag>;
 	/**
-	 * The component's styling API as `analyzeComponentCss` reads it from the
-	 * original source, read once at transform like `scriptTags`, plus the
-	 * problem `analyzeSvelteModule` reports when the style wasn't read.
+	 * The custom properties the component reads, as `analyzeComponentCss`
+	 * finds them in the original source, read once at transform like
+	 * `scriptTags`, plus the problem `analyzeSvelteModule` reports when the
+	 * style wasn't read.
 	 *
 	 * Optional so a virtual built by hand needs none: `analyzeSvelteModule`
 	 * then reads it from the source it's given.
@@ -1676,7 +1677,7 @@ const extractPropsViaChecker = (
  *    `$props()` declaration, else `resolveExportLetPropsAnchor` for a legacy
  *    component's exports), `acceptsChildren` from a `Snippet`-typed `children`
  *    prop, template use (`__sveltets_2_ensureSnippet`) or, failing those, a
- *    legacy component's default slot (`hasDefaultSlot`), the styling API read
+ *    legacy component's default slot (`hasDefaultSlot`), the custom properties read
  *    at transform (`SvelteVirtualFile.css`), plus generics, doc comment, and
  *    source line from the landmarks `findComponentNodes` locates
  * 4. the module comment is read from the original source
@@ -1997,9 +1998,9 @@ export const analyzeSvelteModule = (
 		virtualFile.sourceMap
 	);
 
-	// The styling API, read at transform, with the doc comment's `@cssprop`
-	// tags merged in; its problem and unread tags report here, each query, like
-	// the other per-component warnings
+	// The custom properties read, found at transform, with the doc comment's
+	// `@cssprop` tags merged in; the problem and unread tags report here, each
+	// query, like the other per-component warnings
 	const css = virtualFile.css ?? analyzeComponentCss(sourceFile.content);
 	const csspropTags = componentTsdoc?.tsdoc.cssProperties ?? [];
 	// the winning doc comment's range in the original source, where its tags sit

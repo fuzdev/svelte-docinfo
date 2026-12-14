@@ -1,7 +1,9 @@
 /**
- * A Svelte component's styling API: the CSS custom properties its styles
- * read with a fallback, or register with `@property`, and leave for a
- * consumer to set (`ComponentDeclarationJson.cssCustomProperties`).
+ * The CSS custom properties a Svelte component reads through `var()`, each
+ * with what its styles say of it: the fallback a read gives, an `@property`
+ * registration, whether the component sets it itself, and whether it's read
+ * only inside another read's fallback
+ * (`ComponentDeclarationJson.cssCustomProperties`).
  *
  * Svelte's own parser reads the component, with script content blanked, so
  * the stylesheet and the markup come from one parse: `ast.css` gives the
@@ -12,8 +14,8 @@
  * comments from them and gives no offsets inside them.
  *
  * `@cssprop` tags in the component's doc comment merge in afterwards
- * (`documentCssProperties`), checked against every read the component makes
- * and against the fallback the style gives.
+ * (`documentCssProperties`), checked against the reads and against the
+ * fallback the style gives.
  *
  * @internal
  *
@@ -186,37 +188,23 @@ export const scanCssVarReads = (text: string, start = 0, end = text.length): Arr
 	return reads;
 };
 
-/** Why a component's styling API wasn't read. */
+/** Why a component's custom properties weren't read. */
 export type ComponentCssProblem =
 	| { kind: 'css_parse_failed'; message: string; line?: number; column?: number }
 	| { kind: 'css_lang_unsupported'; message: string; lang: string; line: number; column: number };
 
-/** A custom property the component reads somewhere, as `documentCssProperties` checks a tag. */
-export interface ComponentCssRead {
-	/** 1-based line of the first read in the original source, preferring an outermost one. */
-	line: number;
-	/**
-	 * The value the property takes when a consumer doesn't set it: an
-	 * `@property` rule's `initial-value`, else the first fallback any read
-	 * gives, preferring an outermost one's.
-	 */
-	fallback: string | undefined;
-	/** An `@property` rule's `syntax` for the name, quotes stripped. */
-	syntax?: string;
-}
-
 /** What `analyzeComponentCss` reads from a component. */
 export interface ComponentCss {
-	/** The styling API, in the order of each name's first read. */
-	properties: Array<ComponentCssPropertyJsonInput>;
 	/**
-	 * Every custom property the component reads through `var()`, by name: in
-	 * its `<style>` at any nesting (`var(--a, var(--b))` reads both), and in
-	 * the static text of its markup's `style` attributes, `style:` directives,
-	 * and child components' `style` and `--a` attributes. Names the component
-	 * sets itself included. `undefined` when the style wasn't read (`problem`).
+	 * Every custom property the component reads through `var()`, one entry
+	 * per name: in its `<style>` and in the static text of its markup's
+	 * `style` attributes, `style:` directives, and child components' `style`
+	 * and `--a` attributes, a read nested in another's fallback included
+	 * (`var(--a, var(--b))` reads both). In the order of the reads the
+	 * entries' `sourceLine`s name. Empty when the style wasn't read
+	 * (`problem`).
 	 */
-	reads?: Map<string, ComponentCssRead>;
+	properties: Array<ComponentCssPropertyJsonInput>;
 	/** Why the style wasn't read, when it wasn't. */
 	problem?: ComponentCssProblem;
 }
@@ -286,32 +274,28 @@ const textPartsOf = (value: AST.StyleDirective['value']): Array<AST.Text> =>
 	Array.isArray(value) ? value.filter((part): part is AST.Text => part.type === 'Text') : [];
 
 /** Keep the first read of `name`, filling a fallback it lacks from a later read's. */
-const recordRead = <T extends { fallback?: string | undefined }>(
-	reads: Map<string, T>,
-	name: string,
-	read: T
-): void => {
+const recordRead = (reads: Map<string, FirstRead>, name: string, read: FirstRead): void => {
 	const first = reads.get(name);
 	if (!first) reads.set(name, read);
 	else if (first.fallback === undefined) first.fallback = read.fallback;
 };
 
-/** Record every `var()` read nested in a fallback range, at any depth, into `reads`. */
+/** Collect every `var()` read nested in a fallback range, at any depth, into `reads`. */
 const collectNestedReads = (
 	svelteSource: string,
 	start: number,
 	end: number,
-	reads: Map<string, FirstRead>
+	reads: Array<NamedRead>
 ): void => {
 	for (const read of scanCssVarReads(svelteSource, start, end)) {
-		recordRead(reads, read.name, { offset: read.offset, fallback: read.fallback });
+		reads.push({ name: read.name, offset: read.offset, fallback: read.fallback });
 		if (read.fallbackRange) {
 			collectNestedReads(svelteSource, read.fallbackRange[0], read.fallbackRange[1], reads);
 		}
 	}
 };
 
-/** An outermost `var()` read, by name, where `scanCssVarReads` found it. */
+/** A `var()` read, by name, where `scanCssVarReads` found it. */
 interface NamedRead extends FirstRead {
 	name: string;
 }
@@ -325,7 +309,7 @@ const collectRangeReads = (
 	start: number,
 	end: number,
 	reads: Array<NamedRead>,
-	nestedReads: Map<string, FirstRead>
+	nestedReads: Array<NamedRead>
 ): void => {
 	for (const read of scanCssVarReads(svelteSource, start, end)) {
 		reads.push({ name: read.name, offset: read.offset, fallback: read.fallback });
@@ -349,7 +333,7 @@ const collectMarkupProperties = (
 	svelteSource: string,
 	names: Set<string>,
 	reads: Array<NamedRead>,
-	nestedReads: Map<string, FirstRead>
+	nestedReads: Array<NamedRead>
 ): void => {
 	for (const node of fragment.nodes) {
 		if (node.type === 'RegularElement' || node.type === 'SvelteElement') {
@@ -421,7 +405,7 @@ const collectStylesheet = (
 	defined: Set<string>,
 	registered: Map<string, RegisteredProperty>,
 	reads: Array<NamedRead>,
-	nestedReads: Map<string, FirstRead>
+	nestedReads: Array<NamedRead>
 ): void => {
 	for (const node of nodes) {
 		if (node.type === 'Declaration') {
@@ -452,17 +436,23 @@ const collectStylesheet = (
 	}
 };
 
-const noCss = (): ComponentCss => ({ properties: [], reads: new Map() });
+const byOffset = (a: FirstRead, b: FirstRead): number => a.offset - b.offset;
 
 /** Matches text that may hold a `var()` read, case-insensitively as CSS does. */
 const VAR_CALL = /var\(/i;
 
 /**
- * Read a component's styling API: the custom properties its top-level
- * `<style>` and its markup's static style text read through an outermost
- * `var()` with a fallback, or that its style registers with `@property`,
- * minus the ones it sets itself. The policy is
- * `ComponentDeclarationJson.cssCustomProperties`'s.
+ * Read the custom properties a component's top-level `<style>` and its
+ * markup's static style text read through `var()`, one entry per name, with
+ * the facts that tell a styling hook from the rest: the fallback, an
+ * `@property` registration, `setLocally`, and `nestedInFallback`. The policy
+ * is `ComponentDeclarationJson.cssCustomProperties`'s.
+ *
+ * An entry sits at the name's first outermost read, or at its first nested
+ * one when every read of it is in another's fallback, and the entries come
+ * in that order. Its `fallback` is the first an outermost read gives, else
+ * the first a nested one does, unless an `@property` rule's `initial-value`
+ * stands in for both.
  *
  * One parse with Svelte's parser (`modern`, `loose`) over the source with its
  * script content blanked, so script syntax never fails it. A style whose
@@ -470,22 +460,20 @@ const VAR_CALL = /var\(/i;
  * `css_lang_unsupported`. A parse failure reports `css_parse_failed`, with
  * the parser's position. A source without `<style` text is parsed only when
  * its non-script text has `var(`, for its markup's reads; otherwise it reads
- * nothing, with empty `reads`. Every
- * read, the ones it doesn't list included, lands in `reads` for
- * `documentCssProperties`.
+ * nothing.
  *
  * @param svelteSource - the full Svelte source code
- * @returns the styling API, plus the problem when the style wasn't read
+ * @returns the properties read, plus the problem when the style wasn't read
  */
 export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
-	if (!svelteSource.includes('<style') && !VAR_CALL.test(svelteSource)) return noCss();
+	if (!svelteSource.includes('<style') && !VAR_CALL.test(svelteSource)) return { properties: [] };
 	const blanked = blankVerbatimContent(svelteSource, scanScriptTags(svelteSource), {
 		keepStyle: (attributes) =>
 			styleLanguageOf(attributes.get('lang'), attributes.get('type')) === undefined
 	});
 	// a style-less source is parsed only for its markup's reads, so `var(` in
 	// a script string is no reason to parse it
-	if (!svelteSource.includes('<style') && !VAR_CALL.test(blanked)) return noCss();
+	if (!svelteSource.includes('<style') && !VAR_CALL.test(blanked)) return { properties: [] };
 	let ast: AST.Root;
 	try {
 		ast = parse(blanked, { modern: true, loose: true });
@@ -494,7 +482,7 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 		const problem: ComponentCssProblem = {
 			kind: 'css_parse_failed',
 			// the first line, without the docs link Svelte appends
-			message: `Svelte's parser failed, so the styling API isn't read: ${toErrorMessage(err).split('\n')[0]}`
+			message: `Svelte's parser failed, so its CSS custom properties aren't read: ${toErrorMessage(err).split('\n')[0]}`
 		};
 		if (typeof start?.line === 'number' && typeof start.column === 'number') {
 			problem.line = start.line;
@@ -518,7 +506,7 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 			properties: [],
 			problem: {
 				kind: 'css_lang_unsupported',
-				message: `The <style> is "${language}", not CSS, so the styling API isn't read.`,
+				message: `The <style> is "${language}", not CSS, so its CSS custom properties aren't read.`,
 				lang: language,
 				line,
 				column: css.start - lineStarts[line - 1]! + 1
@@ -529,54 +517,41 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 	const defined: Set<string> = new Set();
 	const registered: Map<string, RegisteredProperty> = new Map();
 	const outermost: Array<NamedRead> = [];
-	const nestedReads: Map<string, FirstRead> = new Map();
-	if (css)
-		collectStylesheet(css.children, svelteSource, defined, registered, outermost, nestedReads);
+	const nested: Array<NamedRead> = [];
+	if (css) collectStylesheet(css.children, svelteSource, defined, registered, outermost, nested);
 	const setInMarkup: Set<string> = new Set();
-	collectMarkupProperties(ast.fragment, svelteSource, setInMarkup, outermost, nestedReads);
-	// one first-read order across the stylesheet and the markup
-	outermost.sort((a, b) => a.offset - b.offset);
+	collectMarkupProperties(ast.fragment, svelteSource, setInMarkup, outermost, nested);
+	// one source order across the stylesheet and the markup
+	outermost.sort(byOffset);
+	nested.sort(byOffset);
+	// a name's first outermost read, else its first nested one; a fallback
+	// comes from an outermost read before a nested one
 	const reads: Map<string, FirstRead> = new Map();
 	for (const { name, offset, fallback } of outermost) recordRead(reads, name, { offset, fallback });
+	const readOutermost = new Set(reads.keys());
+	for (const { name, offset, fallback } of nested) recordRead(reads, name, { offset, fallback });
 
-	// what a read of `name` resolves to: a registered property is never
-	// unset, so its initial value is what the property takes, whatever the
-	// read falls back to
-	const toRead = (
-		name: string,
-		offset: number,
-		readFallback: string | undefined
-	): ComponentCssRead => {
-		const registration = registered.get(name);
-		return {
-			line: lineAt(lineStarts, offset),
-			fallback: registration?.initialValue ?? readFallback,
-			...(registration?.syntax !== undefined && { syntax: registration.syntax })
-		};
-	};
 	const properties: Array<ComponentCssPropertyJsonInput> = [];
-	const allReads: Map<string, ComponentCssRead> = new Map();
-	for (const [name, { offset, fallback: readFallback }] of reads) {
-		const read = toRead(name, offset, readFallback);
-		allReads.set(name, read);
-		if (defined.has(name) || setInMarkup.has(name)) continue;
-		if (read.fallback === undefined && !registered.has(name)) continue;
+	for (const [name, read] of [...reads].sort((a, b) => byOffset(a[1], b[1]))) {
+		const registration = registered.get(name);
+		// a registered property is never unset, so its initial value is what
+		// the property takes, whatever a read falls back to
+		const fallback = registration?.initialValue ?? read.fallback;
 		properties.push({
 			name,
-			...(read.syntax !== undefined && { syntax: read.syntax }),
-			...(read.fallback !== undefined && { fallback: read.fallback }),
-			sourceLine: read.line
+			...(registration?.syntax !== undefined && { syntax: registration.syntax }),
+			...(fallback !== undefined && { fallback }),
+			sourceLine: lineAt(lineStarts, read.offset),
+			...((defined.has(name) || setInMarkup.has(name)) && { setLocally: true }),
+			...(!readOutermost.has(name) && { nestedInFallback: true })
 		});
 	}
-	for (const [name, { offset, fallback }] of nestedReads) {
-		recordRead(allReads, name, toRead(name, offset, fallback));
-	}
-	return { properties, reads: allReads };
+	return { properties };
 };
 
 /** What `documentCssProperties` makes of a component's `@cssprop` tags. */
 export interface DocumentedComponentCss {
-	/** The styling API with the documented properties merged in. */
+	/** The properties read with the documented ones merged in. */
 	properties: Array<ComponentCssPropertyJsonInput>;
 	/** The documented entries the component never reads, at their tags' lines, in tag order. */
 	unread: Array<ComponentCssPropertyJsonInput>;
@@ -589,25 +564,22 @@ const cssValuesEqual = (a: string, b: string): boolean =>
 	a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 
 /**
- * Merge a component's `@cssprop` tags into its styling API
+ * Merge a component's `@cssprop` tags into the properties it reads
  * (`ComponentDeclarationJson.cssCustomProperties`, whose policy this is).
  *
  * Each tag is an entry, `documented: true`, in tag order, ahead of the
- * listed undocumented reads, which keep their first-read order. The tag
- * gives `description`, `syntax`, and `default`; the style gives `fallback`
- * and `sourceLine`, so the two never overwrite each other. A tagged name the
- * component reads takes the read's line and fallback: the listed entry's when
- * the heuristic found the name, else the first read's anywhere
- * (`ComponentCss.reads`: a bare read, one nested in another's fallback, one
- * in the markup's static style text, or one of a name the component sets
- * itself). A read name's `@property` `syntax` stays when the tag gives none.
- * A tagged name the component never reads is kept at its tag's
- * line and reported in `unread`; a tag default that disagrees with the
- * fallback, whitespace runs aside, is reported in `mismatched`. When the
- * style wasn't read (`ComponentCss.problem`), every tag is kept at its tag's
- * line and nothing is reported.
+ * undocumented reads, which keep their order. The tag gives `description`,
+ * `syntax`, and `default`; the style gives `fallback`, `sourceLine`,
+ * `setLocally`, and `nestedInFallback`, so the two never overwrite each
+ * other. A tagged name the component reads takes its read's entry whole, with
+ * the read's `@property` `syntax` when the tag gives none. A tagged name the
+ * component never reads is kept at its tag's line and reported in `unread`;
+ * a tag default that disagrees with the fallback, whitespace runs aside, is
+ * reported in `mismatched`. When the style wasn't read
+ * (`ComponentCss.problem`), every tag is kept at its tag's line and nothing
+ * is reported.
  *
- * @param css - the component's styling API as `analyzeComponentCss` read it
+ * @param css - the component's reads as `analyzeComponentCss` found them
  * @param tags - the component doc comment's `@cssprop` tags
  * @param tagLineOf - the 1-based line of a tag in the original source, by name
  */
@@ -617,15 +589,12 @@ export const documentCssProperties = (
 	tagLineOf: (name: string) => number
 ): DocumentedComponentCss => {
 	if (tags.length === 0) return { properties: css.properties, unread: [], mismatched: [] };
-	const listed = new Map(css.properties.map((property) => [property.name, property]));
+	const reads = new Map(css.properties.map((property) => [property.name, property]));
 	const properties: Array<ComponentCssPropertyJsonInput> = [];
 	const unread: Array<ComponentCssPropertyJsonInput> = [];
 	const mismatched: Array<ComponentCssPropertyJsonInput> = [];
 	for (const tag of tags) {
-		const entry = listed.get(tag.name);
-		const read = entry
-			? { line: entry.sourceLine, fallback: entry.fallback, syntax: entry.syntax }
-			: css.reads?.get(tag.name);
+		const read = reads.get(tag.name);
 		const syntax = tag.syntax ?? read?.syntax;
 		const property: ComponentCssPropertyJsonInput = {
 			name: tag.name,
@@ -633,11 +602,13 @@ export const documentCssProperties = (
 			...(syntax !== undefined && { syntax }),
 			...(read?.fallback !== undefined && { fallback: read.fallback }),
 			...(tag.default !== undefined && { default: tag.default }),
-			sourceLine: read ? read.line : tagLineOf(tag.name),
-			documented: true
+			sourceLine: read ? read.sourceLine : tagLineOf(tag.name),
+			documented: true,
+			...(read?.setLocally && { setLocally: true }),
+			...(read?.nestedInFallback && { nestedInFallback: true })
 		};
 		properties.push(property);
-		if (!read && css.reads) unread.push(property);
+		if (!read && !css.problem) unread.push(property);
 		if (
 			tag.default !== undefined &&
 			read?.fallback !== undefined &&

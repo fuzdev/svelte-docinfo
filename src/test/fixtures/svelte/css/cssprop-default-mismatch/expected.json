@@ -37,6 +37,12 @@
 					"default": "3px",
 					"sourceLine": 20,
 					"documented": true
+				},
+				{
+					"name": "--c",
+					"fallback": "1px",
+					"sourceLine": 18,
+					"nestedInFallback": true
 				}
 			],
 			"lang": "js"

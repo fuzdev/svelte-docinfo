@@ -1,5 +1,5 @@
 /**
- * Tests for a component's styling API (`cssCustomProperties`) through the
+ * Tests for a component's custom properties (`cssCustomProperties`) through the
  * analysis entry points: the session's cached reading across queries and
  * edits, a renamed re-export's alias, and a virtual built without one.
  *
@@ -62,7 +62,7 @@ describe('cssCustomProperties through a session', { timeout: 30_000 }, () => {
 });
 
 describe('cssCustomProperties on re-exports', () => {
-	test('a renamed component re-export carries the canonical styling API', async () => {
+	test("a renamed component re-export carries the canonical's custom properties", async () => {
 		const { modules, diagnostics } = await analyzeTestProject({
 			'src/lib/Comp.svelte': STYLED('color: var(--a, red);'),
 			'src/lib/index.ts': "export { default as Renamed } from './Comp.svelte';\n"
@@ -71,7 +71,14 @@ describe('cssCustomProperties on re-exports', () => {
 		const alias = findModule(modules, 'index.ts').declarations.find((d) => d.name === 'Renamed');
 		assert(alias?.kind === 'component');
 		assert.deepStrictEqual(alias.cssCustomProperties, [
-			{ name: '--a', fallback: 'red', sourceLine: 4, documented: false }
+			{
+				name: '--a',
+				fallback: 'red',
+				sourceLine: 4,
+				documented: false,
+				setLocally: false,
+				nestedInFallback: false
+			}
 		]);
 	});
 });
@@ -93,7 +100,7 @@ describe('css_parse_failed', () => {
 describe('cssCustomProperties on the virtual', () => {
 	const SOURCE = '<div class="a"></div>\n<style>\n\t.a { color: var(--a, red); }\n</style>\n';
 
-	test('analysis reads the styling API the virtual carries, without reading the style again', () => {
+	test('analysis reads the properties the virtual carries, without reading the style again', () => {
 		const { component } = analyzeDoctored('CssProbe', SOURCE, {
 			virtual: (virtual) => ({ ...virtual, css: { properties: [] } })
 		});
@@ -154,7 +161,7 @@ describe('@cssprop warnings', () => {
 });
 
 describe('loose parsing', () => {
-	test('a template error svelte2tsx emits through leaves the styling API read', async () => {
+	test('a template error svelte2tsx emits through leaves the custom properties read', async () => {
 		const { modules, diagnostics } = await analyzeTestProject({
 			'src/lib/Comp.svelte':
 				'<div>{a +}</div>\n<style>\n\tdiv { color: var(--a, red); }\n</style>\n'

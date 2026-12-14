@@ -13,7 +13,8 @@
 							"description": "Description 1",
 							"fallback": "2px",
 							"sourceLine": 19,
-							"documented": true
+							"documented": true,
+							"nestedInFallback": true
 						},
 						{
 							"name": "--c",
@@ -26,7 +27,8 @@
 							"name": "--d",
 							"description": "Description 3",
 							"sourceLine": 20,
-							"documented": true
+							"documented": true,
+							"setLocally": true
 						},
 						{
 							"name": "--f",

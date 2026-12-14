@@ -12,8 +12,18 @@
 					"sourceLine": 5
 				},
 				{
+					"name": "--b",
+					"fallback": "red",
+					"sourceLine": 5,
+					"nestedInFallback": true
+				},
+				{
 					"name": "--c",
 					"fallback": "1px",
+					"sourceLine": 6
+				},
+				{
+					"name": "--d",
 					"sourceLine": 6
 				},
 				{
@@ -25,6 +35,11 @@
 					"name": "--f",
 					"fallback": "var(--g)",
 					"sourceLine": 8
+				},
+				{
+					"name": "--g",
+					"sourceLine": 8,
+					"nestedInFallback": true
 				},
 				{
 					"name": "--h",

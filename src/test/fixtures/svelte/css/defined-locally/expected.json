@@ -7,9 +7,21 @@
 			"sourceLine": 1,
 			"cssCustomProperties": [
 				{
+					"name": "--a",
+					"fallback": "2px",
+					"sourceLine": 6,
+					"setLocally": true
+				},
+				{
 					"name": "--b",
 					"fallback": "3px",
 					"sourceLine": 7
+				},
+				{
+					"name": "--c",
+					"fallback": "4px",
+					"sourceLine": 10,
+					"setLocally": true
 				}
 			],
 			"lang": "js"

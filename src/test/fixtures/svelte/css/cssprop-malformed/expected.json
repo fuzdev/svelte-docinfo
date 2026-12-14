@@ -27,6 +27,12 @@
 					"default": "var(--e,\n1px)",
 					"sourceLine": 23,
 					"documented": true
+				},
+				{
+					"name": "--e",
+					"fallback": "1px",
+					"sourceLine": 23,
+					"nestedInFallback": true
 				}
 			],
 			"lang": "js"

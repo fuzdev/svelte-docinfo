@@ -19,12 +19,14 @@
 <TomeContent {tome}>
 	<section>
 		<p>
-			A component's styling hooks are the CSS custom properties a consumer can set to style it. Each
-			component lists them in <code>cssCustomProperties</code>, as
-			<DeclarationLink name="ComponentCssPropertyJson" /> entries. Two kinds are found in its styles
-			automatically: a <code>var()</code> read with a fallback, and a property registered with an
-			<code>@property</code> rule. You can also document any property with a <code>@cssprop</code>
-			tag in the doc comment.
+			Each component lists every CSS custom property its styles read through <code>var()</code> in
+			<code>cssCustomProperties</code>, as <DeclarationLink name="ComponentCssPropertyJson" />
+			entries. Some are styling hooks, the properties a consumer sets to style the component; most
+			are design tokens, and a few are the component's own plumbing. Each entry carries the facts
+			that tell them apart: whether a read gives a fallback, whether an <code>@property</code> rule
+			registers the name, whether the component sets it itself, and whether it's read only inside
+			another read's fallback. You say which properties are hooks with a <code>@cssprop</code> tag
+			in the doc comment.
 		</p>
 	</section>
 
@@ -50,9 +52,11 @@ A card.
 	.card {
 		width: var(--card_width, 20rem);
 		padding: var(--card_padding);
-		background: var(--card_bg, white);
+		background: var(--card_bg, var(--shade_10));
 		border-radius: var(--border_radius, 4px);
 		color: var(--text_color);
+		--card_gap: 0.5rem;
+		gap: var(--card_gap);
 	}
 </style>`}
 		/>
@@ -77,8 +81,11 @@ A card.
     "sourceLine": 18,
     "documented": true
   },
-  {"name": "--card_bg", "fallback": "white", "sourceLine": 19},
-  {"name": "--border_radius", "fallback": "4px", "sourceLine": 20}
+  {"name": "--card_bg", "fallback": "var(--shade_10)", "sourceLine": 19},
+  {"name": "--shade_10", "sourceLine": 19, "nestedInFallback": true},
+  {"name": "--border_radius", "fallback": "4px", "sourceLine": 20},
+  {"name": "--text_color", "sourceLine": 21},
+  {"name": "--card_gap", "sourceLine": 23, "setLocally": true}
 ]`}
 		/>
 		<ul>
@@ -88,36 +95,42 @@ A card.
 				<code>fallback</code> and <code>sourceLine</code>.
 			</li>
 			<li>
-				<code>--card_padding</code> is read bare, which alone wouldn't list it, but its
-				<code>@property</code> rule registers it: the rule supplies <code>syntax</code>, and its
-				<code>initial-value</code> becomes <code>fallback</code>.
+				<code>--card_padding</code> is read bare and tagged, and its <code>@property</code> rule
+				registers it: the rule supplies <code>syntax</code>, and its <code>initial-value</code>
+				becomes <code>fallback</code>.
 			</li>
 			<li>
-				<code>--card_bg</code> is a plain fallback read, listed without a tag.
+				<code>--card_bg</code> is read with a fallback and untagged: by the pattern Svelte's docs
+				give, a likely hook.
 			</li>
 			<li>
-				<code>--border_radius</code> is a global design token, but it's read with a fallback, so
-				it's listed too; see <a href="#Choosing-what-to-show">choosing what to show</a>.
+				<code>--shade_10</code> is read only inside that fallback, so it's
+				<code>nestedInFallback</code>: the token the hook defaults to.
 			</li>
 			<li>
-				<code>--text_color</code> is read bare and registered nowhere, so it isn't listed: bare
-				reads are mostly global tokens the component consumes, not hooks it offers.
+				<code>--border_radius</code> is a global design token, but it's read with a fallback, so it
+				looks like a hook too; see
+				<a href="#Finding-the-styling-hooks">finding the styling hooks</a>.
+			</li>
+			<li>
+				<code>--text_color</code> is read bare, with no <code>fallback</code>: a token the component
+				consumes.
+			</li>
+			<li>
+				<code>--card_gap</code> is set by the component itself, so it's <code>setLocally</code>: its
+				own plumbing.
 			</li>
 		</ul>
 		<p>
-			Documented entries come first, in tag order, then the rest in the order of each name's first
-			read. The
+			Documented entries come first, in tag order, then the rest in the order of their reads. The
 			<TomeLink slug="output-format" hash="ComponentCssPropertyJson">output format</TomeLink>
 			describes each field.
 		</p>
 	</TomeSection>
 
 	<TomeSection>
-		<TomeSectionHeader text="Fallback reads" />
-		<p>
-			Svelte's docs use <Code lang="css" inline content="var(--track-color, #aaa)" /> to expose a
-			styling hook, so any <code>var()</code> with a fallback counts as one. Reads are found in:
-		</p>
+		<TomeSectionHeader text="Reads" />
+		<p>Every <code>var()</code> read of a custom property is found, one entry per name, in:</p>
 		<ul>
 			<li>
 				the component's top-level <Code lang="svelte" inline content={'<' + 'style>'} />, at any
@@ -134,22 +147,39 @@ A card.
 				<code>--b</code>)
 			</li>
 		</ul>
+		<p>Names are case-sensitive, as in CSS. These fields say what the style makes of each:</p>
+		<ul>
+			<li>
+				<code>fallback</code> is the verbatim source text after the comma, trimmed, comments and
+				line breaks included. It's absent when every read is bare
+				(<Code lang="css" inline content="var(--a)" />) and no <code>@property</code> rule gives an
+				initial value, and empty for <Code lang="css" inline content="var(--a,)" />. Svelte's docs
+				use <Code lang="css" inline content="var(--track-color, #aaa)" /> to expose a styling hook,
+				so a fallback is the sign of one.
+			</li>
+			<li>
+				<code>nestedInFallback</code> is true when every read of the name sits inside another read's
+				fallback: <Code lang="css" inline content="var(--a, var(--b))" /> reads <code>--b</code>
+				nested. It's usually the token a hook defaults to.
+			</li>
+			<li>
+				<code>setLocally</code> is true when the component sets the name itself, so its own value
+				usually shadows a consumer's: a <Code lang="css" inline content="--a: …" /> declaration in
+				its style, a <code>style:--a</code> directive, or <Code lang="css" inline content="--a:" />
+				in an element's <code>style</code> attribute. A <code>--a</code> or <code>style</code>
+				attribute on a child component styles the child, so it sets nothing here. The flag is per
+				name: where the property is set, and to what, isn't recorded.
+			</li>
+			<li>
+				<code>syntax</code>, on an untagged entry, means an <code>@property</code> rule registers
+				the name (below).
+			</li>
+		</ul>
 		<p>
-			Only the outermost <code>var()</code> counts:
-			<Code lang="css" inline content="var(--a, var(--b))" /> lists <code>--a</code>, with
-			<code>--b</code> part of its fallback. A name the component sets itself isn't listed, since
-			its own value shadows a consumer's: a <Code lang="css" inline content="--a: …" /> declaration
-			in its style, a <code>style:--a</code> directive, or <Code lang="css" inline content="--a:" />
-			in an element's <code>style</code> attribute. A <code>--a</code> or <code>style</code>
-			attribute on a child component styles the child, not this one. Names are case-sensitive, as in
-			CSS.
-		</p>
-		<p>
-			<code>fallback</code> is the verbatim source text after the comma, trimmed, comments and line
-			breaks included; it's empty for <Code lang="css" inline content="var(--a,)" />. When a name is
-			read several times, <code>sourceLine</code> comes from the first read and
-			<code>fallback</code> from the first read that has one, so a bare read before a fallback read
-			doesn't keep the name off the list.
+			When a name is read several times, a read that isn't nested counts before one that is:
+			<code>sourceLine</code> is the line of the first read outside any fallback, else of the first
+			nested one, and <code>fallback</code> comes from the first read outside any fallback that has
+			one, else from the first nested read that does.
 		</p>
 	</TomeSection>
 
@@ -157,7 +187,7 @@ A card.
 		<TomeSectionHeader text="@property" />
 		<p>
 			An <code>@property</code> rule in the component's style registers a custom property with the
-			browser, so the property is listed even when every read is bare. The rule's
+			browser, which marks a read of it as a likely hook even when every read is bare. The rule's
 			<code>syntax</code> descriptor becomes <code>syntax</code>, quotes stripped, and its
 			<code>initial-value</code> becomes <code>fallback</code>: a registered property is never
 			unset, so the initial value wins over any <code>var()</code> fallback. When several rules name
@@ -220,13 +250,13 @@ A card.
 			</tbody>
 		</table>
 		<p>
-			A tagged property is always listed, with <Code lang="ts" inline content="documented: true" />.
-			Use a tag to describe a hook, or to list one the fallback rule misses, like a bare read
+			A tagged property is always listed, with <Code lang="ts" inline content="documented: true" />:
+			your word that it's a styling hook. Use a tag to describe a hook, or to mark one the facts
+			alone wouldn't suggest, like a bare read
 			(<Code lang="css" inline content="width: var(--card_width)" />). A tagged name the component
-			reads anywhere (bare, nested in another fallback, in the markup's static style text, even one
-			it sets itself) merges with the read, taking its <code>sourceLine</code> and
-			<code>fallback</code>. A tagged name it never reads takes the tag's line and warns
-			<code>unknown_cssprop</code>.
+			reads merges with the read, taking its <code>sourceLine</code>, <code>fallback</code>,
+			<code>setLocally</code>, and <code>nestedInFallback</code>. A tagged name it never reads takes
+			the tag's line and warns <code>unknown_cssprop</code>.
 		</p>
 		<p>
 			<code>default</code> is the author's claim and <code>fallback</code> the style's fact, kept
@@ -297,28 +327,50 @@ A card.
 	</TomeSection>
 
 	<TomeSection>
-		<TomeSectionHeader text="Choosing what to show" />
+		<TomeSectionHeader text="Finding the styling hooks" />
 		<p>
-			A global design token read with a fallback, like
-			<Code lang="css" inline content="var(--border_radius, 4px)" /> in the example, lists as a hook
-			too, because the analyzer can't tell a token from a hook. In your own components, drop the
-			fallback when the token always exists, or tag the real hooks so consumers can show only those.
-		</p>
-		<p>
-			There's deliberately no option to filter during analysis: the output keeps every read, and a
-			consumer that wants fewer filters them. A common rule: show the documented entries when a
-			component has any, else all of them:
+			The output keeps every read, and there's deliberately no option to filter during analysis: a
+			consumer picks what it shows. A documented entry is a hook on the author's word. Of the rest,
+			the likely hooks are the ones with a <code>fallback</code>, or a <code>syntax</code> from an
+			<code>@property</code> rule, that the component doesn't set itself and reads outside another
+			fallback:
 		</p>
 		<Code
 			lang="ts"
-			content={`const documented = declaration.cssCustomProperties.filter((p) => p.documented);
-const shown = documented.length > 0 ? documented : declaration.cssCustomProperties;`}
+			content={`!p.setLocally && !p.nestedInFallback && (p.fallback !== undefined || p.syntax !== undefined)`}
 		/>
 		<p>
+			<DeclarationLink name="isLikelyStylingHook" /> applies that test, and passes every documented
+			entry too, so it picks a component's styling API in one call:
+		</p>
+		<Code
+			lang="ts"
+			content={`import {isLikelyStylingHook} from 'svelte-docinfo';
+
+const hooks = declaration.cssCustomProperties.filter(isLikelyStylingHook);`}
+		/>
+		<p>
+			That's a reading, not a fact. A global design token read with a fallback, like
+			<Code lang="css" inline content="var(--border_radius, 4px)" /> in the example, passes it,
+			because nothing in the style tells a token from a hook. And a real hook can fail it: one read
+			bare, or one the component sets from a prop. In your own components, drop the fallback when
+			the token always exists, and tag the real hooks. A common rule for a docs page: show the
+			documented entries when a component has any, else the likely hooks:
+		</p>
+		<Code
+			lang="ts"
+			content={`const properties = declaration.cssCustomProperties;
+const documented = properties.filter((p) => p.documented);
+const hooks = documented.length > 0 ? documented : properties.filter(isLikelyStylingHook);`}
+		/>
+		<p>
+			The other entries say which design tokens a component consumes, which suits an index of where
+			each token is used.
+		</p>
+		<p>
 			An entry maps onto a Custom Elements Manifest <code>cssProperties</code> entry field for field
-			(<code>name</code>, <code>description</code>, <code>syntax</code>, <code>default</code>);
-			<code>fallback</code>, <code>sourceLine</code>, and <code>documented</code> have no manifest
-			counterpart.
+			(<code>name</code>, <code>description</code>, <code>syntax</code>, <code>default</code>); the
+			other fields have no manifest counterpart, and a manifest lists only the hooks.
 		</p>
 	</TomeSection>
 
@@ -339,7 +391,11 @@ const shown = documented.length > 0 ? documented : declaration.cssCustomProperti
 			</li>
 			<li>
 				properties set from script (<code>style.setProperty</code>) or in a dynamic
-				<code>style</code> expression: they count as unset, so their fallback reads stay listed
+				<code>style</code> expression: they count as unset, so <code>setLocally</code> stays false
+			</li>
+			<li>
+				properties the component sets and never reads, such as one it sets for its children; where
+				and to what a property is set isn't recorded either
 			</li>
 			<li>
 				reads in another component: a wrapper documenting a property its child reads through

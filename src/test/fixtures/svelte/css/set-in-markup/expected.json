@@ -21,6 +21,36 @@
 			],
 			"cssCustomProperties": [
 				{
+					"name": "--a",
+					"fallback": "1px",
+					"sourceLine": 19,
+					"setLocally": true
+				},
+				{
+					"name": "--b",
+					"fallback": "1px",
+					"sourceLine": 19,
+					"setLocally": true
+				},
+				{
+					"name": "--c",
+					"fallback": "1px",
+					"sourceLine": 19,
+					"setLocally": true
+				},
+				{
+					"name": "--d",
+					"fallback": "1px",
+					"sourceLine": 19,
+					"setLocally": true
+				},
+				{
+					"name": "--e",
+					"fallback": "1px",
+					"sourceLine": 20,
+					"setLocally": true
+				},
+				{
 					"name": "--f",
 					"fallback": "1px",
 					"sourceLine": 20

@@ -279,10 +279,10 @@
 						<td>
 							<strong>Trigger:</strong> a component's <code>@cssprop</code> documents a default
 							(<code>[--a=1px]</code>, carried in <code>default</code>) that differs from the
-							fallback its style gives the property (<code>fallback</code>: the first
-							<code>var()</code> read's, or an <code>@property</code> rule's
-							<code>initial-value</code>), compared as text with whitespace runs collapsed, so an
-							equivalent spelling (<code>red</code> against <code>#f00</code>) warns too.
+							fallback its style gives the property (<code>fallback</code>: an
+							<code>@property</code> rule's <code>initial-value</code>, else that of the first
+							<code>var()</code> read with one), compared as text with whitespace runs collapsed, so
+							an equivalent spelling (<code>red</code> against <code>#f00</code>) warns too.
 							<code>line</code> is the read's. Not emitted when the style isn't read.
 							<strong>Consequence:</strong> none; the entry keeps both values.
 						</td>

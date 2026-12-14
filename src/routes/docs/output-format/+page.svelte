@@ -336,9 +336,10 @@
 		<TomeSection>
 			<TomeSectionHeader text="ComponentCssPropertyJson" />
 			<p>
-				A component's <code>cssCustomProperties</code> lists its styling API as
-				<DeclarationLink name="ComponentCssPropertyJson" /> entries, documented ones first (see
-				<TomeLink slug="component-styling" />):
+				A component's <code>cssCustomProperties</code> lists every CSS custom property its styles
+				read as <DeclarationLink name="ComponentCssPropertyJson" /> entries, documented ones first
+				(see <TomeLink slug="component-styling" />, which says how to find the styling hooks among
+				them):
 			</p>
 			<ul>
 				<li><code>name</code>: the property as written, <code>--</code> included</li>
@@ -349,9 +350,10 @@
 				</li>
 				<li>
 					<code>fallback</code>: what the style gives the property when unset, as source text: an
-					<code>@property</code> rule's <code>initial-value</code>, else the first read's fallback
-					(<Code lang="css" inline content="var(--a, var(--b))" /> gives
-					<Code lang="css" inline content="var(--b)" />)
+					<code>@property</code> rule's <code>initial-value</code>, else the fallback of the first
+					read with one (<Code lang="css" inline content="var(--a, var(--b))" /> gives
+					<Code lang="css" inline content="var(--b)" />); absent when every read is bare and no rule
+					gives an initial value
 				</li>
 				<li>
 					<code>default</code>: a <code>@cssprop</code> tag's bracketed default, the author's claim
@@ -359,9 +361,18 @@
 					<code>default ?? fallback</code>
 				</li>
 				<li>
-					<code>sourceLine</code>: the first read's line, or the tag's for a property never read
+					<code>sourceLine</code>: the line of the first read outside any fallback, else of the
+					first nested one, or the tag's for a property never read
 				</li>
 				<li><code>documented</code>: whether a <code>@cssprop</code> tag documents it</li>
+				<li>
+					<code>setLocally</code>: whether the component sets the property itself, in its style or
+					on one of its elements
+				</li>
+				<li>
+					<code>nestedInFallback</code>: whether every read sits inside another read's fallback
+					(<code>--b</code> in <Code lang="css" inline content="var(--a, var(--b))" />)
+				</li>
 			</ul>
 		</TomeSection>
 

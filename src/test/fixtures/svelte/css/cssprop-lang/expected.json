@@ -20,7 +20,7 @@
 	"diagnostics": [
 		{
 			"kind": "css_lang_unsupported",
-			"message": "The <style> is \"postcss\", not CSS, so the styling API isn't read.",
+			"message": "The <style> is \"postcss\", not CSS, so its CSS custom properties aren't read.",
 			"lang": "postcss",
 			"line": 7,
 			"column": 1,

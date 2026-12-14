@@ -871,12 +871,14 @@ const ComponentCssPropertyJsonEntries = {
 	 * `initial-value` of an `@property` rule for the name in the component's
 	 * style (a registered property is never unset, so its initial value
 	 * applies whatever a read falls back to), else the fallback of the first
-	 * `var()` read with one, the verbatim source text after the comma,
-	 * trimmed, comments included (`var(--a, var(--b, 1px))` gives
-	 * `var(--b, 1px)`). Empty for `var(--a,)`, a fallback of nothing. Absent
-	 * for a documented property no read gives a fallback. Code fact only;
-	 * the tag's claim is `default`, and `cssprop_default_mismatch` warns when
-	 * the two disagree.
+	 * `var()` read with one, an outermost read's before a nested one's, the
+	 * verbatim source text after the comma, trimmed, comments included
+	 * (`var(--a, var(--b, 1px))` gives `var(--b, 1px)`). Empty for
+	 * `var(--a,)`, a fallback of nothing. Absent when every read is bare
+	 * (`var(--a)`) and no rule gives an initial value, which is how a
+	 * consumer tells a property the style backs with a value from one it
+	 * doesn't. Code fact only; the tag's claim is `default`, and
+	 * `cssprop_default_mismatch` warns when the two disagree.
 	 */
 	fallback: s.optional(s.string),
 	/**
@@ -888,18 +890,36 @@ const ComponentCssPropertyJsonEntries = {
 	default: s.optional(s.string),
 	/**
 	 * 1-based line in the original `.svelte` source of the property's first
-	 * `var()` read, or for a documented property the component never reads,
-	 * of its `@cssprop` tag.
+	 * `var()` read, an outermost read before one nested in another's
+	 * fallback, or for a documented property the component never reads, of
+	 * its `@cssprop` tag.
 	 */
 	sourceLine: SourceLine,
 	/**
 	 * Whether a `@cssprop` tag in the component's doc comment documents the
-	 * property, as opposed to the fallback-read heuristic (or an `@property`
-	 * rule) finding it alone. A consumer can list only the documented
-	 * entries when a component has any, dropping the global tokens the
-	 * heuristic also catches.
+	 * property, as opposed to the component only reading it. The author's
+	 * word that the property is part of the styling API.
 	 */
-	documented: s.with_default(s.boolean, false)
+	documented: s.with_default(s.boolean, false),
+	/**
+	 * Whether the component sets the property itself: a `--a: …` declaration
+	 * anywhere in its `<style>`, a `style:--a` directive, or a `--a:` in a
+	 * `style` attribute on one of its elements. A `--a` or `style` attribute
+	 * on a child component sets nothing, since it styles the child. A name
+	 * set locally is usually the component's own plumbing, but the flag is
+	 * per name, not per element: a property set on one element and read on
+	 * another the set doesn't reach is still a consumer's to set there.
+	 * Where and to what it's set isn't recorded.
+	 */
+	setLocally: s.with_default(s.boolean, false),
+	/**
+	 * Whether every read of the property sits inside another read's
+	 * fallback (`var(--a, var(--b))` reads `--b` nested), so the property
+	 * only matters where the outer one is unset. Usually the global token a
+	 * hook defaults to. False once any read is outermost. About `var()`
+	 * nesting, not CSS rule nesting.
+	 */
+	nestedInFallback: s.with_default(s.boolean, false)
 };
 /** @nodocs */
 export interface ComponentCssPropertyJsonSchema extends s.Schema<
@@ -909,15 +929,17 @@ export interface ComponentCssPropertyJsonSchema extends s.Schema<
 	typeof ComponentCssPropertyJsonEntries
 > {}
 /**
- * A CSS custom property in a Svelte component's styling API: one a consumer
- * sets on the component (`<A --a_color="red" />`) or on an ancestor, read by
- * the component's styles.
+ * A CSS custom property a Svelte component's styles read: a styling hook a
+ * consumer sets on the component (`<A --a_color="red" />`) or on an
+ * ancestor, a design token, or the component's own plumbing, told apart by
+ * `documented`, `fallback`, `setLocally`, and `nestedInFallback`.
  *
  * Maps onto a Custom Elements Manifest `cssProperties` entry field for
- * field (`name`, `description`, `syntax`, `default`); `fallback`,
- * `sourceLine`, and `documented` have no CEM counterpart.
+ * field (`name`, `description`, `syntax`, `default`); the others have no
+ * CEM counterpart, and a manifest lists only the entries that are API.
  *
  * @see `ComponentDeclarationJson.cssCustomProperties` for which reads count
+ *   and which entries are styling hooks
  */
 export const ComponentCssPropertyJson: ComponentCssPropertyJsonSchema = s.object(
 	ComponentCssPropertyJsonEntries
@@ -1688,52 +1710,53 @@ const ComponentDeclarationJsonEntries = {
 	 */
 	acceptsChildren: s.with_default(s.boolean, false),
 	/**
-	 * The component's styling API: the CSS custom properties its styles read
-	 * with a fallback (`var(--a, 1px)`), the pattern Svelte's own docs give
-	 * for a component's styling hooks, or read bare and register with
-	 * `@property`, and leave for a consumer to set, plus the ones its doc
-	 * comment documents
-	 * with `@cssprop`. One entry per name: the documented ones first, in tag
-	 * order, then the rest in the order of each name's first read.
+	 * Every CSS custom property the component's styles read through `var()`,
+	 * plus the ones its doc comment documents with `@cssprop`. One entry per
+	 * name: the documented ones first, in tag order, then the rest in the
+	 * order of the reads their `sourceLine`s name.
 	 *
-	 * A read counts when it's an outermost `var()`, not one in another
-	 * `var()`'s fallback: `var(--a, var(--b))` reads `--a`, with `--b` the
-	 * fallback chain's global token. Reads anywhere in the top-level
-	 * `<style>` count, in `:global(…)` rules, nested rules,
-	 * `@media`/`@container`/`@supports` blocks, and keyframes alike, and so
-	 * do reads in the static text of the markup's `style` attributes and
-	 * `style:` directives on elements and `style` and `--a` attributes on
-	 * child components (`<Child --a="var(--b, 1px)" />` reads `--b`). A name
-	 * drops out when the component sets it itself: a `--a: …` declaration in
-	 * its `<style>`, a `style:--a` directive, or a `--a:` in a `style`
-	 * attribute on one of its elements. A `--a` or `style` attribute on a
-	 * child component sets nothing, since it styles the child. A name read
-	 * only without a fallback isn't listed, unless the style registers it
-	 * with `@property --a {…}`, whose `syntax` and `initial-value` the entry
-	 * carries (the last rule for a name wins; `inherits` isn't modeled); a
-	 * registered name nothing reads isn't listed either: bare reads are
-	 * mostly global design tokens. A global token read with a fallback is listed too; the author's
-	 * fix is to drop the fallback or to document the property with
-	 * `@cssprop`. There's deliberately no option to filter names at
-	 * analysis: the output keeps every read, and a consumer that wants less
-	 * filters it (to `documented` entries, say). Names are case-sensitive,
+	 * Reads anywhere in the top-level `<style>` count, in `:global(…)`
+	 * rules, nested rules, `@media`/`@container`/`@supports` blocks, and
+	 * keyframes alike, and so do reads in the static text of the markup's
+	 * `style` attributes and `style:` directives on elements and `style` and
+	 * `--a` attributes on child components (`<Child --a="var(--b, 1px)" />`
+	 * reads `--b`). A read nested in another's fallback counts too
+	 * (`var(--a, var(--b))` reads both). An `@property --a {…}` rule in the
+	 * style gives a read name its `syntax` and, as `fallback`, its
+	 * `initial-value` (the last rule for a name wins; `inherits` isn't
+	 * modeled); a registered name nothing reads isn't listed, and neither is
+	 * a name the component sets and never reads. Names are case-sensitive,
 	 * as in CSS.
+	 *
+	 * Most reads are global design tokens, so the entries carry the facts
+	 * that pick out the styling API, the properties left for a consumer to
+	 * set. A `documented` entry is API on the author's word. Of the rest, the
+	 * likely hooks are the ones with a `fallback` (`var(--a, 1px)`, the
+	 * pattern Svelte's own docs give for a component's styling hooks) or an
+	 * `@property` `syntax`, that the component doesn't set itself and reads
+	 * outside another read's fallback:
+	 * `!setLocally && !nestedInFallback && (fallback !== undefined || syntax !== undefined)`,
+	 * which `isLikelyStylingHook` applies, documented entries included.
+	 * That reading has false positives (a global token read with a fallback;
+	 * the author's fix is to drop the fallback) and misses (a hook read
+	 * bare, or set locally from a prop), which `@cssprop` settles either
+	 * way. There's deliberately no option to filter names at analysis: the
+	 * output keeps every read, and a consumer that wants less filters it.
 	 *
 	 * `@cssprop --a - Description 1` (or `@cssproperty`) in the component's
 	 * doc comment, the source that wins `docComment` (the in-script JSDoc
 	 * over the HTML `@component` comment, the losing one's tags ignored),
-	 * lists `--a` whatever the heuristic makes of it, `documented: true`, with
-	 * the tag's `description`, `syntax`, and `default`. It merges with the
-	 * read: a bare read, one nested in another's fallback, one the component
-	 * sets itself, or one in its markup's static style text counts, giving
-	 * `sourceLine` and `fallback`. A name the component never reads stays, at
-	 * the tag's line, and warns `unknown_cssprop`; a tag default the style's
-	 * fallback disagrees with warns `cssprop_default_mismatch`; a tag that
-	 * names no property warns `malformed_tag`, and one repeating a name
-	 * `duplicate_tag`, each dropped.
+	 * lists `--a` as `documented: true`, with the tag's `description`,
+	 * `syntax`, and `default`, merged with the name's read, which gives
+	 * `sourceLine`, `fallback`, `setLocally`, and `nestedInFallback`. A name
+	 * the component never reads stays, at the tag's line, and warns
+	 * `unknown_cssprop`; a tag default the style's fallback disagrees with
+	 * warns `cssprop_default_mismatch`; a tag that names no property warns
+	 * `malformed_tag`, and one repeating a name `duplicate_tag`, each
+	 * dropped.
 	 *
-	 * Without tags, empty when the component has no `<style>` and no markup
-	 * read, when its style's `lang` (or `type`) names a preprocessor language
+	 * Without tags, empty when the component reads no custom property, when
+	 * its style's `lang` (or `type`) names a preprocessor language
 	 * (`css_lang_unsupported`), or when Svelte's parser rejects the component
 	 * (`css_parse_failed`); tagged properties are listed even then.
 	 */

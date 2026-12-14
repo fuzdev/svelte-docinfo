@@ -71,6 +71,7 @@ export {
 	generateImport,
 	compactReplacer,
 	isKind,
+	isLikelyStylingHook,
 	typeJsonToTokens,
 	typeJsonToText
 } from './declaration-helpers.ts';
