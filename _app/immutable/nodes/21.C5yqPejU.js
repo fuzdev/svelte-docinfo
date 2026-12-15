@@ -1,1 +1,0 @@
-export{t as component}from"../chunks/BixowM5y.js";
