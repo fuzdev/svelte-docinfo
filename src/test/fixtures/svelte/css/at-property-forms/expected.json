@@ -1,0 +1,36 @@
+{
+	"path": "CssAtPropertyForms.svelte",
+	"declarations": [
+		{
+			"name": "CssAtPropertyForms",
+			"kind": "component",
+			"sourceLine": 1,
+			"cssCustomProperties": [
+				{
+					"name": "--a",
+					"fallback": "red",
+					"sourceLine": 18,
+					"registered": true,
+					"notInherited": true
+				},
+				{
+					"name": "--b",
+					"sourceLine": 18,
+					"registered": true
+				},
+				{
+					"name": "--c",
+					"syntax": "<color>",
+					"sourceLine": 18,
+					"registered": true
+				},
+				{
+					"name": "--d",
+					"fallback": "1px",
+					"sourceLine": 19
+				}
+			],
+			"lang": "js"
+		}
+	]
+}

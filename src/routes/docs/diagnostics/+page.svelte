@@ -359,8 +359,9 @@
 							<Code lang="svelte" inline content={'<' + 'style>'} /> names a preprocessor language
 							(<code>lang="scss"</code>, <code>lang="postcss"</code>,
 							<code>type="text/less"</code>), carried in <code>lang</code>.
-							<strong>Consequence:</strong> the style isn't read, so the component emits without
-							<code>cssCustomProperties</code> beyond its <code>@cssprop</code> tags.
+							<strong>Consequence:</strong> neither the style nor the markup's reads are read, so
+							the component emits without <code>cssCustomProperties</code> beyond its
+							<code>@cssprop</code> tags.
 						</td>
 					</tr>
 					<tr>

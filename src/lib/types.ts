@@ -863,7 +863,9 @@ const ComponentCssPropertyJsonEntries = {
 	 * braced syntax (`@cssprop {<color>} --a` gives `<color>`), else the
 	 * `syntax` descriptor of an `@property` rule for the name in the
 	 * component's style, its quotes stripped (`syntax: '<color>'` gives
-	 * `<color>`).
+	 * `<color>`), or the type of the rule's short form
+	 * (`@property --a <color>: red;`). Absent when neither gives one, even on
+	 * a `registered` entry, whose syntax CSS then defaults to `*`.
 	 */
 	syntax: s.optional(s.string),
 	/**
@@ -919,7 +921,35 @@ const ComponentCssPropertyJsonEntries = {
 	 * hook defaults to. False once any read is outermost. About `var()`
 	 * nesting, not CSS rule nesting.
 	 */
-	nestedInFallback: s.with_default(s.boolean, false)
+	nestedInFallback: s.with_default(s.boolean, false),
+	/**
+	 * Whether an `@property` rule in the component's style registers the
+	 * property, read as the CSS Properties and Values editor's draft reads
+	 * it: every descriptor optional, several names sharing one rule
+	 * (`@property --a, --b {…}`), and the short form
+	 * (`@property --a <length>: 0px;`). The rule counts at the top level and
+	 * in at-rule blocks (`@media`, `@supports`, `@container`, `@layer`,
+	 * `@scope`), not inside a style rule; in `@media` or `@supports` it counts
+	 * whatever the condition, though CSS applies it only while that holds.
+	 * Descriptors are taken as written, never checked against the syntax.
+	 * Browsers may still follow the published Level 1 (the Working Draft of
+	 * 26 March 2024), which ignores a rule missing `syntax` or `inherits`, or
+	 * missing `initial-value` under any syntax but `*`, and has no multi-name
+	 * or short form and no unquoted `syntax`; there, a registered entry may
+	 * register nothing.
+	 * Registering a property is the author's choice to
+	 * give it a type or a value, so it marks a likely hook. Svelte doesn't
+	 * scope `@property`, so the registration applies to the whole page.
+	 */
+	registered: s.with_default(s.boolean, false),
+	/**
+	 * Whether the `@property` rule registering the property says
+	 * `inherits: false`, so a value a consumer sets on the component or an
+	 * ancestor never reaches the elements that read it: not a hook, whatever
+	 * else the entry says. Only on a `registered` entry; an omitted
+	 * `inherits` is `true`.
+	 */
+	notInherited: s.with_default(s.boolean, false)
 };
 /** @nodocs */
 export interface ComponentCssPropertyJsonSchema extends s.Schema<
@@ -932,7 +962,8 @@ export interface ComponentCssPropertyJsonSchema extends s.Schema<
  * A CSS custom property a Svelte component's styles read: a styling hook a
  * consumer sets on the component (`<A --a_color="red" />`) or on an
  * ancestor, a design token, or the component's own plumbing, told apart by
- * `documented`, `fallback`, `setLocally`, and `nestedInFallback`.
+ * `documented`, `fallback`, `setLocally`, `nestedInFallback`, `registered`,
+ * and `notInherited`.
  *
  * Maps onto a Custom Elements Manifest `cssProperties` entry field for
  * field (`name`, `description`, `syntax`, `default`); the others have no
@@ -1722,10 +1753,11 @@ const ComponentDeclarationJsonEntries = {
 	 * `--a` attributes on child components (`<Child --a="var(--b, 1px)" />`
 	 * reads `--b`). A read nested in another's fallback counts too
 	 * (`var(--a, var(--b))` reads both). An `@property --a {…}` rule in the
-	 * style gives a read name its `syntax` and, as `fallback`, its
-	 * `initial-value` (the last rule for a name wins; `inherits` isn't
-	 * modeled); a registered name nothing reads isn't listed, and neither is
-	 * a name the component sets and never reads. Names are case-sensitive,
+	 * style marks a read name `registered`, `notInherited` under
+	 * `inherits: false`, and gives it its `syntax` and, as `fallback`, its
+	 * `initial-value` (the last rule for a name wins); a registered name
+	 * nothing reads isn't listed, and neither is a name the component sets
+	 * and never reads. Names are case-sensitive,
 	 * as in CSS.
 	 *
 	 * Most reads are global design tokens, so the entries carry the facts
@@ -1733,10 +1765,11 @@ const ComponentDeclarationJsonEntries = {
 	 * set. A `documented` entry is API on the author's word. Of the rest, the
 	 * likely hooks are the ones with a `fallback` (`var(--a, 1px)`, the
 	 * pattern Svelte's own docs give for a component's styling hooks) or an
-	 * `@property` `syntax`, that the component doesn't set itself and reads
-	 * outside another read's fallback:
-	 * `!setLocally && !nestedInFallback && (fallback !== undefined || syntax !== undefined)`,
-	 * which `isLikelyStylingHook` applies, documented entries included.
+	 * `@property` registration that inherits, that the component doesn't set
+	 * itself and reads outside another read's fallback:
+	 * `!setLocally && !nestedInFallback && !notInherited && (fallback !== undefined || registered)`,
+	 * which `isLikelyStylingHook` applies, documented entries included, and
+	 * `groupCssCustomProperties` splits the list by.
 	 * That reading has false positives (a global token read with a fallback;
 	 * the author's fix is to drop the fallback) and misses (a hook read
 	 * bare, or set locally from a prop), which `@cssprop` settles either
@@ -1748,7 +1781,8 @@ const ComponentDeclarationJsonEntries = {
 	 * over the HTML `@component` comment, the losing one's tags ignored),
 	 * lists `--a` as `documented: true`, with the tag's `description`,
 	 * `syntax`, and `default`, merged with the name's read, which gives
-	 * `sourceLine`, `fallback`, `setLocally`, and `nestedInFallback`. A name
+	 * `sourceLine`, `fallback`, `setLocally`, `nestedInFallback`,
+	 * `registered`, and `notInherited`. A name
 	 * the component never reads stays, at the tag's line, and warns
 	 * `unknown_cssprop`; a tag default the style's fallback disagrees with
 	 * warns `cssprop_default_mismatch`; a tag that names no property warns

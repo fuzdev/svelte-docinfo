@@ -10,6 +10,7 @@
 import { test, assert, describe } from 'vitest';
 import { join } from 'node:path';
 
+import { isLikelyStylingHook } from '#lib/declaration-helpers.ts';
 import { byKind } from '#lib/diagnostics.ts';
 import { createAnalysisSession } from '#lib/session.ts';
 import { createSourceOptions } from '#lib/source-config.ts';
@@ -28,6 +29,83 @@ const STYLED = (body: string): string => `<div class="a"></div>
 
 const namesOf = (component: { cssCustomProperties: Array<{ name: string }> }) =>
 	component.cssCustomProperties.map((property) => property.name);
+
+// the component-styling tome's example, verbatim: its JSON and its claims about each entry
+const TOME_EXAMPLE = `<!--
+@component
+A card.
+
+@cssprop {<length>} [--card_width=20rem] - the card's width
+@cssprop --card_padding - the inner padding
+-->
+<div class="card"></div>
+
+<style>
+	@property --card_padding {
+		syntax: '<length>';
+		inherits: true;
+		initial-value: 1rem;
+	}
+	.card {
+		width: var(--card_width, 20rem);
+		padding: var(--card_padding);
+		background: var(--card_bg, var(--shade_10));
+		border-radius: var(--border_radius, 4px);
+		color: var(--text_color);
+		--card_gap: 0.5rem;
+		gap: var(--card_gap);
+	}
+</style>
+`;
+
+describe('the component-styling tome', () => {
+	test("the example's output is what the tome shows", async () => {
+		const { modules, diagnostics } = await analyzeTestProject({
+			'src/lib/Card.svelte': TOME_EXAMPLE
+		});
+		assert.deepStrictEqual(diagnostics, []);
+		const properties = findComponent(modules, 'Card').cssCustomProperties;
+		const flags = {
+			documented: false,
+			setLocally: false,
+			nestedInFallback: false,
+			registered: false,
+			notInherited: false
+		};
+		assert.deepStrictEqual(properties, [
+			{
+				name: '--card_width',
+				description: "the card's width",
+				syntax: '<length>',
+				fallback: '20rem',
+				default: '20rem',
+				sourceLine: 17,
+				...flags,
+				documented: true
+			},
+			{
+				name: '--card_padding',
+				description: 'the inner padding',
+				syntax: '<length>',
+				fallback: '1rem',
+				sourceLine: 18,
+				...flags,
+				documented: true,
+				registered: true
+			},
+			{ name: '--card_bg', fallback: 'var(--shade_10)', sourceLine: 19, ...flags },
+			{ name: '--shade_10', sourceLine: 19, ...flags, nestedInFallback: true },
+			{ name: '--border_radius', fallback: '4px', sourceLine: 20, ...flags },
+			{ name: '--text_color', sourceLine: 21, ...flags },
+			{ name: '--card_gap', sourceLine: 23, ...flags, setLocally: true }
+		]);
+		// the tome's reading: `--border_radius` is the false positive it names
+		assert.deepStrictEqual(
+			properties.filter(isLikelyStylingHook).map(({ name }) => name),
+			['--card_width', '--card_padding', '--card_bg', '--border_radius']
+		);
+	});
+});
 
 describe('cssCustomProperties through a session', { timeout: 30_000 }, () => {
 	test('each query reports the cached reading, and an edit re-reads it', async () => {
@@ -77,7 +155,9 @@ describe('cssCustomProperties on re-exports', () => {
 				sourceLine: 4,
 				documented: false,
 				setLocally: false,
-				nestedInFallback: false
+				nestedInFallback: false,
+				registered: false,
+				notInherited: false
 			}
 		]);
 	});

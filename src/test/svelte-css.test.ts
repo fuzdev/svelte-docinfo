@@ -7,7 +7,7 @@
 
 import { test, assert, describe } from 'vitest';
 
-import { isLikelyStylingHook } from '#lib/declaration-helpers.ts';
+import { groupCssCustomProperties, isLikelyStylingHook } from '#lib/declaration-helpers.ts';
 import {
 	analyzeComponentCss,
 	documentCssProperties,
@@ -163,11 +163,18 @@ describe('analyzeComponentCss', () => {
 		const source =
 			"<div></div>\n<style>\n\t@property --a { syntax: '<color>'; inherits: true; initial-value: red; }\n\t@PROPERTY --b { SYNTAX: \"*\"; inherits: false }\n\t@property --c { syntax: '<length>'; initial-value: 1px }\n\t@property --d { syntax: '<length>'; initial-value: 1px }\n\t@property --e { syntax: '<length>'; initial-value: 1px }\n\t@property c { syntax: '*' }\n\t.a { color: var(--a); margin: var(--b); padding: var(--c, 2px); --d: 3px; width: var(--d); }\n</style>";
 		assert.deepEqual(analyzeComponentCss(source).properties, [
-			{ name: '--a', syntax: '<color>', fallback: 'red', sourceLine: 9 },
-			{ name: '--b', syntax: '*', sourceLine: 9 },
+			{ name: '--a', syntax: '<color>', fallback: 'red', sourceLine: 9, registered: true },
+			{ name: '--b', syntax: '*', sourceLine: 9, registered: true, notInherited: true },
 			// a registered property is never unset, so the initial value wins
-			{ name: '--c', syntax: '<length>', fallback: '1px', sourceLine: 9 },
-			{ name: '--d', syntax: '<length>', fallback: '1px', sourceLine: 9, setLocally: true }
+			{ name: '--c', syntax: '<length>', fallback: '1px', sourceLine: 9, registered: true },
+			{
+				name: '--d',
+				syntax: '<length>',
+				fallback: '1px',
+				sourceLine: 9,
+				setLocally: true,
+				registered: true
+			}
 			// `--e` is registered and never read
 		]);
 	});
@@ -178,7 +185,14 @@ describe('analyzeComponentCss', () => {
 		const css = analyzeComponentCss(source);
 		assert.deepEqual(css.properties, [
 			{ name: '--b', fallback: 'var(--a, blue)', sourceLine: 5 },
-			{ name: '--a', syntax: '<color>', fallback: 'red', sourceLine: 5, nestedInFallback: true }
+			{
+				name: '--a',
+				syntax: '<color>',
+				fallback: 'red',
+				sourceLine: 5,
+				nestedInFallback: true,
+				registered: true
+			}
 		]);
 		// a tagged registered name the component only reads nested keeps the registration
 		const { properties, mismatched } = documentCssProperties(
@@ -193,9 +207,94 @@ describe('analyzeComponentCss', () => {
 			default: 'red',
 			sourceLine: 5,
 			documented: true,
-			nestedInFallback: true
+			nestedInFallback: true,
+			registered: true
 		});
 		assert.deepEqual(mismatched, []);
+	});
+
+	test('@property reads as the editor draft: optional descriptors, several names, the short form', () => {
+		const source =
+			'<div></div>\n<style>\n\t@property --a, --b { syntax: <length>; INHERITS: FALSE; initial-value: 0px; }\n\t@property --c <color>: red;\n\t@property --d <integer>;\n\t@property --e:;\n\t@property --f { inherits: maybe; }\n\t.a { width: var(--a); height: var(--b); color: var(--c); order: var(--d, 1); content: var(--e); margin: var(--f); }\n</style>';
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			{
+				name: '--a',
+				syntax: '<length>',
+				fallback: '0px',
+				sourceLine: 8,
+				registered: true,
+				notInherited: true
+			},
+			{
+				name: '--b',
+				syntax: '<length>',
+				fallback: '0px',
+				sourceLine: 8,
+				registered: true,
+				notInherited: true
+			},
+			{ name: '--c', syntax: '<color>', fallback: 'red', sourceLine: 8, registered: true },
+			// no initial value, so a read's fallback still applies
+			{ name: '--d', syntax: '<integer>', fallback: '1', sourceLine: 8, registered: true },
+			// an empty initial value, like `var(--e,)`
+			{ name: '--e', fallback: '', sourceLine: 8, registered: true },
+			// an `inherits` that isn't `true` or `false` is ignored, leaving the default
+			{ name: '--f', sourceLine: 8, registered: true }
+		]);
+	});
+
+	test('@property counts in at-rule blocks, not in a style rule, and not over a bad name list', () => {
+		const source =
+			"<div></div>\n<style>\n\t@media (min-width: 1px) { @property --a { syntax: '*'; } }\n\t@layer b { @property --b { syntax: '*'; } }\n\t.c { @property --c { syntax: '*'; } }\n\t@property --d, e { syntax: '*'; }\n\t.f { color: var(--a) var(--b) var(--c) var(--d); }\n</style>";
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			{ name: '--a', syntax: '*', sourceLine: 7, registered: true },
+			{ name: '--b', syntax: '*', sourceLine: 7, registered: true },
+			{ name: '--c', sourceLine: 7 },
+			{ name: '--d', sourceLine: 7 }
+		]);
+	});
+
+	test('@property in @scope counts, as a global rule the scope leaves alone', () => {
+		const source =
+			"<div></div>\n<style>\n\t@scope (.a) { @property --a { syntax: '*'; } .b { color: var(--a); } }\n</style>";
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			{ name: '--a', syntax: '*', sourceLine: 3, registered: true }
+		]);
+	});
+
+	test('the last valid @property rule for a name wins whole, and an invalid one never does', () => {
+		const source =
+			"<div></div>\n<style>\n\t@property --a { syntax: '<length>'; inherits: false; initial-value: 1px; }\n\t@property --a {}\n\t@property --b { syntax: '<color>'; initial-value: red; }\n\t@property --b, c { syntax: '*'; inherits: false; }\n\t.d { width: var(--a, 2px); color: var(--b); }\n</style>";
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			// the later empty rule takes nothing from the earlier one, so the read's fallback applies
+			{ name: '--a', fallback: '2px', sourceLine: 7, registered: true },
+			// a rule naming an invalid name registers nothing, so the earlier rule stands
+			{ name: '--b', syntax: '<color>', fallback: 'red', sourceLine: 7, registered: true }
+		]);
+	});
+
+	test("@property in a bare :global block counts, as Svelte unwraps it, but not in a rule's", () => {
+		const source =
+			"<div></div>\n<style>\n\t:global { @property --a { syntax: '*'; } }\n\t:global(.b) { @property --b { syntax: '*'; } }\n\t.c { :global { @property --c { syntax: '*'; } } }\n\t@container (min-width: 1px) { :global { @property --d {} } }\n\t.e { color: var(--a) var(--b) var(--c) var(--d); }\n</style>";
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			{ name: '--a', syntax: '*', sourceLine: 7, registered: true },
+			{ name: '--b', sourceLine: 7 },
+			{ name: '--c', sourceLine: 7 },
+			{ name: '--d', sourceLine: 7, registered: true }
+		]);
+	});
+
+	test('the @property short form: a type() syntax, an unspaced type, and case', () => {
+		const source =
+			'<div></div>\n<style>\n\t@property --a TYPE(<length> | auto): 0;\n\t@property --b<color>: red;\n\t@PROPERTY --c {}\n\t@property --D {}\n\t.e { color: var(--a) var(--b) var(--c) var(--d); }\n</style>';
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			// the same syntax `@property --a { syntax: '<length> | auto'; }` gives
+			{ name: '--a', syntax: '<length> | auto', fallback: '0', sourceLine: 7, registered: true },
+			{ name: '--b', syntax: '<color>', fallback: 'red', sourceLine: 7, registered: true },
+			{ name: '--c', sourceLine: 7, registered: true },
+			// names are case-sensitive: `--D` registers nothing `var(--d)` reads
+			{ name: '--d', sourceLine: 7 }
+		]);
 	});
 
 	test("a child component's style prop is case-sensitive, an element's attribute isn't", () => {
@@ -252,6 +351,14 @@ describe('analyzeComponentCss', () => {
 				column: 3
 			});
 		}
+	});
+
+	test("an unsupported style language leaves the markup's reads unread too", () => {
+		const result = analyzeComponentCss(
+			'<div style="color: var(--a, red)"></div>\n<style lang="scss">b { color: var(--b, 1); }</style>'
+		);
+		assert.deepEqual(result.properties, []);
+		assert.strictEqual(result.problem?.kind, 'css_lang_unsupported');
 	});
 
 	test('lang="css" and type="text/css" read as CSS', () => {
@@ -349,32 +456,31 @@ describe('analyzeComponentCss nested and bare reads', () => {
 				"<style>\n\t@property --b { syntax: '*'; inherits: true; }\n\t.a { color: var(--b); }\n\t.c { color: var(--a, var(--b, red)); }\n</style>\n"
 			).properties,
 			[
-				{ name: '--b', syntax: '*', fallback: 'red', sourceLine: 3 },
+				{ name: '--b', syntax: '*', fallback: 'red', sourceLine: 3, registered: true },
 				{ name: '--a', fallback: 'var(--b, red)', sourceLine: 4 }
 			]
 		);
 	});
 
-	test('an @property rule with no syntax or initial value adds nothing to a bare read', () => {
+	test('an @property rule with no descriptors still registers, inheriting', () => {
 		assert.deepEqual(
-			analyzeComponentCss(
-				'<style>@property --b { inherits: true; } .a { color: var(--b); }</style>'
-			).properties,
-			[{ name: '--b', sourceLine: 1 }]
+			analyzeComponentCss('<style>@property --b {} .a { color: var(--b); }</style>').properties,
+			[{ name: '--b', sourceLine: 1, registered: true }]
 		);
 	});
 
-	test('isLikelyStylingHook picks unset, outermost names with a fallback or a syntax', () => {
+	test('isLikelyStylingHook picks unset, outermost, inherited names with a fallback or a registration', () => {
 		const { properties } = analyzeComponentCss(
-			"<div style:--e={x}></div>\n<style>\n\t@property --f { syntax: '<length>'; inherits: true; initial-value: 1px; }\n\t.a { color: var(--a, red); margin: var(--b); padding: var(--c, var(--d, 1px)); width: var(--e, 2px); height: var(--f); }\n</style>\n"
+			"<div style:--e={x}></div>\n<style>\n\t@property --f { syntax: '<length>'; inherits: true; initial-value: 1px; }\n\t@property --g {}\n\t@property --h { inherits: false; }\n\t.a { color: var(--a, red); margin: var(--b); padding: var(--c, var(--d, 1px)); width: var(--e, 2px); height: var(--f); top: var(--g); left: var(--h, 1px); }\n</style>\n"
 		);
 		assert.deepEqual(
 			properties.map(({ name }) => name),
-			['--a', '--b', '--c', '--d', '--e', '--f']
+			['--a', '--b', '--c', '--d', '--e', '--f', '--g', '--h']
 		);
+		// `--h` has a fallback, but a consumer's value never reaches it
 		assert.deepEqual(
 			properties.filter(isLikelyStylingHook).map(({ name }) => name),
-			['--a', '--c', '--f']
+			['--a', '--c', '--f', '--g']
 		);
 		// a documented entry is a hook whatever its read says
 		const documented = documentCssProperties(
@@ -384,8 +490,37 @@ describe('analyzeComponentCss nested and bare reads', () => {
 		).properties;
 		assert.deepEqual(
 			documented.filter(isLikelyStylingHook).map(({ name }) => name),
-			['--b', '--d', '--e', '--x', '--a', '--c', '--f']
+			['--b', '--d', '--e', '--x', '--a', '--c', '--f', '--g']
 		);
+	});
+
+	test('groupCssCustomProperties puts each entry in one group, in list order', () => {
+		const { properties } = documentCssProperties(
+			analyzeComponentCss(
+				'<div style:--a={x}></div>\n<style>\n\t.b { --c: 1px; color: var(--a, red) var(--b, red) var(--c) var(--d) var(--e, var(--f)); }\n</style>\n'
+			),
+			[{ name: '--c' }],
+			() => 1
+		);
+		const groups = groupCssCustomProperties(properties);
+		const names = (group: ReadonlyArray<{ name: string }>) => group.map(({ name }) => name);
+		// a documented entry is a hook even when the component sets it
+		assert.deepEqual(names(groups.hooks), ['--c', '--b', '--e']);
+		assert.deepEqual(names(groups.local), ['--a']);
+		assert.deepEqual(names(groups.reads), ['--d', '--f']);
+		assert.deepEqual(groupCssCustomProperties([]), { hooks: [], local: [], reads: [] });
+		// documenting a `notInherited` property is the author's word, so it's a hook;
+		// undocumented, it's only read
+		const registered = analyzeComponentCss(
+			'<div></div>\n<style>\n\t@property --a, --b { inherits: false; }\n\t.c { color: var(--a, red) var(--b, red); }\n</style>\n'
+		);
+		const regrouped = groupCssCustomProperties(
+			documentCssProperties(registered, [{ name: '--a' }], () => 1).properties
+		);
+		assert.deepEqual(names(regrouped.hooks), ['--a']);
+		assert.deepEqual(names(regrouped.local), []);
+		assert.deepEqual(names(regrouped.reads), ['--b']);
+		assert.strictEqual(regrouped.hooks[0]!.notInherited, true);
 	});
 
 	test("reads the markup's static style text, without a style", () => {
@@ -486,8 +621,15 @@ describe('documentCssProperties', () => {
 			() => 1
 		);
 		assert.deepEqual(properties, [
-			{ name: '--a', syntax: '<color> | none', fallback: 'red', sourceLine: 4, documented: true },
-			{ name: '--b', syntax: '<length>', sourceLine: 4, documented: true }
+			{
+				name: '--a',
+				syntax: '<color> | none',
+				fallback: 'red',
+				sourceLine: 4,
+				documented: true,
+				registered: true
+			},
+			{ name: '--b', syntax: '<length>', sourceLine: 4, documented: true, registered: true }
 		]);
 	});
 

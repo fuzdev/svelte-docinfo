@@ -421,15 +421,18 @@ export const typeJsonToText = (node: TypeJson): string =>
  *
  * A `documented` entry is one on the author's word. An undocumented entry is
  * read as one when it has a `fallback` (`var(--a, 1px)`, the pattern Svelte's
- * docs give for a component's styling hooks) or an `@property` `syntax`, and
- * the component neither sets it itself nor reads it only inside another
- * read's fallback. That's a reading, not a fact: a global token read with a
- * fallback passes, and a hook read bare, or set from a prop, doesn't, which
- * `@cssprop` settles either way.
+ * docs give for a component's styling hooks) or is `registered` by an
+ * `@property` rule, and the component neither sets it itself nor reads it
+ * only inside another read's fallback, nor registers it `notInherited`, which
+ * keeps a consumer's value from reaching it. That's a reading, not a fact: a
+ * global token read with a fallback passes, and a hook read bare, or set from
+ * a prop, doesn't, which `@cssprop` settles either way.
  *
  * Takes wire entries as they are, with or without their defaults restored.
  *
  * @param property - an entry of `ComponentDeclarationJson.cssCustomProperties`
+ *
+ * @see `groupCssCustomProperties` to split the whole list
  *
  * @example
  * ```ts
@@ -441,7 +444,49 @@ export const isLikelyStylingHook = (property: ComponentCssPropertyJsonInput): bo
 	!!property.documented ||
 	(!property.setLocally &&
 		!property.nestedInFallback &&
-		(property.fallback !== undefined || property.syntax !== undefined));
+		!property.notInherited &&
+		(property.fallback !== undefined || !!property.registered));
+
+/** A component's CSS custom properties split by role (`groupCssCustomProperties`). */
+export interface CssCustomPropertyGroups<T extends ComponentCssPropertyJsonInput> {
+	/** The styling hooks, documented ones first: every entry `isLikelyStylingHook` passes. */
+	hooks: Array<T>;
+	/**
+	 * The undocumented entries the component sets itself (`setLocally`): its
+	 * own plumbing, or a hook with a default only a value on the same element
+	 * overrides.
+	 */
+	local: Array<T>;
+	/** The rest, the properties the component only reads: mostly design tokens. */
+	reads: Array<T>;
+}
+
+/**
+ * Split a component's CSS custom properties into its styling hooks, the ones
+ * it sets itself, and the ones it only reads, each entry in exactly one group
+ * and each group in the list's order. The split a component's docs usually
+ * show: the hooks as its styling API (marking the undocumented ones as
+ * inferred when both kinds appear), the rest as context.
+ *
+ * @param properties - `ComponentDeclarationJson.cssCustomProperties`, wire
+ *   entries with or without their defaults restored
+ *
+ * @example
+ * ```ts
+ * const {hooks, local, reads} = groupCssCustomProperties(component.cssCustomProperties);
+ * ```
+ */
+export const groupCssCustomProperties = <T extends ComponentCssPropertyJsonInput>(
+	properties: ReadonlyArray<T>
+): CssCustomPropertyGroups<T> => {
+	const groups: CssCustomPropertyGroups<T> = { hooks: [], local: [], reads: [] };
+	for (const property of properties) {
+		if (isLikelyStylingHook(property)) groups.hooks.push(property);
+		else if (property.setLocally) groups.local.push(property);
+		else groups.reads.push(property);
+	}
+	return groups;
+};
 
 // Narrowed Declaration Types
 

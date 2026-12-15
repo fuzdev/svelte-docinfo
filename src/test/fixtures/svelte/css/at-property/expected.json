@@ -10,18 +10,22 @@
 					"name": "--a",
 					"syntax": "<color>",
 					"fallback": "red",
-					"sourceLine": 19
+					"sourceLine": 19,
+					"registered": true
 				},
 				{
 					"name": "--b",
 					"syntax": "<length>",
 					"fallback": "1px",
-					"sourceLine": 20
+					"sourceLine": 20,
+					"registered": true
 				},
 				{
 					"name": "--c",
 					"syntax": "*",
-					"sourceLine": 21
+					"sourceLine": 21,
+					"registered": true,
+					"notInherited": true
 				}
 			],
 			"lang": "js"

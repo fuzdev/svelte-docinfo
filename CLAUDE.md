@@ -301,8 +301,9 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
 - `declaration-helpers.ts` — `getDisplayName`, `generateImport` (`specifier: 'source'`
   for a package exporting source extensions), `compactReplacer`,
   `isKind`, `isLikelyStylingHook` (the documented and likely-hook entries of
-  `cssCustomProperties`), and the renderer contract `typeJsonToTokens`/`typeJsonToText` (a corpus test
-  tokenizes every fixture tree).
+  `cssCustomProperties`) and `groupCssCustomProperties` (hooks, local, reads), and the
+  renderer contract `typeJsonToTokens`/`typeJsonToText` (a corpus test tokenizes every
+  fixture tree).
 - `postprocess.ts` — pure passes: `mergeReExports`, `resolveComponentAliases`,
   `findDuplicates`, `sortModules` (phase 2), and `computeDependents` (run by
   `session.query` before `analyzeCore`); `resolveExportSurface`; `compareStrings`.
@@ -452,18 +453,25 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
   entries carry the facts a consumer picks the styling API by:
   - `fallback` — verbatim; an outermost read's before a nested one's. An
     `@property --x {…}` rule supplies `syntax` and, as `fallback`, `initial-value` (a
-    registered property is never unset, so it wins over a read's fallback; the last rule
-    for a name wins; `inherits` isn't modeled). Absent when every read is bare and no rule
-    gives an initial value.
+    property with an initial value is never unset, so it wins over a read's fallback; the
+    last rule for a name wins). Absent when every read is bare and no rule gives an
+    initial value.
+  - `registered` / `notInherited` — an `@property` rule registers the name, and says
+    `inherits: false`. Rules read as the CSS Properties and Values editor's draft
+    (`readPropertyRule`): every descriptor optional (`inherits` defaults to `true`), several
+    names per rule, the short form `@property --x <length>: 0px;`; at the top level and in
+    at-rule blocks, never inside a style rule. Descriptor values aren't checked against the
+    syntax.
   - `setLocally` — the component sets the name itself: a `--x:` declaration in its style,
     a `style:--x` directive, or `--x:` in an element's `style` attribute (a child
     component's `--x` or `style` attribute sets nothing). Per name; where and to what isn't
     recorded.
   - `nestedInFallback` — every read of the name sits in another read's fallback.
   - The likely hooks, by the pattern Svelte's docs give, are the documented entries plus
-    `!setLocally && !nestedInFallback && (fallback !== undefined || syntax !== undefined)`:
+    `!setLocally && !nestedInFallback && !notInherited && (fallback !== undefined || registered)`:
     `isLikelyStylingHook` (`declaration-helpers.ts`), a consumer helper the analyzer never
-    applies.
+    applies; `groupCssCustomProperties` splits the list into those hooks, the undocumented
+    entries set locally, and the rest.
   - Entries sit at the name's first outermost read, else its first nested one
     (`sourceLine`), in that order across style and markup. A name set and never read, and
     a registered name nothing reads, aren't listed.
@@ -476,9 +484,9 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
     `docComment` only (the loser's are ignored, as its other tags are; `duplicate_comment`
     warns whenever both sources carry content, a tags-only JSDoc included). Each tag is an
     entry, `documented: true`, with the tag's `description`/`syntax`/`default`; the style's
-    facts (`fallback`, `sourceLine`, `setLocally`, `nestedInFallback`) sit beside them,
-    never overwritten, and a `default` the `fallback` disagrees with (whitespace runs
-    aside) warns `cssprop_default_mismatch`. Documented entries come first in tag order,
+    facts (`fallback`, `sourceLine`, `setLocally`, `nestedInFallback`, `registered`,
+    `notInherited`) sit beside them, never overwritten, and a `default` the `fallback`
+    disagrees with (whitespace runs aside) warns `cssprop_default_mismatch`. Documented entries come first in tag order,
     then the other reads in theirs. A tagged name merges with its read's entry (taking an
     `@property` `syntax` when the tag gives none). An
     unread name stays at the tag's line (`findCsspropTagLine`) and warns
@@ -556,7 +564,8 @@ placeholder for a Svelte file whose transform threw).
 - `enum` — `members`
 - `component` — `props`, `externalTypes`, `acceptsChildren`, `cssCustomProperties`
   (`ComponentCssPropertyJson`: `name`, `description`, `syntax`, `fallback`, `default`,
-  `sourceLine`, `documented`, `setLocally`, `nestedInFallback`), `lang`
+  `sourceLine`, `documented`, `setLocally`, `nestedInFallback`, `registered`,
+  `notInherited`), `lang`
 - `snippet` — `parameters`
 - `namespace` — `module`
 - members: `function` — the `function` variant's fields, plus `optional`, `property`,
@@ -787,8 +796,12 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   properties set from script (`style.setProperty`), a dynamic `style={…}` value, or an
   expression in a `style` attribute's property position (`style="{a}: 1"`) count as unset,
   so `setLocally` stays false. A name the component sets and never reads isn't listed, and
-  a set's selector and value aren't recorded. An `@property` rule's `inherits: false`, which
-  keeps an ancestor's value from reaching the component, isn't modeled.
+  a set's selector and value aren't recorded. An `@property` rule is read by the editor's
+  draft. Browsers may still follow the published Level 1 (the Working Draft of 26 March
+  2024), which ignores a rule missing `syntax` or `inherits`, or missing `initial-value`
+  under any syntax but `*`, and has no multi-name or short form and no unquoted `syntax`;
+  there, a `registered` entry may register nothing. A registration in `@media` or `@supports`
+  counts whatever the condition, where CSS applies it only while the condition holds.
 - A runes component's `<slot />` doesn't set `acceptsChildren`.
 - Legacy components: named slots, slot props, and events aren't modeled. Two export forms
   follow svelte2tsx where it departs from Svelte: `export let a; export {a as b}` keeps

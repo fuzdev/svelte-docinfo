@@ -36,7 +36,8 @@
 					"fallback": "4px",
 					"default": "3px",
 					"sourceLine": 20,
-					"documented": true
+					"documented": true,
+					"registered": true
 				},
 				{
 					"name": "--c",

@@ -267,7 +267,10 @@ Where each behavior is locked. Unit and behavior-level mechanics live in
   attributes, in source order with the style's, a bare directive read
   included and a name set and never read left out (`markup-reads`);
   `@property` rules giving reads their `syntax` and `initial-value`, the
-  latter over a read's fallback (`at-property`); a legacy component (`legacy`), a template-only one
+  latter over a read's fallback, and `inherits: false` as `notInherited` (`at-property`);
+  the editor's-draft reading: an empty rule registering, a rule in `@media` counting
+  and one in a style rule not (`at-property-forms`; the multi-name and short forms,
+  which svelte-check's CSS service rejects, are in `svelte-css.test.ts`); a legacy component (`legacy`), a template-only one
   (`template-only`); a preprocessor `lang` warning `css_lang_unsupported`
   (`lang-postcss`). `@cssprop` tags (`cssprop-*`): in the HTML comment, a
   bare read, a fallback read merging, `@cssproperty` with a `{<color>}` syntax,

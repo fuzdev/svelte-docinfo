@@ -346,7 +346,7 @@
 				<li><code>description</code>: from a <code>@cssprop</code> tag</li>
 				<li>
 					<code>syntax</code>: a tag's braced syntax, else an <code>@property</code> rule's
-					<code>syntax</code> descriptor
+					<code>syntax</code> descriptor or short-form type
 				</li>
 				<li>
 					<code>fallback</code>: what the style gives the property when unset, as source text: an
@@ -372,6 +372,15 @@
 				<li>
 					<code>nestedInFallback</code>: whether every read sits inside another read's fallback
 					(<code>--b</code> in <Code lang="css" inline content="var(--a, var(--b))" />)
+				</li>
+				<li>
+					<code>registered</code>: whether an <code>@property</code> rule in the component's style
+					registers the property
+				</li>
+				<li>
+					<code>notInherited</code>: whether that rule says
+					<Code lang="css" inline content="inherits: false" />, so a consumer's value never reaches
+					it
 				</li>
 			</ul>
 		</TomeSection>

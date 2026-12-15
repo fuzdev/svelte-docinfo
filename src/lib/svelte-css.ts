@@ -1,8 +1,8 @@
 /**
  * The CSS custom properties a Svelte component reads through `var()`, each
  * with what its styles say of it: the fallback a read gives, an `@property`
- * registration, whether the component sets it itself, and whether it's read
- * only inside another read's fallback
+ * registration and whether it inherits, whether the component sets it
+ * itself, and whether it's read only inside another read's fallback
  * (`ComponentDeclarationJson.cssCustomProperties`).
  *
  * Svelte's own parser reads the component, with script content blanked, so
@@ -377,11 +377,80 @@ interface FirstRead {
 
 /** What an `@property` rule registers for a custom property. */
 interface RegisteredProperty {
-	/** The `syntax` descriptor's value, its quotes stripped (`'<color>'` gives `<color>`). */
+	/**
+	 * The `syntax` descriptor's value, its quotes stripped (`'<color>'` gives
+	 * `<color>`), or the short form's type; absent when the rule gives none.
+	 */
 	syntax?: string;
-	/** The `initial-value` descriptor's value, trimmed. */
+	/** The `initial-value` descriptor's value, or the short form's, trimmed. */
 	initialValue?: string;
+	/** The `inherits` descriptor, `true` when omitted or neither `true` nor `false`. */
+	inherits: boolean;
 }
+
+/** A custom property name, as `@property` takes it. */
+const PROPERTY_RULE_NAME = /^--[\w\-\u0080-\uffff]+$/;
+
+/**
+ * The registrations an `@property` rule makes, by name, as the CSS
+ * Properties and Values editor's draft reads it: every descriptor optional
+ * (an omitted `inherits` is `true`), several names sharing one block
+ * (`@property --a, --b {…}`), and the short statement form
+ * (`@property --a <length>: 0px;`). A prelude that isn't a name list
+ * registers nothing. A descriptor's value is taken as written, never
+ * checked against the syntax it names.
+ */
+const readPropertyRule = (node: AST.CSS.Atrule): Map<string, RegisteredProperty> => {
+	const registrations: Map<string, RegisteredProperty> = new Map();
+	const prelude = node.prelude.trim();
+	let names: Array<string>;
+	const registration: RegisteredProperty = { inherits: true };
+	if (node.block) {
+		names = prelude.split(',').map((name) => name.trim());
+		for (const child of node.block.children) {
+			if (child.type !== 'Declaration') continue;
+			const property = child.property.toLowerCase();
+			const value = child.value.trim();
+			if (property === 'syntax') registration.syntax = unquoteCssString(value);
+			else if (property === 'initial-value') registration.initialValue = value;
+			else if (property === 'inherits') {
+				const keyword = value.toLowerCase();
+				if (keyword === 'true' || keyword === 'false') registration.inherits = keyword === 'true';
+			}
+		}
+	} else {
+		// the statement form: a name, an optional type, then `: value` (empty
+		// allowed); a `<` ends the name unspaced, as it ends an ident
+		const name = /^[^\s:<]+/.exec(prelude)?.[0] ?? '';
+		names = [name];
+		const rest = prelude.slice(name.length);
+		const colon = rest.indexOf(':');
+		const type = (colon === -1 ? rest : rest.slice(0, colon)).trim();
+		// `type(<length> | auto)` is the `syntax` descriptor's `<length> | auto`
+		const syntax = /^type\(([\s\S]*)\)$/i.exec(type)?.[1]?.trim() ?? type;
+		if (syntax) registration.syntax = syntax;
+		if (colon !== -1) registration.initialValue = rest.slice(colon + 1).trim();
+	}
+	if (!names.every((name) => PROPERTY_RULE_NAME.test(name))) return registrations;
+	for (const name of names) registrations.set(name, registration);
+	return registrations;
+};
+
+/**
+ * Whether a rule is Svelte's bare `:global { … }` block, which the compiler
+ * unwraps, so what it holds lands at the block's own level: an `@property`
+ * in a top-level one registers.
+ */
+const isGlobalBlock = (node: AST.CSS.Rule): boolean => {
+	const complex = node.prelude.children;
+	if (complex.length !== 1) return false;
+	const relative = complex[0]!.children;
+	if (relative.length !== 1) return false;
+	const { combinator, selectors } = relative[0]!;
+	if (combinator || selectors.length !== 1) return false;
+	const selector = selectors[0]!;
+	return selector.type === 'PseudoClassSelector' && selector.name === 'global' && !selector.args;
+};
 
 /** A CSS string's content when `value` is one quoted string, else `value` as is. */
 const unquoteCssString = (value: string): string => {
@@ -397,7 +466,10 @@ const unquoteCssString = (value: string): string => {
  * `reads`, and the reads nested in their fallbacks into `nestedReads`, in
  * source order, at every depth: rules, nested rules, and at-rule blocks
  * (`@media`, keyframes, …). An `@property` rule's own descriptors aren't
- * reads; of several rules for one name the last wins, as in CSS.
+ * reads; of several rules for one name the last wins, as in CSS. An
+ * `@property` rule counts at the top level and in at-rule blocks, never
+ * inside a style rule, where CSS nesting doesn't allow it (`inStyleRule`);
+ * a bare `:global { … }` block isn't one, since Svelte unwraps it.
  */
 const collectStylesheet = (
 	nodes: ReadonlyArray<CssNode>,
@@ -405,7 +477,8 @@ const collectStylesheet = (
 	defined: Set<string>,
 	registered: Map<string, RegisteredProperty>,
 	reads: Array<NamedRead>,
-	nestedReads: Array<NamedRead>
+	nestedReads: Array<NamedRead>,
+	inStyleRule = false
 ): void => {
 	for (const node of nodes) {
 		if (node.type === 'Declaration') {
@@ -419,19 +492,20 @@ const collectStylesheet = (
 				nestedReads
 			);
 		} else if (node.type === 'Atrule' && node.name.toLowerCase() === 'property') {
-			const name = node.prelude.trim();
-			if (!name.startsWith('--')) continue;
-			const registration: RegisteredProperty = {};
-			for (const child of node.block?.children ?? []) {
-				if (child.type !== 'Declaration') continue;
-				const property = child.property.toLowerCase();
-				const value = child.value.trim();
-				if (property === 'syntax') registration.syntax = unquoteCssString(value);
-				else if (property === 'initial-value') registration.initialValue = value;
+			if (inStyleRule) continue;
+			for (const [name, registration] of readPropertyRule(node)) {
+				registered.set(name, registration);
 			}
-			registered.set(name, registration);
 		} else if (node.block) {
-			collectStylesheet(node.block.children, svelteSource, defined, registered, reads, nestedReads);
+			collectStylesheet(
+				node.block.children,
+				svelteSource,
+				defined,
+				registered,
+				reads,
+				nestedReads,
+				inStyleRule || (node.type === 'Rule' && !isGlobalBlock(node))
+			);
 		}
 	}
 };
@@ -445,7 +519,8 @@ const VAR_CALL = /var\(/i;
  * Read the custom properties a component's top-level `<style>` and its
  * markup's static style text read through `var()`, one entry per name, with
  * the facts that tell a styling hook from the rest: the fallback, an
- * `@property` registration, `setLocally`, and `nestedInFallback`. The policy
+ * `@property` registration (`registered`, `notInherited`), `setLocally`,
+ * and `nestedInFallback`. The policy
  * is `ComponentDeclarationJson.cssCustomProperties`'s.
  *
  * An entry sits at the name's first outermost read, or at its first nested
@@ -543,7 +618,9 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 			...(fallback !== undefined && { fallback }),
 			sourceLine: lineAt(lineStarts, read.offset),
 			...((defined.has(name) || setInMarkup.has(name)) && { setLocally: true }),
-			...(!readOutermost.has(name) && { nestedInFallback: true })
+			...(!readOutermost.has(name) && { nestedInFallback: true }),
+			...(registration && { registered: true }),
+			...(registration?.inherits === false && { notInherited: true })
 		});
 	}
 	return { properties };
@@ -570,8 +647,8 @@ const cssValuesEqual = (a: string, b: string): boolean =>
  * Each tag is an entry, `documented: true`, in tag order, ahead of the
  * undocumented reads, which keep their order. The tag gives `description`,
  * `syntax`, and `default`; the style gives `fallback`, `sourceLine`,
- * `setLocally`, and `nestedInFallback`, so the two never overwrite each
- * other. A tagged name the component reads takes its read's entry whole, with
+ * `setLocally`, `nestedInFallback`, `registered`, and `notInherited`, so
+ * the two never overwrite each other. A tagged name the component reads takes its read's entry whole, with
  * the read's `@property` `syntax` when the tag gives none. A tagged name the
  * component never reads is kept at its tag's line and reported in `unread`;
  * a tag default that disagrees with the fallback, whitespace runs aside, is
@@ -605,7 +682,9 @@ export const documentCssProperties = (
 			sourceLine: read ? read.sourceLine : tagLineOf(tag.name),
 			documented: true,
 			...(read?.setLocally && { setLocally: true }),
-			...(read?.nestedInFallback && { nestedInFallback: true })
+			...(read?.nestedInFallback && { nestedInFallback: true }),
+			...(read?.registered && { registered: true }),
+			...(read?.notInherited && { notInherited: true })
 		};
 		properties.push(property);
 		if (!read && !css.problem) unread.push(property);
