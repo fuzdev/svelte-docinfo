@@ -437,6 +437,23 @@ const readPropertyRule = (node: AST.CSS.Atrule): Map<string, RegisteredProperty>
 };
 
 /**
+ * The at-rules whose blocks hold rules, where an `@property` registers:
+ * the conditional group rules (css-conditional-3, -5), `@layer`, `@scope`
+ * (css-cascade-6, which leaves a name-defining rule in it unscoped), and
+ * `@starting-style`, which groups style rules (css-transitions-2; no spec
+ * says either way for `@property` there). Not `@keyframes` (keyframe blocks
+ * only) or the descriptor blocks (`@font-face`, `@page`, `@counter-style`).
+ */
+const PROPERTY_RULE_BLOCKS: ReadonlySet<string> = new Set([
+	'media',
+	'supports',
+	'container',
+	'layer',
+	'scope',
+	'starting-style'
+]);
+
+/**
  * Whether a rule is Svelte's bare `:global { … }` block, which the compiler
  * unwraps, so what it holds lands at the block's own level: an `@property`
  * in a top-level one registers.
@@ -467,9 +484,11 @@ const unquoteCssString = (value: string): string => {
  * source order, at every depth: rules, nested rules, and at-rule blocks
  * (`@media`, keyframes, …). An `@property` rule's own descriptors aren't
  * reads; of several rules for one name the last wins, as in CSS. An
- * `@property` rule counts at the top level and in at-rule blocks, never
- * inside a style rule, where CSS nesting doesn't allow it (`inStyleRule`);
- * a bare `:global { … }` block isn't one, since Svelte unwraps it.
+ * `@property` rule counts at the top level and in the at-rule blocks that
+ * hold rules (`PROPERTY_RULE_BLOCKS`), never inside a style rule, where CSS
+ * nesting doesn't allow it, or a block of keyframes or descriptors
+ * (`registers`); a bare `:global { … }` block passes it through, since
+ * Svelte unwraps it.
  */
 const collectStylesheet = (
 	nodes: ReadonlyArray<CssNode>,
@@ -478,7 +497,7 @@ const collectStylesheet = (
 	registered: Map<string, RegisteredProperty>,
 	reads: Array<NamedRead>,
 	nestedReads: Array<NamedRead>,
-	inStyleRule = false
+	registers = true
 ): void => {
 	for (const node of nodes) {
 		if (node.type === 'Declaration') {
@@ -492,7 +511,7 @@ const collectStylesheet = (
 				nestedReads
 			);
 		} else if (node.type === 'Atrule' && node.name.toLowerCase() === 'property') {
-			if (inStyleRule) continue;
+			if (!registers) continue;
 			for (const [name, registration] of readPropertyRule(node)) {
 				registered.set(name, registration);
 			}
@@ -504,7 +523,10 @@ const collectStylesheet = (
 				registered,
 				reads,
 				nestedReads,
-				inStyleRule || (node.type === 'Rule' && !isGlobalBlock(node))
+				registers &&
+					(node.type === 'Rule'
+						? isGlobalBlock(node)
+						: PROPERTY_RULE_BLOCKS.has(node.name.toLowerCase()))
 			);
 		}
 	}

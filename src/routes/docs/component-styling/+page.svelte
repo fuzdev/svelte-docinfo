@@ -318,11 +318,12 @@ const {hooks, local, reads} = groupCssCustomProperties(declaration.cssCustomProp
 			(<Code lang="css" inline content={'@property --a, --b { … }'} />), and the short form
 			<Code lang="css" inline content="@property --a <length>: 0px;" /> gives a syntax and an
 			initial value. A rule counts at the top level and in <code>@media</code>,
-			<code>@supports</code>, <code>@container</code>, <code>@layer</code>, and <code>@scope</code>
-			blocks, not inside a style rule. One in <code>@media</code> or <code>@supports</code> counts
-			whatever the condition, though the browser applies it only while the condition holds.
-			Descriptor values are taken as written, never checked against the syntax. Svelte doesn't scope
-			<code>@property</code>, so a registration applies to the whole page.
+			<code>@supports</code>, <code>@container</code>, <code>@layer</code>, <code>@scope</code>, and
+			<code>@starting-style</code> blocks, not inside a style rule, <code>@keyframes</code>, or a
+			descriptor block like <code>@font-face</code>. One in <code>@media</code> or
+			<code>@supports</code> counts whatever the condition, though the browser applies it only while
+			the condition holds. Descriptor values are taken as written, never checked against the syntax.
+			Svelte doesn't scope <code>@property</code>, so a registration applies to the whole page.
 		</p>
 		<p>
 			Browsers may still follow the
@@ -396,6 +397,10 @@ const {hooks, local, reads} = groupCssCustomProperties(declaration.cssCustomProp
 	<TomeSection>
 		<TomeSectionHeader text="What isn't read" />
 		<ul>
+			<li>
+				a registration in another component: an <code>@property</code> rule applies to the whole
+				page, but only the component holding it marks its reads <code>registered</code>
+			</li>
 			<li>
 				a read in a dynamic expression: <code>style={'{…}'}</code>,
 				<code>style:color={'{…}'}</code>, or an expression inside a <code>style</code> attribute

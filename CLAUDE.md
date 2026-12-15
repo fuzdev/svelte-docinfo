@@ -460,8 +460,9 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
     `inherits: false`. Rules read as the CSS Properties and Values editor's draft
     (`readPropertyRule`): every descriptor optional (`inherits` defaults to `true`), several
     names per rule, the short form `@property --x <length>: 0px;`; at the top level and in
-    at-rule blocks, never inside a style rule. Descriptor values aren't checked against the
-    syntax.
+    the at-rule blocks that hold rules (`PROPERTY_RULE_BLOCKS`: conditional groups, `@layer`,
+    `@scope`, `@starting-style`) or a bare `:global {}`, never inside a style rule,
+    keyframes, or a descriptor block. Descriptor values aren't checked against the syntax.
   - `setLocally` — the component sets the name itself: a `--x:` declaration in its style,
     a `style:--x` directive, or `--x:` in an element's `style` attribute (a child
     component's `--x` or `style` attribute sets nothing). Per name; where and to what isn't
@@ -779,6 +780,8 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   or in a `<svelte:head>` `<style>` isn't a read, so a `@cssprop` for it warns
   `unknown_cssprop`. So does one on a wrapper component whose child reads the property
   through inheritance: reads aren't resolved across components.
+- An `@property` rule registers its property for the whole page (Svelte doesn't scope it),
+  but only the component holding the rule marks its reads `registered`.
 - `cssprop_default_mismatch` compares text, so an equivalent spelling (`red` against
   `#f00`) warns.
 - Silently dropped: indirect external re-exports, unresolvable specifiers, the type-only

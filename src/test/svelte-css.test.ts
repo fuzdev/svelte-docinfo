@@ -254,6 +254,18 @@ describe('analyzeComponentCss', () => {
 		]);
 	});
 
+	test('@property counts in no keyframes or descriptor block', () => {
+		const source =
+			"<div></div>\n<style>\n\t@keyframes k { @property --a { syntax: '*'; } from { color: red; } }\n\t@font-face { @property --b {} }\n\t@page { @property --c {} }\n\t@starting-style { @property --d {} }\n\t@media print { @keyframes j { @property --e {} } }\n\t.f { color: var(--a) var(--b) var(--c) var(--d) var(--e); }\n</style>";
+		assert.deepEqual(analyzeComponentCss(source).properties, [
+			{ name: '--a', sourceLine: 8 },
+			{ name: '--b', sourceLine: 8 },
+			{ name: '--c', sourceLine: 8 },
+			{ name: '--d', sourceLine: 8, registered: true },
+			{ name: '--e', sourceLine: 8 }
+		]);
+	});
+
 	test('@property in @scope counts, as a global rule the scope leaves alone', () => {
 		const source =
 			"<div></div>\n<style>\n\t@scope (.a) { @property --a { syntax: '*'; } .b { color: var(--a); } }\n</style>";

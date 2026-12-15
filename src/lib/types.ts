@@ -928,8 +928,9 @@ const ComponentCssPropertyJsonEntries = {
 	 * it: every descriptor optional, several names sharing one rule
 	 * (`@property --a, --b {…}`), and the short form
 	 * (`@property --a <length>: 0px;`). The rule counts at the top level and
-	 * in at-rule blocks (`@media`, `@supports`, `@container`, `@layer`,
-	 * `@scope`), not inside a style rule; in `@media` or `@supports` it counts
+	 * in the at-rule blocks that hold rules (`@media`, `@supports`,
+	 * `@container`, `@layer`, `@scope`, `@starting-style`), not inside a style
+	 * rule, `@keyframes`, or a descriptor block like `@font-face`; in `@media` or `@supports` it counts
 	 * whatever the condition, though CSS applies it only while that holds.
 	 * Descriptors are taken as written, never checked against the syntax.
 	 * Browsers may still follow the published Level 1 (the Working Draft of
