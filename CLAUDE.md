@@ -837,12 +837,12 @@ fuz_ui and fuz_css consume `virtual:svelte-docinfo` directly: a hand-written
 
 ## Dependencies
 
-- **Runtime**: `commander`, `tinyglobby`, `picomatch`, `@jridgewell/trace-mapping`, and
-  `@fuzdev/fuz_schema` (the output schemas; a regular dependency, so consumers using the
-  parse helpers never import it).
+- **Runtime**: `commander`, `tinyglobby`, `picomatch`, `@jridgewell/trace-mapping`.
 - **Peers** (required): `svelte` 5+ and `svelte2tsx` (eagerly imported by every entry, so
-  needed even for TS-only analysis), and `typescript` 5.9+ or 6, so consumers don't carry
-  a second TS.
+  needed even for TS-only analysis); `typescript` 5.9+ or 6, so consumers don't carry
+  a second TS; and `@fuzdev/fuz_schema` `>=0.8.0`, since the exported output schemas and
+  the `SchemaError`s analysis throws are its values, and a second copy would break
+  `instanceof` and schema composition for a consumer that uses it.
 - **Peers** (optional): `vite` 6+, for the Vite plugin only.
 - **Not a dependency**: `zod`. Nothing under `src` imports it (a `types.test.ts` guard),
   and it doesn't resolve locally, so a fixture importing it would silently type as `any`;
