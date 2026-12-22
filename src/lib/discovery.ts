@@ -1,12 +1,11 @@
 /**
- * Source file discovery — exports-first with glob fallback.
+ * Finds a project's source files on disk, from its package.json `exports` or by glob.
  *
- * Used by `analyzeFromFiles` to locate source files from a project root.
- * Build tool integrations using `analyze` should construct `SourceFileInfo[]`
- * from their own module graph instead.
+ * `analyzeFromFiles` starts here. A build tool that knows its own files can skip this and pass them
+ * to `analyze` as `SourceFileInfo`.
  *
- * @see `exports.ts` for `discoverFromExports` (package.json exports → source files)
- * @see `files.ts` for `globFiles` (glob-based discovery)
+ * @see `exports.ts` for how `exports` leads to source files
+ * @see `files.ts` for the globs
  *
  * @module
  */
@@ -23,102 +22,70 @@ import { globFiles, deriveIncludePatterns } from './files.ts';
 import { discoverFromExports } from './exports.ts';
 
 /**
- * Discovery strategy for source files.
+ * How source files are found.
  *
- * - `'auto'` (default) — try package.json `exports` first, fall back to glob
- *   patterns when `exports` is missing or resolves to nothing
- * - `'exports'` — package.json `exports` only, **throw** if `exports` is missing
- *   or resolves to no source files (strict mode for libraries that should
- *   always declare their public surface via `exports`)
- * - `'glob'` — skip `exports` entirely, use glob patterns
+ * - `'auto'`, the default: from package.json `exports`, or by glob when that finds none
+ * - `'exports'`: from `exports` only. It throws when that finds none, and when there are several
+ *   source paths with `projectRoot` as their source root, since a `dist` path can't be mapped back
+ *   to one of several.
+ * - `'glob'`: by glob only
  *
- * Under `'auto'`, `include` skips `exports` and goes straight to glob.
- * Combining `'exports'` with `include` is a configuration error and throws.
+ * With `include`, `'auto'` goes straight to globs, and `'exports'` throws.
  */
 export type Discovery = 'auto' | 'exports' | 'glob';
 
-/** Options for `discoverSourceFiles`. */
 export interface DiscoverSourceFilesOptions {
 	/**
-	 * Source options used to resolve the source directory for exports-based discovery.
-	 *
-	 * `sourceOptions.projectRoot` is the resolution base for `include` globs and the
-	 * `sourceOptions.exclude` glob patterns. Build via `createSourceOptions` (which
-	 * normalizes) or pass a normalized return from `normalizeSourceOptions`.
-	 *
-	 * `sourceOptions.exclude` is the single source of truth for exclusion globs —
-	 * applied at both this discovery stage and analysis time (via `isSource()`).
+	 * The project root, source paths, and exclusions. They must be normalized, as
+	 * `createSourceOptions` returns them.
 	 */
 	sourceOptions: ModuleSourceOptions;
 
 	/**
-	 * Glob patterns to include (relative to `projectRoot`; an absolute pattern
-	 * inside the root relativizes, an out-of-root one throws — see
-	 * `normalizeIncludePatterns`).
+	 * Globs for the files to find, relative to `projectRoot`, or absolute inside it. With them,
+	 * package.json `exports` isn't used, and `discovery: 'exports'` throws. An empty array finds
+	 * nothing.
 	 *
-	 * Filter for glob-based discovery. When `discovery` is `'auto'` (default),
-	 * providing `include` collapses the chain to glob immediately. Combining
-	 * `include` with `discovery: 'exports'` throws.
+	 * Left out, files come from `exports` or a glob, as `discovery` says. The glob takes the files
+	 * under `sourceOptions.sourcePaths` that have an extension analyzed by default
+	 * (`deriveIncludePatterns`).
 	 *
-	 * When omitted, the glob fallback derives an include pattern from
-	 * `sourceOptions.sourcePaths` via `deriveIncludePatterns`, so custom
-	 * `sourcePaths` (e.g., `['packages/foo']`) discover files instead of
-	 * silently defaulting to `src/lib`.
-	 *
-	 * Discovery alone doesn't widen the source scope: files outside
-	 * `sourcePaths` are dropped at query time unless the options came from
-	 * `createSourceOptionsWithInclude` (as `analyzeFromFiles` and the Vite
-	 * plugin do).
+	 * Files found outside `sourcePaths` are returned here but not documented later, unless
+	 * `sourceOptions` came from `createSourceOptionsWithInclude` with the same patterns.
 	 */
 	include?: Array<string>;
 
 	/**
-	 * Discovery strategy.
-	 *
-	 * @default 'auto'
-	 * @see `Discovery` for semantics of each variant
+	 * How to look for files (see `Discovery`).
+	 * @default `'auto'`
 	 */
 	discovery?: Discovery;
 
 	/**
-	 * Dist directory name relative to `projectRoot`, used for exports-based discovery.
-	 *
-	 * Maps dist paths from package.json exports back to source paths.
-	 *
-	 * @default 'dist'
+	 * The build output's directory, which `exports` paths are mapped back from. It's relative to
+	 * `projectRoot`, with no `./` or trailing slash.
+	 * @default `'dist'`
 	 */
 	distDir?: string;
 
-	/** Optional logger for status messages. */
+	/** Receives which way the files were found and how many, and a fallback to globs. */
 	log?: AnalysisLog;
 }
 
-/** Result of `discoverSourceFiles`. */
 export interface DiscoverSourceFilesResult {
-	/** Discovered source files with content already loaded. */
+	/** The files with their content, sorted by path. */
 	files: Array<SourceFileInfo>;
-	/** Diagnostics collected during discovery (e.g., malformed package.json exports). */
+	/** A `module_unreadable` error for each file that `exports` led to and that can't be read. */
 	diagnostics: Array<Diagnostic>;
 }
 
 /**
- * Discover source files from a project root.
+ * Find and read a project's source files, without analyzing them. `sourceOptions.exclude` applies,
+ * and below a source path, `node_modules` and dot-directories are skipped whatever it says.
  *
- * Used internally by `analyzeFromFiles` for the discovery step. Standalone
- * consumers can call it directly when they want the discovered file list
- * without running full analysis.
- *
- * Strategy is selected by `discovery` (see `Discovery`). Exclusion globs come
- * from `sourceOptions.exclude`, also applied at analysis time by `isSource()`;
- * the always-on baseline (`hasBaselineExcludedSegment`) applies beneath it at
- * both stages.
- *
- * @param options - discovery configuration
- * @returns discovered files (content loaded) and any diagnostics from the exports step
- * @throws Error when `include` is combined with `discovery: 'exports'`, when an
- *   absolute `include` pattern falls outside `projectRoot`, or in strict
- *   `'exports'` mode when `exports` is missing, resolves to no source files, or
- *   can't map a multi-`sourcePaths` layout with no common prefix
+ * @throws Error when `include` has an absolute pattern outside `projectRoot`, when `'exports'`
+ *   fails or is combined with `include` (see `Discovery`), or when a file found by glob can't be
+ *   read
  *
  * @example
  * ```ts

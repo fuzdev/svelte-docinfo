@@ -1,11 +1,6 @@
 /**
- * File system helpers — file loading and glob discovery.
- *
- * Composable primitives for `analyzeFromFiles` / `discoverSourceFiles`. For
- * most use cases prefer those higher-level entry points.
- *
- * @see `analyzeFromFiles` for the high-level disk-discovery wrapper
- * @see `discoverSourceFiles` for exports-first discovery with glob fallback
+ * Reads source files from disk, by path or by glob. `discoverSourceFiles` and `analyzeFromFiles`
+ * are the higher-level ways in.
  *
  * @module
  */
@@ -21,19 +16,15 @@ import { MAX_FILE_CONCURRENCY, mapConcurrent } from './concurrency.ts';
 import { baselineExcludesForBase, includePatternBase } from './source-config.ts';
 
 /**
- * Load a single source file from disk.
+ * Read a source file from disk.
  *
- * Accepts either relative or absolute paths. Relative paths are resolved against `projectRoot`.
- *
- * @param path - file path (relative to `projectRoot` or absolute)
- * @param projectRoot - absolute path to project root
- * @returns source file info with content loaded
- * @throws Error if the file cannot be read (e.g., missing or permission denied)
+ * @param path - absolute, or relative to `projectRoot`
+ * @throws Error when the file can't be read
  *
  * @example
  * ```ts
- * const file = await loadFile('src/lib/math.ts', process.cwd());
- * // {id: '/abs/path/to/src/lib/math.ts', content: '...'}
+ * const file = await loadFile('src/lib/math.ts', '/home/user/project');
+ * // => {id: '/home/user/project/src/lib/math.ts', content: '...'}
  * ```
  */
 export const loadFile = async (path: string, projectRoot: string): Promise<SourceFileInfo> => {
@@ -47,32 +38,21 @@ export const loadFile = async (path: string, projectRoot: string): Promise<Sourc
 };
 
 /**
- * Glob extension list for source files. Matches the extension set covered by
- * `getDefaultAnalyzer` in `source.ts` — keep in sync if a new analyzable
- * extension is added there.
+ * The extensions that `getDefaultAnalyzer` knows, for a glob. One added there has to be added
+ * here.
  */
 const SOURCE_FILE_EXTENSIONS = 'ts,mts,tsx,js,mjs,jsx,svelte,css,json';
 
 /**
- * Build an include pattern array from source paths.
- *
- * Each path becomes a `<path>/**\/*.{ts,mts,tsx,js,mjs,jsx,svelte,css,json}`
- * glob. Used by `discoverSourceFiles` to derive a default `include` from
- * `sourceOptions.sourcePaths` when no explicit pattern is supplied — keeps
- * the glob fallback consistent with custom `sourcePaths` instead of silently
- * defaulting to `src/lib`.
- *
- * The `''` source path (the whole project root — an explicit `''`, a
- * normalized `'.'`, or a root-crossing include base) derives a bare
- * `**\/*.{...}` glob: prefixing it would produce a leading-slash pattern,
- * which tinyglobby treats as absolute from the filesystem root.
+ * The include patterns that find the files under some source paths, by the extensions that are
+ * analyzed by default. `''` is the project root.
  *
  * @example
  * ```ts
- * deriveIncludePatterns(['packages/foo', 'packages/bar'])
+ * deriveIncludePatterns(['packages/foo', ''])
  * // => [
  * //   'packages/foo/**\/*.{ts,mts,tsx,js,mjs,jsx,svelte,css,json}',
- * //   'packages/bar/**\/*.{ts,mts,tsx,js,mjs,jsx,svelte,css,json}'
+ * //   '**\/*.{ts,mts,tsx,js,mjs,jsx,svelte,css,json}'
  * // ]
  * ```
  */
@@ -81,31 +61,28 @@ export const deriveIncludePatterns = (sourcePaths: ReadonlyArray<string>): Array
 		p ? `${p}/**/*.{${SOURCE_FILE_EXTENSIONS}}` : `**/*.{${SOURCE_FILE_EXTENSIONS}}`
 	);
 
-/**
- * Options for `globFiles`.
- */
 export interface GlobFilesOptions {
-	/** Absolute path to project root. */
+	/** The directory that the patterns are relative to, as an absolute path. */
 	projectRoot: string;
-	/** Glob patterns to include (relative to `projectRoot`). */
+	/**
+	 * Globs for the files to read. One that starts with `!` takes files away from the others. A bare
+	 * directory stands for the files below it, of any extension.
+	 */
 	include: ReadonlyArray<string>;
-	/** Optional glob patterns to exclude. */
+	/**
+	 * Globs for files to skip. Left out, tests and `internal/` directories are read too, since
+	 * `DEFAULT_SOURCE_OPTIONS.exclude` isn't applied.
+	 */
 	exclude?: Array<string>;
 }
 
 /**
- * Discover source files via glob patterns.
+ * Find and read files by glob, sorted by path. It returns an empty array when nothing matches.
  *
- * The always-on baseline exclusions (`node_modules` + dot-directories, see
- * `baselineExcludesForBase`) apply as glob ignores anchored below each
- * pattern's static base — so a root-crossing include (`'**\/*.ts'`) can't
- * rake in `node_modules`, while an include rooted in a dot directory
- * (`'.hidden/src/**'`) still matches, mirroring `isSource`'s
- * matched-sourcePath relativity.
+ * `node_modules` and dot-directories are skipped below the directory each pattern starts from
+ * (`includePatternBase`). So `**\/*.ts` skips them all, and `.hidden/src/**` still finds files.
  *
- * @param options - glob configuration
- * @returns array of source files with content loaded
- * @throws Error if any matched file cannot be read — the pool rejects on the first read failure
+ * @throws Error when a file it finds can't be read
  *
  * @example
  * ```ts

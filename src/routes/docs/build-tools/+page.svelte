@@ -144,7 +144,8 @@ await session.setFiles(files);`}
 				Edges in <code>dependencies</code> but absent from <code>content</code> are accepted.
 			</li>
 			<li>
-				Imports in <code>content</code> but missing from <code>dependencies</code> are omitted.
+				Imports in <code>content</code> but missing from <code>dependencies</code> are omitted. If
+				one is a component that isn't supplied, its types are lost too.
 			</li>
 		</ul>
 		<p>

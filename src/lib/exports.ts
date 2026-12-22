@@ -1,11 +1,9 @@
 /**
- * Package.json exports field discovery for source files.
+ * Finds a package's source files from the `exports` of its package.json, by mapping each `dist`
+ * path back to the source it was built from.
  *
- * Maps dist paths in package.json `exports` to source file paths,
- * enabling zero-config file discovery without glob patterns.
- *
- * @see `source.ts` for `SourceFileInfo`
- * @see `discovery.ts` for `discoverSourceFiles` (the consumer)
+ * `parsePackageExports` reads the field, `mapDistToSource` maps one path, and `discoverFromExports`
+ * does the whole job, which `discoverSourceFiles` tries before globs.
  *
  * @module
  */
@@ -25,90 +23,95 @@ import { baselineExcludesForBase, hasBaselineExcludedSegment } from './source-co
 
 // Types
 
-/**
- * A parsed entry from package.json exports field.
- */
+/** An entry of package.json `exports` that has a target. */
 export interface ExportEntry {
-	/** The export specifier (e.g., `"."`, `"./*.js"`). */
+	/**
+	 * The key, such as `.` or `./*.js`. When `exports` is written as conditions alone
+	 * (`{"types": …, "default": …}`), each condition is an entry and this is its name.
+	 */
 	specifier: string;
-	/** Whether the specifier contains a wildcard (`*`). */
+	/** Whether the key has a `*`. */
 	isPattern: boolean;
-	/** Resolved dist paths by condition (e.g., `{types: "./dist/index.d.ts", default: "./dist/index.js"}`). */
+	/**
+	 * Target paths by condition, such as
+	 * `{types: './dist/index.d.ts', default: './dist/index.js'}`. A plain string is under
+	 * `default`.
+	 *
+	 * Nested conditions are flattened to the innermost name, where the last one wins. So
+	 * `{import: {default: './a.js'}, require: {default: './a.cjs'}}` is `{default: './a.cjs'}`.
+	 */
 	conditions: Record<string, string>;
 }
 
-/**
- * Options for `discoverFromExports`.
- */
 export interface ExportsDiscoveryOptions {
-	/** Absolute path to project root. */
+	/** The project root: absolute, with forward slashes and no trailing slash. */
 	projectRoot: string;
-	/** Dist directory name relative to projectRoot. Default: `'dist'`. */
+	/**
+	 * The build output's directory, relative to `projectRoot`. No `./` or trailing slash, or no
+	 * entry matches.
+	 * @default `'dist'`
+	 */
 	distDir?: string;
-	/** Source directory name relative to projectRoot. Default: `'src/lib'`. */
+	/**
+	 * The directory that `distDir` is built from, relative to `projectRoot`. No `./` or trailing
+	 * slash: files are still found with one, but blocked keys, and `exclude` on an entry that names
+	 * one file, stop applying. `''` is `projectRoot` itself, where a `./*.js` entry finds only
+	 * top-level files.
+	 * @default `'src/lib'`
+	 */
 	sourceDir?: string;
-	/** Glob patterns to exclude from discovered files. */
+	/**
+	 * Globs for files to skip, relative to `projectRoot`. Left out, tests and `internal/`
+	 * directories are read too, since `DEFAULT_SOURCE_OPTIONS.exclude` isn't applied.
+	 */
 	exclude?: Array<string>;
 }
 
-/**
- * Result of discovering source files from package.json exports.
- *
- * Self-contained: includes both the discovered files and any error diagnostics
- * (e.g., files that exist but could not be read).
- */
 export interface ExportsDiscoveryResult {
 	/**
-	 * Discovered source files, or `null` if no exports field found.
-	 * Empty array means exports field exists but resolved no source files
-	 * (likely a misconfigured dist-to-source mapping).
+	 * The files with their content, sorted by path. `null` when package.json has no `exports` to
+	 * read (`ParsedExports.hasExports`). Empty when it has, but no entry leads to a readable source
+	 * file.
 	 */
 	files: Array<SourceFileInfo> | null;
-	/** Error diagnostics for files that exist but could not be read. */
+	/** A `module_unreadable` error for each file that exists but can't be read. */
 	diagnostics: Array<Diagnostic>;
 }
 
-/**
- * Result of reading and parsing package.json exports.
- */
 export interface ParsedExports {
-	/** All parsed export entries. */
+	/** The entries with a target, in order. `./package.json` is left out. */
 	entries: Array<ExportEntry>;
 	/**
-	 * Specifiers (exact or wildcard patterns) whose export target resolves
-	 * nothing — a literal `null`, a conditions object with no usable target
-	 * (all-null or empty), or a fallback array with no usable element. Node's
-	 * explicit-exclusion form: `"./internal/*": null` blocks the subpaths a
-	 * broader wildcard would otherwise expose. Discovery honors these with
-	 * Node's best-match semantics: a subpath whose most-specific matching key
-	 * is blocked is not exported, so its source file is not discovered.
+	 * The keys with no target: `null`, as in `"./internal/*": null`, or an object or array with
+	 * nothing usable in it. In Node such a key makes the subpaths it matches unresolvable, even
+	 * where a broader wildcard would match them.
 	 *
-	 * Interpret via `createBlockedSpecifierChecker` — a naive membership
-	 * check (`blocked.includes(specifier)`) is wrong for wildcard keys and
-	 * ignores the positive keys that can out-match a blocked one.
+	 * Read it through `createBlockedSpecifierChecker`. Checking whether a specifier is in the list
+	 * misses the wildcard keys, and the more specific entries that win over them.
 	 */
 	blocked: Array<string>;
-	/** Whether the package.json had an exports field. */
+	/**
+	 * Whether package.json has `exports` as an object. It's `false` for a string
+	 * (`"exports": "./dist/index.js"`), and for a package.json that is missing or malformed.
+	 */
 	hasExports: boolean;
 }
 
 // Condition priority
 
-/** Priority order for selecting the condition to use for source mapping. */
+/**
+ * The condition whose path is mapped to source, first match first. With none of them, it's the
+ * first condition other than `types`.
+ */
 const CONDITION_PRIORITY = ['svelte', 'default', 'import', 'require'];
 
 // Parsing
 
 /**
- * Read and parse the exports field from package.json.
+ * Read the `exports` of a project's package.json. A missing or malformed package.json doesn't throw
+ * (see `ParsedExports.hasExports`).
  *
- * Handles all Node.js export formats: strings, objects with conditions,
- * nested conditions, fallback arrays (first usable element), null exclusions
- * (surfaced on `blocked` for best-match blocking during discovery), and
- * wildcard patterns.
- *
- * @param projectRoot - absolute path to project root
- * @returns parsed `ParsedExports`, or `{entries: [], blocked: [], hasExports: false}` if no exports field
+ * @param projectRoot - the directory that has the package.json
  */
 export const parsePackageExports = async (projectRoot: string): Promise<ParsedExports> => {
 	let pkg: Record<string, unknown>;
@@ -160,19 +163,12 @@ export const parsePackageExports = async (projectRoot: string): Promise<ParsedEx
 };
 
 /**
- * Flatten a possibly-nested export value into a flat conditions record.
+ * An export's value as `ExportEntry.conditions`, or `null` when nothing in it is usable. `prefix`
+ * is the condition that the value is under.
  *
- * Top-level `null` targets never reach here — `parsePackageExports` routes
- * them to `blocked` first; a `null` nested *inside* a conditions object just
- * contributes nothing.
- *
- * Fallback arrays take their first usable element — a static approximation
- * of Node's error-driven fallback that is exact for the shapes that occur in
- * practice (`["./a.js"]`, `[{...conditions}, "./fallback.js"]`). An array
- * with no usable element flattens to `null` like an all-null conditions
- * object, so it blocks rather than silently failing open.
- *
- * @returns flat conditions record, or null when nothing usable remains
+ * A `null` inside an object is skipped, where Node stops at it if its condition applies. An array
+ * gives its first usable element. Node also passes over an invalid target such as `'not-relative'`,
+ * which counts as usable here.
  */
 const flattenConditions = (value: unknown, prefix?: string): Record<string, string> | null => {
 	// Null condition target = that condition doesn't resolve
@@ -213,49 +209,36 @@ const flattenConditions = (value: unknown, prefix?: string): Record<string, stri
 // Null-target blocking
 
 /**
- * Split a pattern-ish string at its first `*` — the one star rule shared by
- * exports-key matching, glob widening, and specifier reconstruction. Any
- * further `*` sits in `after` and is matched literally — Node instead skips
- * multi-star keys outright, but a literal-`*` trailer matches no real
- * specifier, so the outcomes coincide. Returns `null` for a starless string.
+ * The text around the first `*`, or `null` with none. In an `exports` key, a second `*` is then
+ * literal and matches no real specifier, which amounts to what Node does: it ignores such a key.
  */
 const splitAtFirstStar = (s: string): { before: string; after: string } | null => {
 	const star = s.indexOf('*');
 	return star === -1 ? null : { before: s.slice(0, star), after: s.slice(star + 1) };
 };
 
-/** A wildcard exports key split at its first `*` for Node-style matching. */
+/** A wildcard key of `exports`, split at its `*`. */
 interface ExportsPatternKey {
-	/** Static text before the `*`. */
 	base: string;
-	/** Static text after the `*` (matched literally, like Node's patternTrailer). */
 	trailer: string;
-	/** Full key length (Node's minimum-specifier-length bound). */
+	/** The length of the whole key, which a specifier must reach to match. */
 	length: number;
-	/** Whether this key's target is `null`. */
 	blocked: boolean;
 }
 
 /**
- * Node's `PATTERN_KEY_COMPARE`: the key with the longer static base wins;
- * ties break to the longer key overall. Negative when `a` is the better
- * (more specific) match.
+ * Orders wildcard keys as Node's `patternKeyCompare` does, most specific first: the longer text
+ * before the `*`, then the longer key.
  */
 const comparePatternKeys = (a: ExportsPatternKey, b: ExportsPatternKey): number =>
 	b.base.length - a.base.length || b.length - a.length;
 
 /**
- * Build a predicate deciding whether an export specifier is blocked, per
- * Node's resolution semantics: an exact (starless) key wins outright, else
- * the best-matching wildcard key (`comparePatternKeys`) decides — and when
- * that winner's target is `null`, the subpath is not exported.
+ * A function that tells whether a specifier such as `./internal/foo.js` is blocked, by Node's
+ * rules: an exact key decides, then the most specific wildcard key that matches. `null` when the
+ * package blocks nothing.
  *
- * Blocking is only observable when blocked keys exist, so this returns
- * `null` for the common no-blocked-keys case and callers skip specifier
- * computation entirely.
- *
- * Exported for consumers reading `ParsedExports.blocked` directly — this is
- * the one implementation of the interpretation rule.
+ * `false` doesn't mean the specifier is exported. One that no key matches is `false` too.
  */
 export const createBlockedSpecifierChecker = (
 	parsed: ParsedExports
@@ -295,15 +278,23 @@ export const createBlockedSpecifierChecker = (
 // Source mapping
 
 /**
- * Map a dist file path to its source file path.
+ * The source path, relative to the project root, that a `dist` path was most likely built from.
+ * `null` when `distPath` is outside `distDir`, or `condition` is `types`. Whether the file exists
+ * isn't checked.
  *
- * Replaces the dist directory prefix with the source directory and maps
- * file extensions based on the export condition.
+ * `.js` becomes `.ts` and `.mjs` becomes `.mts`, and any other extension stays. A `.js` can also
+ * come from a `.tsx`, `.js`, or `.jsx` source, which `discoverFromExports` looks for too. Under the
+ * `svelte` condition every extension stays, `.js` included.
  *
- * @param distPath - the dist path from exports (e.g., `"./dist/index.js"`)
- * @param condition - the export condition (e.g., `"default"`, `"svelte"`, `"types"`)
- * @param options - mapping configuration
- * @returns source path relative to project root, or null if not mappable
+ * @param distPath - a target from `exports`, which can have a `*`
+ *
+ * @example
+ * ```ts
+ * const options = {distDir: 'dist', sourceDir: 'src/lib'};
+ * mapDistToSource('./dist/index.js', 'default', options) // => 'src/lib/index.ts'
+ * mapDistToSource('./dist/X.svelte', 'svelte', options) // => 'src/lib/X.svelte'
+ * mapDistToSource('./dist/index.d.ts', 'types', options) // => null
+ * ```
  */
 export const mapDistToSource = (
 	distPath: string,
@@ -321,17 +312,15 @@ export const mapDistToSource = (
 	// Must start with dist dir
 	if (!normalized.startsWith(distDir + '/')) return null;
 
-	// Replace dist prefix with source prefix. Empty `sourceDir` (the
-	// no-common-prefix sourcePaths case where `getSourceRoot` returns `''`)
-	// means "source files live at project root" — emit `relPath` directly
-	// rather than `'/relPath'`, which would resolve as an absolute path and
-	// fail every `fileExists` check.
+	// Replace dist prefix with source prefix. Empty `sourceDir` means "source
+	// files live at project root" — emit `relPath` directly rather than
+	// `'/relPath'`, which would resolve as an absolute path and fail every
+	// `fileExists` check.
 	const relPath = normalized.slice(distDir.length + 1);
 	const sourceBase = sourceDir ? `${sourceDir}/${relPath}` : relPath;
 
 	// Extension mapping based on condition
 	if (condition === 'svelte') {
-		// Svelte condition → keep .svelte extension
 		return sourceBase;
 	}
 
@@ -357,27 +346,23 @@ export const mapDistToSource = (
 
 // Discovery
 
-/**
- * Per-run invariants threaded through the concrete and wildcard resolvers —
- * built once in `discoverFromExports`.
- */
+/** What the entries of one `discoverFromExports` call share. */
 interface ExportsDiscoveryContext {
-	/** Absolute project root (POSIX). */
 	projectRoot: string;
-	/** Dist→source mapping configuration. */
 	mappingOptions: { distDir: string; sourceDir: string };
-	/** User exclude globs — applied as glob `ignore` on the wildcard path. */
+	/** For the glob of a wildcard entry. */
 	exclude: Array<string> | undefined;
-	/** Compiled form of `exclude` for the concrete path. */
+	/** `exclude` compiled, for an entry that names one file. */
 	excludeMatcher: ((relPath: string) => boolean) | undefined;
-	/** Blocked-key best-match checker; `null` when the exports field has no blocked keys. */
+	/** `null` when the package blocks nothing. */
 	isBlockedSpecifier: ((specifier: string) => boolean) | null;
-	/** Accumulator: absolute path → relative source path. */
+	/** The files found so far: absolute path to path from `projectRoot`. */
 	discovered: Map<string, string>;
 }
 
 /**
- * Select the best condition for source mapping from an export entry.
+ * The condition to map to source and its path (`CONDITION_PRIORITY`), or `null` when there is only
+ * `types`.
  */
 const selectCondition = (conditions: Record<string, string>): [string, string] | null => {
 	for (const key of CONDITION_PRIORITY) {
@@ -391,27 +376,15 @@ const selectCondition = (conditions: Record<string, string>): [string, string] |
 };
 
 /**
- * Discover source files using package.json exports field.
+ * Find and read a package's source files from the `exports` of its package.json. A key blocked with
+ * `null` (`"./internal/*": null`) keeps its files out, as it does for importers.
  *
- * Reads package.json, parses exports, maps dist paths to source paths,
- * expands wildcard patterns, and loads file content.
+ * A wildcard entry like `./*.js` finds files at any depth. It also finds the other sources that a
+ * `.js` can stand for, which include `.svelte` and `.css` files.
  *
- * Returns `{files: null}` when no package.json or no exports field exists,
- * signaling the caller to fall back to glob discovery. Returns `{files: []}`
- * when exports exist but resolve no source files (likely misconfigured mapping).
- *
- * For concrete exports, maps directly to source paths and verifies existence.
- * For wildcard exports, globs the source directory for matching files.
- *
- * Null-target keys are honored with Node's resolution semantics: a subpath
- * whose most-specific matching key is `null` is not exported, so its file is
- * not discovered — `"./internal/*": null` beside the usual `"./*.js"`
- * wildcards keeps `src/lib/internal/` out of discovery exactly as it keeps
- * the subpaths unresolvable for consumers (the `src/lib/internal/`
- * convention's exports half).
- *
- * @param options - discovery configuration
- * @returns `ExportsDiscoveryResult` with discovered files and any error diagnostics
+ * An entry whose source file isn't found is skipped without a diagnostic. That happens to a
+ * `svelte` condition that names a `.js` file built from TypeScript (`"svelte": "./dist/index.js"`),
+ * since `mapDistToSource` keeps its extension.
  */
 export const discoverFromExports = async (
 	options: ExportsDiscoveryOptions
@@ -482,15 +455,8 @@ export const discoverFromExports = async (
 };
 
 /**
- * Resolve a concrete (non-wildcard) export entry to a source file.
- *
- * Applies `excludeMatcher` to the mapped source path — the wildcard path gets
- * exclusion through the glob's `ignore`, and skipping it here would let a
- * concrete entry (a root `.` export mapping to `src/lib/index.ts`) bypass
- * `exclude` at the discovery stage. The always-on baseline applies the same
- * way: matched relative to the source dir (like the wildcard path's anchored
- * glob ignore), so a concrete entry mapping into `node_modules` or a
- * dot-directory below it is never discovered.
+ * Add the source file of an entry with no wildcard, if it exists. The exclusions are checked by
+ * hand here, where a wildcard entry leaves them to the glob.
  */
 const resolveConcreteExport = async (
 	distPath: string,
@@ -533,26 +499,14 @@ const resolveConcreteExport = async (
 };
 
 /**
- * Widen an exports-derived source pattern into a directory-crossing glob.
+ * A mapped wildcard path as a glob that crosses directories, as the `*` of `exports` does:
+ * `src/lib/*.ts` becomes `src/lib/**\/*.ts`. Without that, nested modules are silently missed.
  *
- * A package.json `exports` wildcard matches subpaths *including* `/` — the
- * `./*.js` key resolves `./auth/session.js` with `*` capturing `auth/session`.
- * A plain glob `*`, by contrast, stops at a directory separator, so globbing
- * the mapped `src/lib/*.ts` would match only top-level modules and silently
- * drop every nested one. When the wildcard sits after a directory separator
- * (the ubiquitous `<dir>/*.ext` shape), splice in a globstar segment so the
- * glob crosses directories the way Node's resolver does; the globstar matches
- * zero-or-more segments, so top-level files still match.
+ * Two forms stay as they are, and find files in one directory only:
  *
- * Two shapes are deliberately left un-widened:
- * - A mid-segment wildcard (`prefix-*.ts`) has no faithful globstar translation.
- * - A bare-root wildcard (`*.ts`, from an empty `sourceDir`) would widen to a
- *   project-root `**` that rakes in `node_modules`/`dist`. Empty `sourceDir`
- *   only arises from the multi-`sourcePaths` no-common-prefix layout (which
- *   `discoverSourceFiles` short-circuits before reaching here) or an explicit
- *   `sourceRoot: ''`; it stays non-recursive, avoiding the explosion risk.
- *
- * Both fall through to matching same-directory files only.
+ * - a `*` after part of a name (`src/lib/icon-*.ts`)
+ * - a `*` at the project root (`*.ts`, from an empty `sourceDir`), which would take in the build
+ *   output too
  */
 const toRecursiveExportGlob = (pattern: string): string => {
 	const split = splitAtFirstStar(pattern);
@@ -562,13 +516,10 @@ const toRecursiveExportGlob = (pattern: string): string => {
 };
 
 /**
- * The source extensions a mapped extension also stands for, in lookup order.
- * `mapDistToSource` maps a `.js` dist entry to `.ts` and a `.mjs` one to
- * `.mts`, but a `.js` file in `dist` also compiles from `.tsx`, `.js`, and
- * `.jsx` sources, and a `.mjs` one from `.mjs`. `fallbacks` is TypeScript's
- * resolution order after the mapped extension, for a concrete entry's
- * existence check; `globbed` adds the `.svelte` and `.css` sources a
- * wildcard entry also serves.
+ * The other source extensions that a path from `mapDistToSource` can stand for.
+ *
+ * - `fallbacks`: for an entry that names one file, tried in this order, which is TypeScript's
+ * - `globbed`: for a wildcard entry, which finds them all
  */
 const SOURCE_EXTENSION_VARIANTS: ReadonlyArray<{
 	extension: string;
@@ -589,12 +540,9 @@ const sourceExtensionVariant = (
 	SOURCE_EXTENSION_VARIANTS.find((v) => path.endsWith(v.extension));
 
 /**
- * Expand a `.ts`- or `.mts`-suffixed pattern (or pattern trailer) into every
- * source-extension variant it matches, itself first. The one variant table:
- * the glob expansion and the specifier inversion
- * (`createSpecifierForSourcePath`) both consume it, so they can't drift — a
- * divergence would make blocked-key checking silently fail open for the
- * missed extension.
+ * A pattern, or the end of one, with each source extension it can stand for, its own first. The
+ * glob and `createSpecifierForSourcePath` both use this. If they differed, a blocked key would stop
+ * applying to the extensions that only the glob knew.
  */
 const tsExtensionVariants = (pattern: string): Array<string> => {
 	const variant = sourceExtensionVariant(pattern);
@@ -603,9 +551,7 @@ const tsExtensionVariants = (pattern: string): Array<string> => {
 	return [pattern, ...variant.globbed.map((ext) => stem + ext)];
 };
 
-/**
- * Expand a wildcard export pattern to matching source files.
- */
+/** Add the source files that a wildcard entry matches, except blocked ones. */
 const expandWildcardExport = async (
 	distPath: string,
 	condition: string,
@@ -645,8 +591,7 @@ const expandWildcardExport = async (
 	});
 
 	for (const rawAbsPath of filePaths) {
-		// Posixify before keying — tinyglobby returns native separators on
-		// Windows; the rest of the pipeline expects POSIX absolute paths.
+		// Posixify before keying, as every stored path is.
 		const absPath = toPosixPath(rawAbsPath);
 		if (discovered.has(absPath)) continue;
 		// Compute relative source path from absolute. Both sides are POSIX
@@ -658,22 +603,15 @@ const expandWildcardExport = async (
 };
 
 /**
- * Build the source-path → export-specifier mapping for one wildcard entry.
+ * A function from a source path to the specifier that a wildcard entry exports it under, used to
+ * check it against the blocked keys. For the entry `./*.js`, mapped to `src/lib/*.ts`,
+ * `src/lib/internal/foo.ts` is `./internal/foo.js`.
  *
- * Inverts the discovery direction: the glob matched source files against the
- * dist-mapped pattern (`src/lib/*.ts` for the `./*.js` entry), so the text the
- * pattern's `*` captured, substituted into the entry's specifier, is the
- * specifier Node would resolve that file under (`src/lib/internal/foo.ts` →
- * capture `internal/foo` → `./internal/foo.js`). Extension variants come from
- * `tsExtensionVariants`, the same table the glob used, so `.tsx`/`.svelte`/
- * `.js`/`.jsx`/`.css` files map too — their specifier keeps this entry's extension
- * (`./X.js` for an `X.svelte` match), which is exact for prefix-shaped
- * blocked keys (`./internal/*`) and only approximate for a blocked key
- * targeting a specific foreign extension.
+ * The specifier has the entry's extension, so `X.svelte` found by `./*.js` is `./X.js`. A blocked
+ * key that names another extension (`./*.svelte`) doesn't match it.
  *
- * Returns `null` when the pattern shape can't be inverted (no `*`, or a
- * second `*` in the trailer); the per-path mapper returns `null` for a path
- * that doesn't fit the pattern. Callers treat both as "don't block".
+ * `null`, from this or from the function, means the specifier can't be worked out, as with a second
+ * `*` in the pattern. The file is then kept.
  */
 const createSpecifierForSourcePath = (
 	mappedPattern: string,
@@ -697,9 +635,6 @@ const createSpecifierForSourcePath = (
 	};
 };
 
-/**
- * Check if a file exists.
- */
 const fileExists = async (path: string): Promise<boolean> => {
 	try {
 		await access(path);

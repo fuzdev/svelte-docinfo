@@ -136,8 +136,9 @@ const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
  * can end mid-token in `...`. One taken from the source is whole. A flat string is elided much
  * sooner.
  *
- * A flat string can also print `$$ComponentProps`, the name svelte2tsx generates for a props type
- * that has none. The tree never has it as a `name` or `alias`.
+ * A flat string or a node's `text` can also print a name that svelte2tsx generates, such as
+ * `$$ComponentProps` for a props type that has none, or `$$IsomorphicComponent` for a generic
+ * component. Neither is ever a node's `name` or `alias`.
  */
 export type TypeJson =
 	/** A built-in type, `null`, `undefined`, and `void` included. */
