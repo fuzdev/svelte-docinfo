@@ -126,6 +126,8 @@ const withDevServer = async (
 						discovery: 'glob',
 						include: ['src/**/*.ts'],
 						hmrDebounceMs: 10,
+						// a restart with `watch: null` would take the cache, and have no session
+						cache: false,
 						...pluginOptions
 					}),
 					...(config?.plugins ?? [])

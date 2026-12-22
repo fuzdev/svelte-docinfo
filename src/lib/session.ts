@@ -14,7 +14,6 @@
  * @module
  */
 
-import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
 
 import {
@@ -43,7 +42,7 @@ import {
 	normalizeSourceOptions
 } from './source-config.ts';
 import { toPosixPath } from './paths.ts';
-import { MAX_FILE_CONCURRENCY, MAX_RESOLVE_CONCURRENCY, mapConcurrent } from './concurrency.ts';
+import { MAX_RESOLVE_CONCURRENCY, mapConcurrent } from './concurrency.ts';
 import {
 	analyzeCore,
 	normalizeDiagnosticPaths,
@@ -384,6 +383,7 @@ interface PendingIngest {
  */
 export const createAnalysisSession = (options: AnalysisSessionOptions): AnalysisSession => {
 	const sourceOptions = normalizeSourceOptions(options.sourceOptions);
+	const system = options.system ?? ts.sys;
 
 	const ls: AnalysisLanguageService = createAnalysisLanguageService(
 		{
@@ -391,7 +391,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			tsconfig: options.tsconfig,
 			compilerOptions: options.compilerOptions,
 			rootFileNames: options.rootFileNames,
-			documentRegistry: options.documentRegistry
+			documentRegistry: options.documentRegistry,
+			system
 		},
 		options.log
 	);
@@ -429,26 +430,14 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	 * of a file that isn't on disk would have a type and no dependency.
 	 */
 	const resolutionHost: ts.ModuleResolutionHost = {
-		fileExists: (path) => pendingBatch.has(path) || owned.has(path) || ts.sys.fileExists(path),
-		readFile: (path) => pendingBatch.get(path) ?? owned.get(path)?.content ?? ts.sys.readFile(path),
+		fileExists: (path) => pendingBatch.has(path) || owned.has(path) || system.fileExists(path),
+		readFile: (path) => pendingBatch.get(path) ?? owned.get(path)?.content ?? system.readFile(path),
 		directoryExists: (path) =>
-			pendingDirs.has(path) || ownedDirs.has(path) || ts.sys.directoryExists(path),
-		realpath: ts.sys.realpath,
+			pendingDirs.has(path) || ownedDirs.has(path) || system.directoryExists(path),
+		realpath: system.realpath,
 		getCurrentDirectory: () => sourceOptions.projectRoot,
-		useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames
+		useCaseSensitiveFileNames: system.useCaseSensitiveFileNames
 	};
-
-	// TODO: the owned-entry cache is in-memory only, so cold one-shot runs
-	// (`analyzeFromFiles` from the CLI, `vite build`) re-transform and re-analyze
-	// every file from scratch — the expensive case given svelte2tsx + the TS
-	// checker. A schema-versioned disk cache (cf. fuz_css `css_cache.ts`: mirror
-	// the source tree, key each file's extracted JSON by content hash, stamp an
-	// integer cache-version bumped on output-shape changes, self-heal on
-	// hash/version/parse mismatch, atomic temp-file+rename writes, skip on CI)
-	// would make those cold paths incremental across process restarts. The
-	// existing per-entry content-equality check is the in-memory analog; the
-	// cache key would need the same `(content, mode-specific key)` discipline
-	// the session already uses, plus the version stamp.
 
 	/**
 	 * The resolver for a session that was given none, created on first use. A session whose files
@@ -934,14 +923,11 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		let candidates = [...seedDeps].filter(isContextCandidate);
 		while (candidates.length > 0) {
 			for (const c of candidates) attempted.add(c);
-			const loaded = await mapConcurrent(candidates, MAX_FILE_CONCURRENCY, async (id) => {
-				try {
-					return { id, content: await readFile(id, 'utf-8') };
-				} catch {
-					return null;
-				}
-			});
-			const files = loaded.filter((f) => f !== null);
+			const files: Array<SourceFileInfo> = [];
+			for (const id of candidates) {
+				const content = system.readFile(id);
+				if (content !== undefined) files.push({ id, content });
+			}
 			if (files.length === 0) return;
 			const batch = await runBatch(files, opts, true);
 			candidates = [...batch.rawDeps].filter((id) => !attempted.has(id) && isContextCandidate(id));
@@ -1153,7 +1139,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			svelteVirtualFiles,
 			transformFailedIds,
 			contextSvelteFiles,
-			fileExists: (file) => owned.has(file) || ts.sys.fileExists(file),
+			fileExists: (file) => owned.has(file) || system.fileExists(file),
 			onDuplicates: opts?.onDuplicates,
 			log
 		});

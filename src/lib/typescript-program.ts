@@ -52,6 +52,11 @@ export interface LoadTsconfigOptions {
 	 * @default the tsconfig's roots
 	 */
 	rootFileNames?: RootFileNames;
+	/**
+	 * What reads the disk.
+	 * @default ts.sys
+	 */
+	system?: ts.System;
 }
 
 /**
@@ -376,6 +381,7 @@ export const loadTsconfig = (
 	log?: AnalysisLog
 ): { compilerOptions: ts.CompilerOptions; rootFileNames: Array<string> } => {
 	const projectRoot = options?.projectRoot ?? process.cwd();
+	const system = options?.system ?? ts.sys;
 
 	if (options?.tsconfig === false) {
 		log?.info('analyzing without a tsconfig');
@@ -386,14 +392,14 @@ export const loadTsconfig = (
 	}
 	const tsconfigName = options?.tsconfig ?? 'tsconfig.json';
 
-	const configPath = ts.findConfigFile(projectRoot, ts.sys.fileExists, tsconfigName);
+	const configPath = ts.findConfigFile(projectRoot, system.fileExists, tsconfigName);
 	if (!configPath) {
 		throw new Error(`No ${tsconfigName} found in ${projectRoot} or its parent directories`);
 	}
 
 	log?.info(`using ${configPath}`);
 
-	const configFile = ts.readConfigFile(configPath, ts.sys.readFile);
+	const configFile = ts.readConfigFile(configPath, system.readFile);
 	if (configFile.error) {
 		throw new Error(
 			`Failed to read ${configPath}: ${formatConfigDiagnostic(configFile.error, configPath)}`
@@ -404,7 +410,7 @@ export const loadTsconfig = (
 	// or `options.tsconfig` names a file in a subdirectory
 	const parsedConfig = ts.parseJsonConfigFileContent(
 		configFile.config,
-		ts.sys,
+		system,
 		dirname(configPath),
 		undefined,
 		configPath
@@ -623,6 +629,7 @@ export const createAnalysisLanguageService = (
 	log?: AnalysisLog
 ): AnalysisLanguageService => {
 	const projectRoot = options?.projectRoot ?? process.cwd();
+	const system = options?.system ?? ts.sys;
 	const { compilerOptions: configured, rootFileNames } = loadTsconfig(options, log);
 	const compilerOptions = withAllowJs(configured);
 	const documentRegistry = options?.documentRegistry ?? ts.createDocumentRegistry();
@@ -679,20 +686,20 @@ export const createAnalysisLanguageService = (
 	 * shares its methods.
 	 */
 	const moduleResolutionHost: ts.ModuleResolutionHost = {
-		fileExists: (path) => owned.has(path) || ts.sys.fileExists(path),
+		fileExists: (path) => owned.has(path) || system.fileExists(path),
 		readFile: (path) => {
 			const entry = owned.get(path);
 			if (entry) return entry.content;
-			return ts.sys.readFile(path);
+			return system.readFile(path);
 		},
 		// Owned files may live in directories that exist nowhere on disk
 		// (virtuals, unsaved buffers) — see `OwnedDirIndex` for why the
 		// answer must come from the owned set as well as the disk.
-		directoryExists: (path) => ownedDirs.has(path) || ts.sys.directoryExists(path),
+		directoryExists: (path) => ownedDirs.has(path) || system.directoryExists(path),
 		getCurrentDirectory: () => projectRoot,
-		getDirectories: ts.sys.getDirectories,
-		realpath: ts.sys.realpath,
-		useCaseSensitiveFileNames: ts.sys.useCaseSensitiveFileNames
+		getDirectories: system.getDirectories,
+		realpath: system.realpath,
+		useCaseSensitiveFileNames: system.useCaseSensitiveFileNames
 	};
 
 	const host: ts.LanguageServiceHost = {
@@ -724,8 +731,8 @@ export const createAnalysisLanguageService = (
 		getScriptSnapshot: (fileName) => {
 			const entry = owned.get(fileName);
 			if (entry) return entry.snapshot;
-			if (!ts.sys.fileExists(fileName)) return undefined;
-			const content = ts.sys.readFile(fileName);
+			if (!system.fileExists(fileName)) return undefined;
+			const content = system.readFile(fileName);
 			if (content === undefined) return undefined;
 			return ts.ScriptSnapshot.fromString(content);
 		},
@@ -738,9 +745,9 @@ export const createAnalysisLanguageService = (
 		readFile: moduleResolutionHost.readFile,
 		directoryExists: moduleResolutionHost.directoryExists,
 		getDirectories: moduleResolutionHost.getDirectories,
-		readDirectory: ts.sys.readDirectory,
+		readDirectory: system.readDirectory,
 		realpath: moduleResolutionHost.realpath,
-		useCaseSensitiveFileNames: () => ts.sys.useCaseSensitiveFileNames,
+		useCaseSensitiveFileNames: () => system.useCaseSensitiveFileNames,
 		resolveModuleNameLiterals: createResolveModuleNameLiterals(
 			(p) => owned.has(p),
 			moduleResolutionHost

@@ -23,6 +23,12 @@
  * become modules. An edit to any other file the session owns only refreshes what the checker sees.
  * A file that appears runs discovery again.
  *
+ * Each start stores its output under Vite's `cacheDir`. A later start that watches nothing (a build,
+ * or a server with `server.watch: null`, as `vitest run` has) takes it when everything the analysis
+ * read is as it was (`analysis-cache.ts`). A start that watches always analyzes, since it needs the
+ * session. So does one with a function among its options, `exclude` and `declarationFileRoots` aside,
+ * and an analysis that logged a warning isn't stored, or the next start wouldn't log it.
+ *
  * These rules cover the dev server's lifecycle:
  *
  * - Dev uses only the server APIs that Vite 6 added per environment, so it gives no warning under
@@ -52,15 +58,22 @@
  */
 
 import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import type { Environment, Logger as ViteLogger, Plugin, ViteDevServer } from 'vite';
 
 import type ts from 'typescript';
 
+import {
+	createAnalysisCache,
+	createAnswerRecorder,
+	hashText,
+	type AnalysisCache
+} from './analysis-cache.ts';
 import { createAnalysisSession, type AnalysisSession } from './session.ts';
-import type { RootFileNames } from './typescript-program.ts';
+import { declarationFileRoots, type RootFileNames } from './typescript-program.ts';
 import { normalizeDiagnosticPaths, type OnDuplicates } from './analyze-core.ts';
 import { discoverSourceFiles, type Discovery } from './discovery.ts';
-import type { SourceFileInfo } from './source.ts';
+import { getDefaultAnalyzer, type SourceFileInfo } from './source.ts';
 import type { Diagnostic } from './diagnostics.ts';
 import type { AnalysisLog } from './log.ts';
 import { compactReplacer } from './declaration-helpers.ts';
@@ -73,6 +86,7 @@ import {
 } from './source-config.ts';
 import { noDepsResolver, type ImportResolver } from './dep-resolver.ts';
 import { toPosixPath } from './paths.ts';
+import { toErrorMessage } from './error.ts';
 
 const VIRTUAL_ID = 'virtual:svelte-docinfo';
 const RESOLVED_VIRTUAL_ID = '\0virtual:svelte-docinfo';
@@ -172,6 +186,13 @@ export interface VitePluginSvelteDocinfoOptions {
 	 * @default `100`
 	 */
 	hmrDebounceMs?: number;
+	/**
+	 * Whether a start that watches nothing, such as a build or a `vitest run`, can take the output
+	 * of an earlier one when nothing it was made from has changed. It's kept in Vite's `cacheDir`.
+	 *
+	 * @default `true`
+	 */
+	cache?: boolean;
 }
 
 /**
@@ -193,12 +214,14 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		distDir,
 		sourceOptions,
 		onDuplicates,
-		hmrDebounceMs = 100
+		hmrDebounceMs = 100,
+		cache = true
 	} = options;
 
 	let projectRoot: string;
 	let resolvedSourceOptions: ModuleSourceOptions;
 	let logger: ViteLogger | null = null;
+	let cacheDir: string | undefined;
 	let modulesJson = '[]';
 	let diagnosticsJson = '[]';
 	let cachedModuleCode: string | null = null;
@@ -407,9 +430,39 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			log: logger ?? undefined
 		});
 
-	/** The first analysis, run by `buildStart`. */
-	const runInitialAnalysis = async (): Promise<void> => {
-		if (!session) return;
+	/** The cache of this start's output, or `null` when it can't have one. */
+	const openCache = (resolverName: string): AnalysisCache | null => {
+		if (!cache || !cacheDir) return null;
+		const { getAnalyzerType, ...serializableSourceOptions } = resolvedSourceOptions;
+		// what another function returns can change with nothing here to show it
+		if (getAnalyzerType !== getDefaultAnalyzer) return null;
+		const { rootFileNames } = options;
+		if (typeof rootFileNames === 'function' && rootFileNames !== declarationFileRoots) return null;
+		return createAnalysisCache(
+			join(cacheDir, 'svelte-docinfo'),
+			JSON.stringify({
+				resolverName,
+				sourceOptions: serializableSourceOptions,
+				onDuplicates,
+				tsconfig: options.tsconfig,
+				compilerOptions: options.compilerOptions,
+				rootFileNames:
+					typeof rootFileNames === 'function' ? 'declarationFileRoots' : (rootFileNames ?? null)
+			})
+		);
+	};
+
+	/**
+	 * The first analysis, run by `buildStart`: from the cache when nothing watches, else through a
+	 * new session.
+	 *
+	 * @param resolver - `undefined` for the session's default
+	 */
+	const runInitialAnalysis = async (resolver: ImportResolver | undefined): Promise<void> => {
+		const watches = !!server && server.config.server.watch !== null;
+		const store = openCache(
+			resolver === undefined ? 'default' : resolver === noDepsResolver ? 'none' : VITE_DEV_IDENTITY
+		);
 		const { files, diagnostics } = await discover();
 		inputIds = new Set(files.map((f) => f.id));
 		// Discovery is the one source that doesn't normalize its own diagnostics
@@ -421,9 +474,56 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		normalizeDiagnosticPaths(diagnostics, resolvedSourceOptions.projectRoot);
 		discoveryDiagnostics = diagnostics;
 
-		await session.setFiles(files);
-		const result = session.query({ onDuplicates, log: logger ?? undefined });
+		const inputs = store
+			? hashText(JSON.stringify([files.map((f) => [f.id, hashText(f.content)]), diagnostics]))
+			: '';
+		if (store && !watches) {
+			const output = await store.read(inputs, resolver ?? null);
+			if (output) {
+				({ modulesJson, diagnosticsJson } = output);
+				cachedModuleCode = null;
+				return;
+			}
+		}
+
+		const recorder = store ? createAnswerRecorder() : null;
+		let logged = false;
+		const base: AnalysisLog = logger ?? console;
+		const log: AnalysisLog = {
+			info: (message) => logger?.info(message),
+			warn: (message) => {
+				logged = true;
+				base.warn(message);
+			},
+			error: (message) => {
+				logged = true;
+				base.error(message);
+			}
+		};
+		session = createAnalysisSession({
+			sourceOptions: resolvedSourceOptions,
+			resolveImport:
+				recorder && resolver === viteDevResolver ? recorder.recordResolver(resolver) : resolver,
+			tsconfig: options.tsconfig,
+			compilerOptions: options.compilerOptions,
+			rootFileNames: options.rootFileNames,
+			system: recorder?.system,
+			log
+		});
+		const current = session;
+		await current.setFiles(files);
+		// a `buildEnd` can land while the files load
+		if (session !== current) return;
+		const result = current.query({ onDuplicates, log });
 		updateOutputFromQuery(result.modules, result.diagnostics);
+
+		const answers = recorder?.finish();
+		if (!store || !answers || logged) return;
+		try {
+			await store.write(inputs, answers, { modulesJson, diagnosticsJson });
+		} catch (err) {
+			log.info(`[svelte-docinfo] the analysis couldn't be cached: ${toErrorMessage(err)}`);
+		}
 	};
 
 	/** Drain `pendingChanges` into the session, and publish the output if it changed. */
@@ -589,6 +689,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 
 		configResolved(config) {
 			projectRoot = options.projectRoot ?? config.root;
+			cacheDir = config.cacheDir;
 			// Assign the logger before widening — `createSourceOptionsWithInclude`
 			// logs when an include pattern scopes the whole project root.
 			logger = config.logger;
@@ -626,9 +727,8 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 				pendingServer = null;
 			}
 
-			// Choose resolver based on mode; create the session here (after
-			// configResolved set sourceOptions; for dev, after the adoption above
-			// set `server`).
+			// Choose resolver based on mode (for dev, after the adoption above set
+			// `server`).
 			let sessionResolver: ImportResolver | undefined;
 			if (!resolveDependencies) {
 				sessionResolver = noDepsResolver;
@@ -654,17 +754,10 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			// get a fresh LS — the document registry across builds isn't a
 			// guaranteed-stable contract from Vite's side.
 			session?.dispose();
-			session = createAnalysisSession({
-				sourceOptions: resolvedSourceOptions,
-				resolveImport: sessionResolver,
-				tsconfig: options.tsconfig,
-				compilerOptions: options.compilerOptions,
-				rootFileNames: options.rootFileNames,
-				log: logger ?? undefined
-			});
+			session = null;
 			sessionEnvironment = this.environment;
 
-			initialPromise = runInitialAnalysis().finally(() => {
+			initialPromise = runInitialAnalysis(sessionResolver).finally(() => {
 				initialPromise = null;
 			});
 			await initialPromise;

@@ -131,6 +131,10 @@ svelteDocinfo({
   // how long dev waits after a change before it re-analyzes, in ms. Default: 100.
   hmrDebounceMs: 100,
 
+  // Whether a start that watches nothing (a build, vitest run) can take the output
+  // of an earlier one when nothing it was made from has changed. Default: true.
+  cache: true,
+
   // Opt-in check that names are unique across modules, for packages with a
   // flat export namespace. Default: undefined (off).
   // 'diagnostic' → emit duplicate_declaration diagnostics
@@ -161,6 +165,22 @@ svelteDocinfo({
 			<TomeLink slug="source-files" /> covers how <code>discovery</code>, <code>include</code>,
 			<code>exclude</code>, <code>sourceOptions</code>, and the tsconfig options decide what's
 			documented.
+		</p>
+	</TomeSection>
+
+	<TomeSection>
+		<TomeSectionHeader text="Cache" />
+		<p>
+			Each start keeps its output in Vite's <code>cacheDir</code>. A later one that watches nothing,
+			like a build or <code>vitest run</code>, takes it when everything the analysis read is
+			unchanged: the source files, every type they reach (packages included), the tsconfig, the
+			plugin's options, and where each import resolves. Any difference analyzes the whole project
+			again. <code>vite dev</code> always analyzes.
+		</p>
+		<p>
+			Nothing is kept from an analysis that logged a warning, or with a function for
+			<code>rootFileNames</code> (other than <code>declarationFileRoots</code>) or
+			<code>getAnalyzerType</code>. Set <code>cache: false</code> to turn it off.
 		</p>
 	</TomeSection>
 

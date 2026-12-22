@@ -340,6 +340,10 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     and an `add` re-runs discovery, aiming at dev output that matches a cold build of the
     same tree. Changed output reloads the page (no HMR boundary: the module is data).
   - Types live in the root `virtual-svelte-docinfo.d.ts`; its header explains why.
+  - `analysis-cache.ts` (`@internal`, not in the barrel) — the output kept on disk for a
+    start that watches nothing. It holds by asking again everything the analysis asked
+    `ts.sys` and the resolver, so anything new that reads the disk goes through the
+    session's `system`, or the cache can't see it change.
 
 **Filesystem helpers** — `discovery.ts` (`discoverSourceFiles`), `files.ts` (`loadFile`,
 `globFiles`, `deriveIncludePatterns`), `exports.ts` (`parsePackageExports`,
