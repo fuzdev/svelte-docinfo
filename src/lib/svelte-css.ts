@@ -26,7 +26,7 @@ import { parse, type AST } from 'svelte/compiler';
 
 import { toErrorMessage } from './error.ts';
 import { blankVerbatimContent, scanScriptTags } from './svelte-scripts.ts';
-import { parseCsspropTagText, type TsdocCssProperty } from './tsdoc.ts';
+import { findCodeRanges, inRanges, parseCsspropTagText, type TsdocCssProperty } from './tsdoc.ts';
 import type { ComponentCssPropertyJsonInput } from './types.ts';
 
 /** One `var()` read in CSS text. */
@@ -770,11 +770,11 @@ const csspropTagText = (text: string, tagEnd: number): string => {
  * Tags are matched by text, line-leading only, so a mention later in a line
  * (a `//` comment citing the tag, or a backticked one in prose) never takes
  * the tag's place, and a tag written mid-line, which TS still reads, isn't
- * found, leaving the caller's fallback line. A line-leading mention ahead of
- * the tag can still take its place. A tag's text runs to the next
- * line-leading tag, as the comment parser reads it (`csspropTagText`), so a
- * name on the line after the tag and a default spanning lines parse as the
- * tag does (`parseCsspropTagText`).
+ * found, leaving the caller's fallback line. A tag in a fence is no tag; any
+ * other line-leading mention ahead of the tag can still take its place. A
+ * tag's text runs to the next line-leading tag, as the comment parser reads it
+ * (`csspropTagText`), so a name on the line after the tag and a default
+ * spanning lines parse as the tag does (`parseCsspropTagText`).
  *
  * @param svelteSource - the full Svelte source code
  * @param start - offset where the comment starts
@@ -792,8 +792,10 @@ export const findCsspropTagLine = (
 	occurrence = 0
 ): number | undefined => {
 	const text = svelteSource.slice(start, end);
+	const code = findCodeRanges(text);
 	let remaining = occurrence;
 	for (const match of text.matchAll(CSSPROP_TAG)) {
+		if (inRanges(match.index + match[0].length - 1, code)) continue;
 		if (parseCsspropTagText(csspropTagText(text, match.index + match[0].length))?.name !== name) {
 			continue;
 		}

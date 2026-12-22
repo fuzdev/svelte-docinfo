@@ -45,6 +45,7 @@
 import ts from 'typescript';
 
 import { isSvelte2tsxInternal, isSvelteVirtualPath } from './source.ts';
+import { readTags } from './tsdoc.ts';
 import { isSvelteShimPath } from './typescript-program.ts';
 import type { TupleElementJson, TypeJson } from './types.ts';
 
@@ -2127,7 +2128,9 @@ const isLinkableEntity = (entity: ts.Symbol): boolean =>
 	!isSvelte2tsxInternal(entity.name) &&
 	!!entity.declarations?.some((decl) => {
 		const file = decl.getSourceFile();
-		if (ts.getJSDocTags(decl).some((tag) => tag.tagName.text === 'nodocs')) return false;
+		if (readTags(ts.getJSDocTags(decl)).some((tag) => tag.tagName.text === 'nodocs')) {
+			return false;
+		}
 		return (
 			file.isDeclarationFile ||
 			file.fileName.includes('/node_modules/') ||

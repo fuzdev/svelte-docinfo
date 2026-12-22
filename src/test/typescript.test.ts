@@ -465,8 +465,7 @@ export const foo = 42;
 
 		assert.isUndefined(result.moduleDoc);
 		const foo = result.declarations.find((d) => d.declaration.name === 'foo');
-		// truncated at the mid-line `@` as TypeScript reads it, but not lost
-		assert.strictEqual(foo?.declaration.docComment, 'Reads an HTML `<!--');
+		assert.strictEqual(foo?.declaration.docComment, 'Reads an HTML `<!-- @module -->` comment.');
 	});
 
 	test('module comment without @nodocs emits no misplaced_tag warning', () => {

@@ -14,11 +14,16 @@ import ts from 'typescript';
 
 import {
 	cleanComment,
+	findCodeRanges,
+	hasModuleTag,
 	jsdocParamTagDefault,
 	parseComment,
 	parseCommentText,
 	parseCsspropTagText,
+	parseHiddenJSDocImplementationComment,
 	parseModuleComment,
+	readParameterTags,
+	throwsTypeNodes,
 	toModuleDocFields
 } from '#lib/tsdoc.ts';
 
@@ -147,9 +152,7 @@ describe('parseComment module-comment filtering', () => {
 			'/**\n * Reads an HTML `<!-- @module -->` comment.\n *\n * @since 1.0.0\n */\nexport const d = 1;\n'
 		);
 		assert.ok(result);
-		// a declaration's JSDoc follows TypeScript, whose tag starts at the
-		// mid-line `@`, so the text stops there; the block stays the declaration's
-		assert.strictEqual(result.text, 'Reads an HTML `<!--');
+		assert.strictEqual(result.text, 'Reads an HTML `<!-- @module -->` comment.');
 		assert.strictEqual(result.since, '1.0.0');
 	});
 
@@ -178,6 +181,289 @@ describe('parseComment module-comment filtering', () => {
 		assert.ok(result);
 		assert.strictEqual(result.text, 'Own docs.');
 		assert.notOk(result.nodocs);
+	});
+});
+
+describe('parseComment `@` in code', () => {
+	const parse = (...lines: Array<string>) =>
+		parseFirstStatement(
+			`/**\n${lines.map((l) => ` * ${l}`).join('\n')}\n */\nexport const a = 1;\n`
+		);
+
+	test('starts no tag in a code span, of any backtick run', () => {
+		const result = parse('Run `npm i @a/b` or ``c ` @default d``, then go on.', '', '@since 1.0.0');
+		assert.strictEqual(result?.text, 'Run `npm i @a/b` or ``c ` @default d``, then go on.');
+		assert.strictEqual(result?.since, '1.0.0');
+		assert.isUndefined(result?.defaultValue);
+	});
+
+	test('starts no tag in a fence, line-leading or not', () => {
+		const code = ['```ts', '// @ts-expect-error', '@b', 'class C {}', '```'];
+		const result = parse('Docs.', '', '@example', ...code, '@since 1.0.0');
+		assert.deepStrictEqual(result?.examples, [code.join('\n')]);
+		assert.strictEqual(result?.since, '1.0.0');
+	});
+
+	test('a fence opened on its tag line, a tilde fence, and a longer fence', () => {
+		assert.deepStrictEqual(
+			parse('@example ```ts', '// @b', '```', '@since 1', '@example ~~~', '@c', '~~~')?.examples,
+			['```ts\n// @b\n```', '~~~\n@c\n~~~']
+		);
+		assert.deepStrictEqual(parse('@example', '````md', '```', '@b', '```', '````')?.examples, [
+			'````md\n```\n@b\n```\n````'
+		]);
+	});
+
+	test('a tag outside code still starts mid-line', () => {
+		assert.strictEqual(parse('Docs, `a @b`. @default true')?.defaultValue, 'true');
+		assert.strictEqual(parse('Ends at `` ` `` or `<`, `c @d`. @nodocs')?.nodocs, true);
+	});
+
+	test('an unclosed fence or span is prose, so it hides no tag', () => {
+		assert.strictEqual(parse('Docs.', '```ts', 'a @b', '', '@since 1.0.0')?.since, '1.0.0');
+		assert.strictEqual(parse('A lone ` here @default true')?.defaultValue, 'true');
+	});
+
+	test('keeps the text of every other tag, and drops nothing beside one in code', () => {
+		const result = parse(
+			'Docs `x @y`.',
+			'@param b - uses `c @d` {@link e}',
+			'@returns `f @g`',
+			'@throws {TypeError} when `h @i`',
+			'@see `j @k` for more',
+			'@mutates l - `m @n`'
+		);
+		assert.strictEqual(result?.text, 'Docs `x @y`.');
+		assert.deepStrictEqual({ ...result?.params }, { b: 'uses `c @d` {@link e}' });
+		assert.strictEqual(result?.returns, '`f @g`');
+		assert.deepStrictEqual(result?.throws, [{ type: 'TypeError', description: 'when `h @i`' }]);
+		assert.deepStrictEqual(result?.seeAlso, ['`j @k` for more']);
+		assert.deepStrictEqual({ ...result?.mutates }, { l: '`m @n`' });
+	});
+
+	test('a braced `@throws` keeps its type node in the original file, for the checker', () => {
+		const sourceFile = ts.createSourceFile(
+			'a.ts',
+			'/**\n * Docs `x @y`.\n * @throws {B} c\n */\nexport const a = 1;\n',
+			ts.ScriptTarget.Latest,
+			true
+		);
+		const [entry] = parseComment(sourceFile.statements[0]!, sourceFile)!.throws!;
+		assert.strictEqual(throwsTypeNodes.get(entry!)?.getSourceFile(), sourceFile);
+	});
+
+	test('an indented block reads its code as an unindented one does', () => {
+		const code =
+			'interface A {\n\t/**\n\t * Docs.\n\t * @example\n\t * ```ts\n\t * a({\n\t * \tb: 1 // @c\n\t * });\n\t * ```\n\t */\n\ta: 1;\n}\n';
+		const sourceFile = ts.createSourceFile('a.ts', code, ts.ScriptTarget.Latest, true);
+		const member = (sourceFile.statements[0] as ts.InterfaceDeclaration).members[0]!;
+		assert.deepStrictEqual(parseComment(member, sourceFile)?.examples, [
+			'```ts\na({\n\tb: 1 // @c\n});\n```'
+		]);
+	});
+
+	test('a stray fence swallows no tag, before a real fence or alone', () => {
+		const tags = ['@param b - c', '@returns d', '@example', '```ts', 'e();', '```'];
+		for (const stray of ['Strips a leading ```', '```ts', '```ts\n * f\n * ``` then']) {
+			const result = parse(stray, '', ...tags);
+			assert.deepStrictEqual({ ...result?.params }, { b: 'c' }, stray);
+			assert.strictEqual(result?.returns, 'd', stray);
+			assert.deepStrictEqual(result?.examples, ['```ts\ne();\n```'], stray);
+		}
+		assert.isTrue(hasModuleTag('Strips a leading ``` from text.\n\n```\na\n```\n@module'));
+	});
+
+	test('a fence closes on its own character, and opens in a list item', () => {
+		assert.deepStrictEqual(parse('@example', '```md', '~~~', '@b', '```')?.examples, [
+			'```md\n~~~\n@b\n```'
+		]);
+		assert.strictEqual(parse('1. ~~~', '   @b', '   ~~~', '@since 1')?.since, '1');
+		assert.include(parse('1. ~~~', '   @b', '   ~~~', '@since 1')?.text, '@b');
+	});
+
+	test('a quoted fence swallows no tag', () => {
+		const result = parse(
+			'> ```',
+			'> a',
+			'> ```',
+			'',
+			'@param b - c',
+			'@example',
+			'```',
+			'd',
+			'```'
+		);
+		assert.deepStrictEqual({ ...result?.params }, { b: 'c' });
+		assert.deepStrictEqual(result?.examples, ['```\nd\n```']);
+	});
+
+	test('a fenced tag TypeScript nests under another starts none', () => {
+		const result = parse(
+			'@param {object} opts - like',
+			'```ts',
+			'@param {string} opts.a - fake',
+			'```',
+			'more',
+			'@param {string} opts.b - real'
+		);
+		assert.deepStrictEqual(
+			{ ...result?.params },
+			{ opts: 'like\n```ts\n@param {string} opts.a - fake\n```\nmore', 'opts.b': 'real' }
+		);
+	});
+
+	test('a tag beside a `@typedef` or `@overload` reads its fence as code', () => {
+		const example = '```\n// @x\n```';
+		const lines = ' * @example\n * ```\n * // @x\n * ```\n';
+		const parseJs = (code: string) =>
+			ts.createSourceFile('a.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+				.statements[0]!;
+		const typedef = ts
+			.getJSDocTags(parseJs(`/**\n * @typedef {string} A\n${lines} */\nexport const b = 1;\n`))
+			.find(ts.isJSDocTypedefTag)!;
+		assert.deepStrictEqual(parseComment(typedef)?.examples, [example]);
+		const overloaded = parseJs(
+			`/**\n${lines} * @overload\n * @param {string} b\n */\nexport function f(b) {}\n`
+		);
+		assert.deepStrictEqual(parseComment(overloaded)?.examples, [example]);
+	});
+
+	test('an escaped backtick opens no span', () => {
+		assert.strictEqual(parse('A \\` lone @default 1 and ` here')?.defaultValue, '1 and ` here');
+	});
+
+	test('a long line of whitespace parses in linear time', () => {
+		const start = performance.now();
+		findCodeRanges(`${' '.repeat(20_000)}a`);
+		assert.isBelow(performance.now() - start, 1000);
+	});
+
+	test('indentation is measured from the column the block starts at', () => {
+		const result = parseFirstStatement(
+			`${' '.repeat(8)}/** Docs\n${' '.repeat(12)}and \`a @b\`.\n */\nexport const a = 1;\n`
+		);
+		assert.strictEqual(result?.text, 'Docs\nand `a @b`.');
+	});
+
+	test('a typedef block reads its fences as code', () => {
+		const typedefOf = (...lines: Array<string>) => {
+			const block = `/**\n${lines.map((l) => ` * ${l}`).join('\n')}\n */\nexport const a = 1;\n`;
+			const file = ts.createSourceFile(
+				'a.js',
+				block,
+				ts.ScriptTarget.Latest,
+				true,
+				ts.ScriptKind.JS
+			);
+			const tag = ts.getJSDocTags(file.statements[0]!).find(ts.isJSDocTypedefTag)!;
+			return { typedef: parseComment(tag), statement: parseComment(file.statements[0]!) };
+		};
+		// the fenced `@param` makes it no function's block, so the typedef owns it
+		const fenced = typedefOf('Docs.', '```', '@param b', '```', '@typedef {string} C');
+		assert.strictEqual(fenced.typedef?.text, 'Docs.\n```\n@param b\n```');
+		assert.isUndefined(fenced.statement);
+		const own = typedefOf('Docs `x @y`.', '@typedef {string} C - d', '```', '// @e', '```');
+		assert.strictEqual(own.typedef?.text, 'Docs `x @y`.\nd\n```\n// @e\n```');
+	});
+
+	test('an `@overload` keeps the tags after a fence', () => {
+		const file = ts.createSourceFile(
+			'a.js',
+			'/**\n * @overload\n * @param {number} x - b\n * ```ts\n * // @c\n * ```\n * @param {string} y - d\n * @returns {number} e\n */\nexport function f(x, y) {}\n',
+			ts.ScriptTarget.Latest,
+			true,
+			ts.ScriptKind.JS
+		);
+		const result = parseComment(file.statements[0]!);
+		assert.deepStrictEqual({ ...result?.params }, { x: 'b\n```ts\n// @c\n```', y: 'd' });
+		assert.strictEqual(result?.returns, 'e');
+	});
+
+	test('a `@callback` signature and a hidden implementation keep the tags after a fence', () => {
+		const tags = ' * @param b - c\n * ```\n * // @d\n * ```\n * @param e - f\n */\n';
+		const parsed: Record<string, string> = { b: 'c\n```\n// @d\n```', e: 'f' };
+		const parseJs = (code: string) =>
+			ts.createSourceFile('a.js', code, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
+				.statements[0]!;
+		const callback = ts
+			.getJSDocTags(parseJs(`/**\n * @callback A\n${tags}export const g = 1;\n`))
+			.find(ts.isJSDocCallbackTag)!;
+		assert.deepStrictEqual({ ...parseComment(callback.typeExpression)?.params }, parsed);
+		const implementation = parseJs(`/** @overload */\n/**\n${tags}export function f(b, e) {}\n`);
+		assert.deepStrictEqual(
+			{ ...parseHiddenJSDocImplementationComment(implementation)?.params },
+			parsed
+		);
+	});
+
+	test('a default holding an `@` in code reads as written', () => {
+		const file = ts.createSourceFile(
+			'a.js',
+			'/**\n * Docs `x @y`.\n * @param [b=`@c`] - d\n */\nfunction f(b) {}\n',
+			ts.ScriptTarget.Latest,
+			true,
+			ts.ScriptKind.JS
+		);
+		const [b] = (file.statements[0] as ts.FunctionDeclaration).parameters;
+		assert.deepStrictEqual(
+			readParameterTags(b!).map((t) => jsdocParamTagDefault(t)),
+			['`@c`']
+		);
+	});
+
+	test('a parameter takes its own tags only, never a fenced one', () => {
+		const file = ts.createSourceFile(
+			'a.js',
+			'/**\n * Docs `x @y`. @default 1\n * ```\n * @param [b=9] - fake\n * ```\n * @param [b=2] - real\n * @param c - other\n */\nfunction f(b, {c}) {}\n',
+			ts.ScriptTarget.Latest,
+			true,
+			ts.ScriptKind.JS
+		);
+		const [b, c] = (file.statements[0] as ts.FunctionDeclaration).parameters;
+		assert.deepStrictEqual(
+			readParameterTags(b!).map((t) => jsdocParamTagDefault(t)),
+			['2']
+		);
+		assert.deepStrictEqual(
+			readParameterTags(c!).map((t) => t.name.getText()),
+			['c']
+		);
+		assert.deepStrictEqual({ ...parseComment(b!)?.params }, { b: 'real' });
+		assert.isUndefined(parseComment(b!)?.defaultValue);
+	});
+
+	test('a `@module` or `@typedef` in a fence declares neither', () => {
+		const lines = ['Docs.', '@example', '```ts', '@module', '@typedef {string} B', '```'];
+		assert.strictEqual(parse(...lines)?.text, 'Docs.');
+		assert.isFalse(hasModuleTag(lines.join('\n')));
+	});
+
+	test('module comment text keeps a line-leading `@` in a fence', () => {
+		const code = '```ts\n@b\n@module\nclass C {}\n```';
+		const result = parseModuleComment(`Docs.\n\n@example\n${code}\n@since 1.0.0\n@module`);
+		assert.deepStrictEqual(result?.examples, [code]);
+		assert.strictEqual(result?.since, '1.0.0');
+	});
+});
+
+describe('parseComment unbraced `@throws` types', () => {
+	const throwsOf = (text: string) =>
+		parseFirstStatement(`/** @throws ${text} */\nexport const a = 1;\n`)?.throws;
+
+	test('a capitalized first word is the type, and so is any backticked one', () => {
+		assert.deepStrictEqual(throwsOf('TypeError if b'), [
+			{ type: 'TypeError', description: 'if b' }
+		]);
+		assert.deepStrictEqual(throwsOf('Error - if b'), [{ type: 'Error', description: 'if b' }]);
+		assert.deepStrictEqual(throwsOf('`invalid_b` when c'), [
+			{ type: 'invalid_b', description: 'when c' }
+		]);
+	});
+
+	test('prose has no type', () => {
+		for (const text of ['if the file is missing', "the signal's reason"]) {
+			assert.deepStrictEqual(throwsOf(text), [{ description: text }]);
+		}
 	});
 });
 

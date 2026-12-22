@@ -74,11 +74,11 @@
 							<code>throws</code> array on the parent declaration. A braced type
 							(<code>{`@throws {TypeError} - description`}</code>, unions included) lands in
 							<code>type</code>; the description may be empty or multiline. Without braces the first
-							word is the type, bare or in backticks (<code>@throws TypeError if …</code>,
-							<code>{'@throws `TypeError` if …'}</code>), recorded without the backticks, so
-							<code>@throws if …</code> records <code>if</code> as the type. Only a single word
-							qualifies: <code>{'`a.b`'}</code> or <code>{'`Foo<T>`'}</code> stays in the
-							description. A lone unbraced word, backticked or not, is the description
+							word is the type when it is capitalized (<code>@throws TypeError if …</code>) or in
+							backticks (<code>{'@throws `TypeError` if …'}</code>), recorded without them;
+							<code>@throws if …</code> is all description. Only a single word qualifies:
+							<code>{'`a.b`'}</code> or <code>{'`Foo<T>`'}</code> stays in the description. A lone
+							unbraced word, backticked or not, is the description
 						</td>
 					</tr>
 					<tr>
@@ -329,8 +329,11 @@ export function double(n: number | bigint): number | bigint {
 				<code>@default</code>, <code>@nodocs</code>, <code>@cssprop</code>) warn
 				<code>misplaced_tag</code> and are dropped, and unknown tags drop silently. A comment of
 				tags alone has no <code>moduleComment</code>. In a module comment only an <code>@</code>
-				that starts a line starts a tag, so a mid-line <code>@</code> stays in the text. The comment
-				counts as a module comment only when a line starts with <code>@module</code> (a one-line
+				that starts a line starts a tag, so a mid-line <code>@</code> stays in the text. In any
+				comment, an <code>@</code> in a code span or a closed fence starts none, though in JS
+				TypeScript still reads a fenced tag such as <code>@typedef</code>, <code>@overload</code>,
+				or <code>{'@param {T}'}</code>. The comment counts as a module comment only when a line
+				starts with <code>@module</code> (a one-line
 				<Code lang="ts" inline content="/** @module */" /> counts); in
 				<Code lang="ts" inline content="/** Text @module */" /> the text documents the next
 				declaration instead.

@@ -736,6 +736,13 @@ describe('findCsspropTagLine', () => {
 		assert.strictEqual(findCsspropTagLine(source, 0, source.length, undefined, 1), undefined);
 	});
 
+	test('skips a tag in a fence', () => {
+		const source =
+			'<!--\n@component\n@example\n```\n@cssprop --a - 1\n@cssprop b\n```\n@cssprop --a - 2\n-->\n';
+		assert.strictEqual(findCsspropTagLine(source, 0, source.length, '--a'), 8);
+		assert.strictEqual(findCsspropTagLine(source, 0, source.length, undefined), undefined);
+	});
+
 	test('finds the nth tag naming the property, and the nth malformed tag', () => {
 		const source =
 			'<!--\n@component\n@cssprop --a - 1\n@cssprop a - malformed\n@cssprop --a - 2\n@cssprop\n@cssprop --a - 3\n-->\n';

@@ -368,6 +368,32 @@ export function fn(ctx: {node: string; nested: {deep: boolean}}): string { retur
 			});
 		});
 
+		test('a `@param` in a fence takes no position and gives no default', async () => {
+			const { modules, diagnostics } = await analyzeTestProject({
+				'src/lib/a.js': `/**
+ * @example
+ * \`\`\`js
+ * // @param fake - x
+ * // @param [b=9] - y
+ * \`\`\`
+ * @param opts - z
+ * @param [b=2] - w
+ */
+export function f({ a }, b) {}
+`
+			});
+			const f = modules[0]?.declarations.find((d) => d.name === 'f');
+			assert(f?.kind === 'function', 'expected a function declaration');
+			assert.deepStrictEqual(
+				f.parameters.map((p) => [p.docName, p.description, p.defaultValue]),
+				[
+					['opts', 'z', undefined],
+					[undefined, 'w', '2']
+				]
+			);
+			assert.deepStrictEqual(diagnostics, []);
+		});
+
 		test('a JSDoc function type, whose parameters have no name, analyzes', async () => {
 			const { modules } = await analyzeTestProject({
 				'src/lib/a.js': `/**
@@ -383,6 +409,30 @@ export const c = 1;
 				a.members.map((m) => m.name),
 				['b']
 			);
+		});
+
+		test('a fenced `@param` takes no position on a callable property', async () => {
+			const { modules, diagnostics } = await analyzeTestProject({
+				'src/lib/a.ts': `export interface A {
+	/**
+	 * \`\`\`js
+	 * // @param fake - x
+	 * \`\`\`
+	 * @param opts - z
+	 */
+	m: ({ a }: { a: string }) => void;
+}
+`
+			});
+			const a = modules[0]?.declarations.find((d) => d.name === 'A');
+			assert(a?.kind === 'interface', 'expected an interface declaration');
+			const m = a.members[0];
+			assert(m?.kind === 'function', 'expected a function member');
+			assert.deepStrictEqual(
+				m.parameters.map((p) => [p.docName, p.description]),
+				[['opts', 'z']]
+			);
+			assert.deepStrictEqual(diagnostics, []);
 		});
 
 		test('a destructured parameter takes its @param by position, dotted keys included', async () => {

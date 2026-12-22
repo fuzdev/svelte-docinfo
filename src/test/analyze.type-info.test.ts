@@ -1652,6 +1652,26 @@ export const viaLiteral = (): Promise<{ a: string }> => Promise.resolve({ a: '' 
 		});
 	});
 
+	test('a `@nodocs` in a fence leaves the written name linkable', async () => {
+		const returnOf = async (doc: string) => {
+			const module = await analyzeFile(
+				'src/lib/a.ts',
+				`interface Box<T> { out: { c: T } }
+/**
+${doc} */
+export type Get<T> = Box<T>['out'];
+export const f = (): Get<string> => ({ c: '' });
+`
+			);
+			const f = module.declarations.find((d) => d.name === 'f');
+			assert(f?.kind === 'function', 'expected a function declaration');
+			return f.returnTypeInfo;
+		};
+		const documented = await returnOf(' * Docs.\n');
+		assert.notDeepEqual(await returnOf(' * @nodocs\n'), documented);
+		assert.deepStrictEqual(await returnOf(' * ```\n * @nodocs\n * ```\n'), documented);
+	});
+
 	test('an argument-carrying written annotation never recovers by its bare name', async () => {
 		// `Get<Box>` loses its alias like `z.infer<typeof S>`, and like it the
 		// bare symbol name misrepresents the instantiation — excluded by design.

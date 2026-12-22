@@ -48,6 +48,8 @@ import {
 	jsdocParamTagDefault,
 	parseComment,
 	parseHiddenJSDocImplementationComment,
+	readParameterTags,
+	readTags,
 	throwsTypeNodes,
 	type TsdocParsedComment
 } from './tsdoc.ts';
@@ -618,8 +620,7 @@ export const extractSignatureParameters = (
 			if (paramDecl.initializer) {
 				defaultValue = paramDecl.initializer.getText();
 			} else if (optional) {
-				defaultValue = ts
-					.getJSDocParameterTags(paramDecl)
+				defaultValue = readParameterTags(paramDecl)
 					.filter((tag) => ts.isIdentifier(tag.name))
 					.map((tag) => jsdocParamTagDefault(tag))
 					.find((value) => value !== undefined);
@@ -662,13 +663,13 @@ const paramDocNames: WeakMap<object, string> = new WeakMap();
 /**
  * The name of the `@param` tag documenting a destructured parameter. TS
  * matches a binding pattern's tag by position among the comment's `@param`
- * tags (`ts.getJSDocParameterTags`), dotted ones counted; a dotted tag in that
+ * tags (`readParameterTags`), dotted ones counted; a dotted tag in that
  * position documents a property, not the parameter, so it names nothing here.
  */
 const destructuredParamTag = (
 	paramDecl: ts.ParameterDeclaration
 ): ts.JSDocParameterTag | undefined => {
-	const tag = ts.getJSDocParameterTags(paramDecl)[0] ?? callablePropertyParamTag(paramDecl);
+	const tag = readParameterTags(paramDecl)[0] ?? callablePropertyParamTag(paramDecl);
 	return tag && ts.isIdentifier(tag.name) ? tag : undefined;
 };
 
@@ -686,7 +687,7 @@ const callablePropertyParamTag = (
 	let owner: ts.Node = signature.parent;
 	while (ts.isParenthesizedTypeNode(owner) || ts.isUnionTypeNode(owner)) owner = owner.parent;
 	if (!ts.isPropertySignature(owner) && !ts.isPropertyDeclaration(owner)) return undefined;
-	const tags = ts.getJSDocTags(owner).filter(ts.isJSDocParameterTag);
+	const tags = readTags(ts.getJSDocTags(owner)).filter(ts.isJSDocParameterTag);
 	return tags[signature.parameters.indexOf(paramDecl)];
 };
 

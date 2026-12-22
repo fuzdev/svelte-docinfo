@@ -127,7 +127,10 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     (`@param`, `@returns`, `@mutates`, `@throws`, `@default`, `@nodocs`, `@cssprop`) warn
     `misplaced_tag` and drop (`warnModuleCommentTags`); unknown tags drop silently.
     In a module comment only a line-leading `@` starts a tag (`parseCommentText`);
-    declarations follow TS. A block is a module comment only by a `@module` line.
+    declarations follow TS, which also starts one mid-line after whitespace. In both, an
+    `@` in a code span or a closed fence starts none (`readBlock`), a departure from TS and
+    editor hovers: read a node's tags through `readTags` or `readParameterTags`, not
+    `ts.getJSDocTags`. A block is a module comment only by a `@module` line.
   - `@cssprop {<syntax>} [--name=default] - description` (the Custom Elements Manifest
     form, `parseCsspropTagText`; syntax, brackets, and default optional) documents a
     component's CSS custom property, from the component's doc comment only (see Svelte
@@ -137,6 +140,8 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     `misplaced_tag` (`analyzeDeclaration`'s `warnMisplacedCssprop`, off for svelte2tsx's
     generated component, which carries the HTML comment); members and props drop it
     silently.
+  - An unbraced `@throws` takes its first word as the type when it is capitalized or in
+    backticks; prose (`@throws if …`) is all description.
   - `@mutates` splits target from description at ` - `. Dotted `@param obj.prop` fills
     `ParameterJson.propertyDescriptions`, including the tags TS nests under a braced
     `@param {object} obj` (`collectParamTag`). A destructured parameter takes the `@param`
@@ -750,6 +755,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
 - A same-name `@typedef {import('./a.js').A} A` documents as an alias over the import, as its
   TS twin `type A = import('./a.js').A` does, never as a re-export edge. A `@property` after a
   non-`@property` tag has left the typedef's property list and drops silently.
+- A tag in a fence still counts where the checker reads the JSDoc itself: in JS, one such as
+  `@typedef`, `@overload`, `@param {T}`, or `@private`. An `@` in a fence in a `@property`'s
+  text cuts that text and drops the properties after it.
 - An `@overload`'s `{...T}` parameter types as `T | undefined` (the checker's own reading;
   signature help prints `T[]`).
 - JS expando assignments outside a class (`A.prototype.x = …`, `A.x = …`) aren't class

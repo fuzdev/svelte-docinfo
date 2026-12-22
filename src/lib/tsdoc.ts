@@ -231,15 +231,203 @@ const jsdocCommentText = (
 	comment: string | ts.NodeArray<ts.JSDocComment> | undefined,
 	sourceFile: ts.SourceFile
 ): string | undefined => {
-	if (typeof comment !== 'object') return comment;
-	return comment
-		.map((part) =>
-			// a kind check: `ts.isJSDocText` is typed but not exported at runtime
-			part.kind === ts.SyntaxKind.JSDocText
-				? part.text
-				: part.getText(sourceFile).replace(/\s*\n\s*\*?\s*/g, ' ')
-		)
-		.join('');
+	if (comment === undefined) return undefined;
+	const text =
+		typeof comment === 'string'
+			? comment
+			: comment
+					.map((part) =>
+						// a kind check: `ts.isJSDocText` is typed but not exported at runtime
+						part.kind === ts.SyntaxKind.JSDocText
+							? part.text
+							: part.getText(sourceFile).replace(/\s*\n\s*\*?\s*/g, ' ')
+					)
+					.join('');
+	return unmaskText(text, sourceFile);
+};
+
+/**
+ * A line that opens a fence: one that starts its line, its tag's text
+ * (`@example ```ts`), or a list item's. A quoted fence (`> ```) isn't read as
+ * one, since its closer would look like the opener of the next.
+ */
+const FENCE_OPENER =
+	/^\s*(?:\/\*\*\s*)?(?:\*\s*)?(?:@\w+\s+)?(?:(?:[-*+]|\d+[.)])\s+)*(`{3,}(?=[^`]*$)|~{3,})/;
+
+/** A fence line below an opener: its closer, or another opener. */
+const FENCE_LINE = /^\s*(?:\*\s*)?(?:@\w+\s+)?(`{3,}(?=[^`]*$)|~{3,})/;
+
+/** A fence line with nothing after the fence, which can close one. */
+const FENCE_CLOSER = /^\s*(?:\*\s*)?(?:`{3,}|~{3,})\s*(?:\*\/\s*)?$/;
+
+/**
+ * The ranges of a comment's text that are code: closed fences, whole, and code
+ * spans, which open and close on one line. An `@` in one never starts a tag.
+ *
+ * A fence is closed when the next fence line that could close it does. When
+ * that line opens another fence instead, the first is a stray and reads as
+ * prose, so it can't swallow the tags between them.
+ *
+ * @param text - a comment's text, with or without its ` * ` margins
+ * @returns `[start, end)` offsets, in order
+ */
+export const findCodeRanges = (text: string): Array<[start: number, end: number]> => {
+	const ranges: Array<[number, number]> = [];
+	const lines = text.split('\n');
+	const starts: Array<number> = [];
+	let offset = 0;
+	for (const line of lines) {
+		starts.push(offset);
+		offset += line.length + 1;
+	}
+	for (let i = 0; i < lines.length; i++) {
+		const line = lines[i]!;
+		const opener = FENCE_OPENER.exec(line);
+		if (opener) {
+			const fence = opener[1]!;
+			const next = lines.findIndex((l, j) => {
+				const other = j > i ? FENCE_LINE.exec(l)?.[1] : undefined;
+				return other !== undefined && other[0] === fence[0] && other.length >= fence.length;
+			});
+			if (next !== -1 && FENCE_CLOSER.test(lines[next]!)) {
+				const at = opener[0].length - fence.length;
+				ranges.push([starts[i]! + at, starts[next]! + lines[next]!.length]);
+				i = next;
+				continue;
+			}
+		}
+		addCodeSpans(line, starts[i]!, ranges);
+	}
+	return ranges;
+};
+
+/** @mutates ranges - adds the code spans of one line, offset by its start */
+const addCodeSpans = (line: string, start: number, ranges: Array<[number, number]>): void => {
+	for (const match of line.matchAll(/(?<![`\\])(`+)(?!`).*?(?<!`)\1(?!`)/g)) {
+		ranges.push([start + match.index, start + match.index + match[0].length]);
+	}
+};
+
+/** Whether an offset is in one of the ranges `findCodeRanges` returns. */
+export const inRanges = (index: number, ranges: ReadonlyArray<[number, number]>): boolean =>
+	ranges.some(([start, end]) => index >= start && index < end);
+
+/** A block as `readBlock` reads it, cached: itself, or its reparse. */
+const blocksRead: WeakMap<ts.JSDoc, ts.JSDoc> = new WeakMap();
+
+/** The character standing in for `@` in the text of a file `readBlock` reparsed. */
+const maskedFiles: WeakMap<ts.SourceFile, string> = new WeakMap();
+
+/** The tag of the original block at a reparsed tag's position, which has a checker. */
+const originalTags: WeakMap<ts.JSDocTag, ts.JSDocTag> = new WeakMap();
+
+const unmaskText = (text: string, sourceFile: ts.SourceFile): string => {
+	const mask = maskedFiles.get(sourceFile);
+	return mask === undefined ? text : text.replaceAll(mask, '@');
+};
+
+/**
+ * A JSDoc block, read so that an `@` in code starts no tag.
+ *
+ * TypeScript starts a tag at an `@` after whitespace in a fence
+ * (`// @ts-expect-error`) and in a code span of the block's prose
+ * (`` `npm i @a/b` ``), and the text after it is lost to that tag. A block with
+ * such a tag is parsed again on its own with the `@`s in its code masked. The
+ * mask is one character wide, so each tag keeps its position and is matched to
+ * its original. Any other block is returned as is.
+ *
+ * Read a reparsed block's text through its own source file: `jsdocCommentText`
+ * and `unmaskText` take the mask out.
+ */
+const readBlock = (block: ts.JSDoc): ts.JSDoc => {
+	const cached = blocksRead.get(block);
+	if (cached) return cached;
+	const read = reparseBlock(block) ?? block;
+	blocksRead.set(block, read);
+	return read;
+};
+
+const reparseBlock = (block: ts.JSDoc): ts.JSDoc | undefined => {
+	if (!block.tags?.length) return undefined;
+	const sourceFile = block.getSourceFile();
+	const text = sourceFile.text.slice(block.pos, block.end);
+	if (!text.includes('`') && !text.includes('~~~')) return undefined;
+	const ranges = findCodeRanges(text);
+	// tags TypeScript nests under another (`@param opts.a`, a `@callback`'s) included
+	const startsInCode = (node: ts.Node): boolean =>
+		(node.kind >= ts.SyntaxKind.FirstJSDocTagNode &&
+			node.kind <= ts.SyntaxKind.LastJSDocTagNode &&
+			inRanges(node.pos - block.pos, ranges)) ||
+		!!ts.forEachChild(node, startsInCode);
+	if (!block.tags.some(startsInCode)) return undefined;
+
+	const mask = pickCommentTextEscapes(text).at;
+	const masked = text.replaceAll('@', (at, index: number) => (inRanges(index, ranges) ? mask : at));
+	// the block's column decides how much indentation TypeScript strips from its lines
+	const lineStart = sourceFile.text.lastIndexOf('\n', block.pos - 1) + 1;
+	const indent = sourceFile.text.slice(lineStart, block.pos).replace(/\S/g, ' ');
+	const reparsed = ts.createSourceFile(
+		'comment.ts',
+		`${indent}${masked}\n0;\n`,
+		ts.ScriptTarget.Latest,
+		true,
+		ts.ScriptKind.TS
+	);
+	const read = ts.getJSDocCommentsAndTags(reparsed.statements[0]!).find(ts.isJSDoc);
+	if (!read) return undefined;
+	maskedFiles.set(reparsed, mask);
+	const shift = block.pos - indent.length;
+	for (const tag of read.tags ?? []) {
+		const original = block.tags.find((t) => t.pos === tag.pos + shift);
+		if (original) originalTags.set(tag, original);
+	}
+	return read;
+};
+
+/**
+ * Read a node's tags (`ts.getJSDocTags`) through `readBlock`: a tag that starts
+ * in code is dropped, and the others of its block come from the reparse, with
+ * their whole text.
+ *
+ * The reparse can hold a tag TypeScript never saw, hidden in the text of one in
+ * code (`` `@a`. @default 1 ``). It's kept when `tags` holds every tag of the
+ * block, not only one parameter's.
+ */
+export const readTags = (tags: ReadonlyArray<ts.JSDocTag>): Array<ts.JSDocTag> => {
+	const read: Array<ts.JSDocTag> = [];
+	const blocks: Set<ts.JSDoc> = new Set();
+	for (const tag of tags) {
+		const block = ts.isJSDoc(tag.parent) ? readBlock(tag.parent) : undefined;
+		if (!block || block === tag.parent) {
+			read.push(tag);
+			continue;
+		}
+		if (blocks.has(block)) continue;
+		blocks.add(block);
+		const whole = (tag.parent as ts.JSDoc).tags!.every((t) => tags.includes(t));
+		for (const t of block.tags ?? []) {
+			const original = originalTags.get(t);
+			if (original ? tags.includes(original) : whole) read.push(t);
+		}
+	}
+	return read;
+};
+
+/**
+ * The `@param` tags of a parameter, as `ts.getJSDocParameterTags` matches them,
+ * by name or for a binding pattern by position, over the function's tags as
+ * `readTags` reads them.
+ */
+export const readParameterTags = (param: ts.ParameterDeclaration): Array<ts.JSDocParameterTag> => {
+	const { name, parent } = param;
+	// a JSDoc function type's parameter (`function(string)`) has none
+	if (!(name as ts.BindingName | undefined)) return [];
+	const tags = readTags(ts.getJSDocTags(parent)).filter(ts.isJSDocParameterTag);
+	if (ts.isIdentifier(name)) {
+		return tags.filter((tag) => ts.isIdentifier(tag.name) && tag.name.text === name.text);
+	}
+	const tag = tags[parent.parameters.indexOf(param)];
+	return tag ? [tag] : [];
 };
 
 /**
@@ -249,7 +437,8 @@ const jsdocCommentText = (
  * is a `module` tag to it; counting that would make the block neither a
  * module comment nor its declaration's doc.
  */
-const isModuleJsdocBlock = (jsdoc: ts.JSDoc): boolean => {
+const isModuleJsdocBlock = (block: ts.JSDoc): boolean => {
+	const jsdoc = readBlock(block);
 	const tags = jsdoc.tags?.filter((tag) => tag.tagName.text === 'module');
 	if (!tags?.length) return false;
 	const text = jsdoc.getSourceFile().text;
@@ -379,7 +568,7 @@ export const jsdocParamTagDefault = (
 		.slice(start, i)
 		.replace(/\n[ \t]*\*[ \t]?/g, '\n')
 		.trim();
-	return value || undefined;
+	return value ? unmaskText(value, sourceFile) : undefined;
 };
 
 /** A custom property name: `--` and at least one name character (CSS's, escapes aside). */
@@ -493,7 +682,7 @@ export const parseCsspropTagText = (text: string): TsdocCssProperty | undefined 
  * there the tag drops as an unknown one, and the prose stays.
  *
  * @param node - the TypeScript node to extract JSDoc from
- * @param sourceFile - source file for full-text tag reads (`@see`); defaults to the node's own
+ * @param sourceFile - the node's source file; defaults to its own
  * @param skipTypedefBlocks - whether typedef blocks are excluded
  * @returns parsed comment with structured metadata, or undefined if no JSDoc found (or only
  *   `@module` and typedef blocks)
@@ -524,16 +713,16 @@ export const parseComment = (
 	}
 
 	if (ts.isJSDocTypedefTag(node) || ts.isJSDocCallbackTag(node)) {
-		return parseTypedefComment(node, sourceFile);
+		return parseTypedefComment(node);
 	}
 	if (ts.isJSDocSignature(node)) {
-		if (ts.isJSDocCallbackTag(node.parent)) return parseCallbackSignatureComment(node, sourceFile);
+		if (ts.isJSDocCallbackTag(node.parent)) return parseCallbackSignatureComment(node.parent);
 		if (ts.isJSDocOverloadTag(node.parent)) {
-			return parseOverloadSignatureComment(node, sourceFile, skipTypedefBlocks);
+			return parseOverloadSignatureComment(node, skipTypedefBlocks);
 		}
 	}
 	const overload = firstJSDocOverloadSignature(node);
-	if (overload) return parseOverloadSignatureComment(overload, sourceFile, skipTypedefBlocks);
+	if (overload) return parseOverloadSignatureComment(overload, skipTypedefBlocks);
 
 	const tsdocComments = ts
 		.getJSDocCommentsAndTags(node)
@@ -545,19 +734,23 @@ export const parseComment = (
 	// `.map((c) => c.text)` join would silently drop it.
 	const texts: Array<string> = [];
 	for (const comment of tsdocComments) {
-		if (ts.isJSDoc(comment) && comment.comment) {
-			const text = jsdocCommentText(comment.comment, sourceFile);
+		if (ts.isJSDoc(comment)) {
+			const text = blockText(comment);
 			if (text) texts.push(text);
 		}
 	}
 
 	// Extract tags (module- and typedef-block tags filtered like their text above)
-	const tags = ts
-		.getJSDocTags(node)
-		.filter(
-			(tag) => !belongsToModuleBlock(tag) && !(skipTypedefBlocks && belongsToTypedefBlock(tag))
-		);
-	return parseCommentParts(texts, tags, sourceFile);
+	const tags = readTags(ts.getJSDocTags(node)).filter(
+		(tag) => !belongsToModuleBlock(tag) && !(skipTypedefBlocks && belongsToTypedefBlock(tag))
+	);
+	return parseCommentParts(texts, tags);
+};
+
+/** A block's prose, before its first tag. */
+const blockText = (block: ts.JSDoc): string | undefined => {
+	const read = readBlock(block);
+	return jsdocCommentText(read.comment, read.getSourceFile());
 };
 
 /**
@@ -572,7 +765,7 @@ const isTypedefDeclaringTag = (tag: ts.JSDocTag): boolean =>
  * `JSDocSignature`, not in the block's tags, so they don't count.
  */
 const isFunctionDocBlock = (block: ts.JSDoc): boolean =>
-	!!block.tags?.some((t) => ts.isJSDocParameterTag(t) || ts.isJSDocReturnTag(t));
+	!!readBlock(block).tags?.some((t) => ts.isJSDocParameterTag(t) || ts.isJSDocReturnTag(t));
 
 /**
  * Whether a JSDoc block is a typedef block: it declares a `@typedef` or
@@ -590,7 +783,7 @@ const isFunctionDocBlock = (block: ts.JSDoc): boolean =>
  * binds the typedef but the declaration below still skips the block.
  */
 const isTypedefBlock = (block: ts.JSDoc): boolean =>
-	!!block.tags?.some(isTypedefDeclaringTag) && !isFunctionDocBlock(block);
+	!!readBlock(block).tags?.some(isTypedefDeclaringTag) && !isFunctionDocBlock(block);
 
 /**
  * Whether a JSDoc node or tag belongs to a typedef block (`isTypedefBlock`),
@@ -600,6 +793,18 @@ const isTypedefBlock = (block: ts.JSDoc): boolean =>
  */
 const belongsToTypedefBlock = (node: ts.JSDoc | ts.JSDocTag): boolean =>
 	ts.isJSDoc(node) ? isTypedefBlock(node) : ts.isJSDoc(node.parent) && isTypedefBlock(node.parent);
+
+/**
+ * A tag of a block as `readBlock` reads it, with its whole text. A tag that
+ * starts in code has no reading but its own.
+ */
+const readTag = <T extends ts.JSDocTag>(tag: T): T => {
+	const block: ts.Node = tag.parent;
+	const read = ts.isJSDoc(block)
+		? readBlock(block).tags?.find((t) => originalTags.get(t) === tag)
+		: undefined;
+	return read?.kind === tag.kind ? (read as T) : tag;
+};
 
 /**
  * Whether a typedef or callback owns its JSDoc block's prose and block tags
@@ -618,7 +823,8 @@ const belongsToTypedefBlock = (node: ts.JSDoc | ts.JSDocTag): boolean =>
 const typedefOwnsBlock = (tag: ts.JSDocTypedefTag | ts.JSDocCallbackTag): boolean => {
 	const block = tag.parent;
 	if (isModuleJsdocBlock(block) || !isTypedefBlock(block)) return false;
-	return !block.tags?.some((t) => t !== tag && isTypedefDeclaringTag(t));
+	const read = readTag(tag);
+	return !readBlock(block).tags?.some((t) => t !== read && isTypedefDeclaringTag(t));
 };
 
 /**
@@ -629,22 +835,22 @@ const typedefOwnsBlock = (tag: ts.JSDocTypedefTag | ts.JSDocCallbackTag): boolea
  * members (`extractTypeAliasProperties`), not the alias.
  */
 const parseTypedefComment = (
-	tag: ts.JSDocTypedefTag | ts.JSDocCallbackTag,
-	sourceFile: ts.SourceFile
+	tag: ts.JSDocTypedefTag | ts.JSDocCallbackTag
 ): TsdocParsedComment | undefined => {
+	const read = readTag(tag);
 	const texts: Array<string> = [];
 	let tags: Array<ts.JSDocTag> = [];
 	const block = tag.parent;
 	if (typedefOwnsBlock(tag)) {
-		const blockText = jsdocCommentText(block.comment, sourceFile);
-		if (blockText) texts.push(blockText);
-		tags = block.tags?.filter((t) => t !== tag) ?? [];
+		const text = blockText(block);
+		if (text) texts.push(text);
+		tags = readBlock(block).tags?.filter((t) => t !== read) ?? [];
 	}
-	const tagText = jsdocCommentText(tag.comment, sourceFile);
+	const tagText = jsdocCommentText(read.comment, read.getSourceFile());
 	const cleaned = tagText && cleanTagDescription(tagText);
 	if (cleaned) texts.push(cleaned);
 	if (texts.length === 0 && tags.length === 0) return undefined;
-	return parseCommentParts(texts, tags, sourceFile);
+	return parseCommentParts(texts, tags);
 };
 
 /**
@@ -655,9 +861,10 @@ const parseTypedefComment = (
  * (`parseTypedefComment`).
  */
 const parseCallbackSignatureComment = (
-	signature: ts.JSDocSignature,
-	sourceFile: ts.SourceFile
+	tag: ts.JSDocCallbackTag
 ): TsdocParsedComment | undefined => {
+	const signature = readTag(tag).typeExpression;
+	const sourceFile = signature.getSourceFile();
 	const params: Record<string, string> = Object.create(null);
 	// `parameters` also holds a `@this` tag, which names no parameter
 	for (const param of signature.parameters) {
@@ -697,8 +904,7 @@ export const jsdocOverloadSignatures = (node: ts.Node): Array<ts.JSDocSignature>
  * counts as none.
  */
 export const parseHiddenJSDocImplementationComment = (
-	node: ts.Node,
-	sourceFile: ts.SourceFile = node.getSourceFile()
+	node: ts.Node
 ): TsdocParsedComment | undefined => {
 	if (jsdocOverloadSignatures(node).length === 0) return undefined;
 	const blocks = ts
@@ -712,13 +918,12 @@ export const parseHiddenJSDocImplementationComment = (
 		);
 	const texts: Array<string> = [];
 	for (const block of blocks) {
-		const text = block.comment && jsdocCommentText(block.comment, sourceFile);
+		const text = blockText(block);
 		if (text) texts.push(text);
 	}
 	const parsed = parseCommentParts(
 		texts,
-		blocks.flatMap((block) => block.tags ?? []),
-		sourceFile
+		blocks.flatMap((block) => readBlock(block).tags ?? [])
 	);
 	return hasDocContent(parsed) ? parsed : undefined;
 };
@@ -755,23 +960,24 @@ export const firstJSDocOverloadSignature = (node: ts.Node): ts.JSDocSignature | 
  * false, as on a declaration.
  */
 const parseOverloadSignatureComment = (
-	signature: ts.JSDocSignature,
-	sourceFile: ts.SourceFile,
+	overload: ts.JSDocSignature,
 	skipTypedefBlocks: boolean
 ): TsdocParsedComment | undefined => {
+	const tag = overload.parent as ts.Node as ts.JSDocOverloadTag;
+	const signature = readTag(tag).typeExpression;
 	const texts: Array<string> = [];
 	const tags: Array<ts.JSDocTag> = [];
 	// typed as the enclosing `JSDoc`, but an overload tag's signature sits under the tag
-	const block: ts.Node = signature.parent.parent;
+	const block: ts.Node = tag.parent;
 	if (
 		ts.isJSDoc(block) &&
 		!belongsToModuleBlock(block) &&
 		!(skipTypedefBlocks && isTypedefBlock(block))
 	) {
-		const text = jsdocCommentText(block.comment, sourceFile);
+		const text = blockText(block);
 		if (text) texts.push(text);
-		for (const tag of block.tags ?? []) {
-			if (!ts.isJSDocOverloadTag(tag)) tags.push(tag);
+		for (const t of readBlock(block).tags ?? []) {
+			if (!ts.isJSDocOverloadTag(t)) tags.push(t);
 		}
 	}
 	// `parameters` also holds a `@this` tag, which names no parameter
@@ -780,17 +986,17 @@ const parseOverloadSignatureComment = (
 	}
 	if (signature.type) tags.push(signature.type);
 	if (texts.length === 0 && tags.length === 0) return undefined;
-	return parseCommentParts(texts, tags, sourceFile);
+	return parseCommentParts(texts, tags);
 };
 
 /**
  * Build a parsed comment from description texts (joined by newlines) and the
- * tags to read. The one tag reader every `parseComment` source shares.
+ * tags to read, as `readTags` or `readBlock` gives them. The one tag reader
+ * every `parseComment` source shares.
  */
 const parseCommentParts = (
 	texts: ReadonlyArray<string>,
-	tags: ReadonlyArray<ts.JSDocTag>,
-	sourceFile: ts.SourceFile
+	tags: ReadonlyArray<ts.JSDocTag>
 ): TsdocParsedComment => {
 	// Null-prototype map: keys are parameter names parsed from source. Without it,
 	// a parameter named after an `Object.prototype` key (`constructor`, `toString`,
@@ -812,6 +1018,7 @@ const parseCommentParts = (
 	let cssPropertyProblems: Array<TsdocCssPropertyProblem> | undefined;
 
 	for (const tag of tags) {
+		const sourceFile = tag.getSourceFile();
 		const tagText = jsdocCommentText(tag.comment, sourceFile);
 		const tagName = tag.tagName.text;
 
@@ -823,19 +1030,21 @@ const parseCommentParts = (
 			// The standard braced form (`@throws {TypeError} - description`) parses
 			// its type into the tag's typeExpression — the comment text carries only
 			// the description (or nothing at all, for a bare `@throws {TypeError}`)
-			const typeNode = ts.isJSDocThrowsTag(tag) ? tag.typeExpression?.type : undefined;
+			const original = originalTags.get(tag) ?? tag;
+			const typeNode = ts.isJSDocThrowsTag(original) ? original.typeExpression?.type : undefined;
 			if (typeNode) {
 				const entry: ThrowsJsonInput = {
-					type: typeNode.getText(sourceFile),
+					type: typeNode.getText(),
 					description: tagText ? cleanTagDescription(tagText) : ''
 				};
 				throwsTypeNodes.set(entry, typeNode);
 				(throws ??= []).push(entry);
 			} else if (tagText) {
 				// Unbraced text: heuristically extract a leading word as the error type,
-				// bare or in backticks (`` `TypeError` ``), as house styles that backtick
-				// every identifier write it
-				const match = /^(?:\{?(\w+)\}?|`(\w+)`)\s+([\s\S]+)/.exec(tagText);
+				// in backticks (`` `TypeError` ``), as house styles that backtick every
+				// identifier write it, or bare and capitalized, so prose (`@throws if …`)
+				// stays description
+				const match = /^(?:`(\w+)`|([A-Z]\w*))\s+([\s\S]+)/.exec(tagText);
 				if (match) {
 					(throws ??= []).push({
 						type: match[1] ?? match[2],
@@ -853,7 +1062,7 @@ const parseCommentParts = (
 			internalMessage = tagText?.trim() ?? '';
 		} else if (tagName === 'see') {
 			// The TS API strips 'https' from URLs in @see tags, so get full text from source
-			const fullTagText = tag.getText(sourceFile);
+			const fullTagText = unmaskText(tag.getText(sourceFile), sourceFile);
 			// Extract content after @see, handling JSDoc formatting artifacts
 			const seeContent = fullTagText
 				.replace(/^@see\s+/, '') // remove @see prefix
@@ -1054,11 +1263,11 @@ const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknow
  * The text is rewrapped as a JSDoc block on a throwaway statement and parsed
  * there. A `*\/` in it (an HTML comment can hold one) is escaped for the parse
  * with a placeholder the text doesn't hold, and restored in the result, and so
- * is an `@` in the middle of a line: only a line-leading `@` starts a tag
- * here, where a declaration's JSDoc, read by TypeScript in place, starts one
- * at any `@` after whitespace. A `@module`
- * line makes the block a module block, which `parseComment` skips, so
- * `parseModuleComment` strips it first.
+ * is an `@` in the middle of a line: only a line-leading `@` outside a fence
+ * starts a tag here, where a declaration's JSDoc also starts one after
+ * whitespace in a line's prose (`Docs. @default 1`). A `@module` line makes the
+ * block a module block, which `parseComment` skips, so `parseModuleComment`
+ * strips it first.
  *
  * @param text - comment text without comment markers, as `cleanComment` returns it
  * @returns the parsed comment; its `text` is empty when the comment holds only tags
@@ -1088,8 +1297,21 @@ const MODULE_TAG_LINE = /^\s*@module\b/;
  * Whether cleaned comment text is a module comment: a line starts with
  * `@module`. A backticked or mid-prose mention doesn't count.
  */
-export const hasModuleTag = (text: string): boolean =>
-	text.split('\n').some((line) => MODULE_TAG_LINE.test(line));
+export const hasModuleTag = (text: string): boolean => dropModuleTagLines(text) !== text;
+
+/** Remove each `@module` line, but one in a fence, which is an example of a comment. */
+const dropModuleTagLines = (text: string): string => {
+	const ranges = findCodeRanges(text);
+	let offset = 0;
+	return text
+		.split('\n')
+		.filter((line) => {
+			const start = offset;
+			offset += line.length + 1;
+			return !MODULE_TAG_LINE.test(line) || inRanges(start, ranges);
+		})
+		.join('\n');
+};
 
 /**
  * Parse a module comment's cleaned text with `parseCommentText`, after
@@ -1105,12 +1327,7 @@ export const hasModuleTag = (text: string): boolean =>
  *   parsed tag (a bare `@module`)
  */
 export const parseModuleComment = (text: string): TsdocParsedComment | undefined => {
-	const parsed = parseCommentText(
-		text
-			.split('\n')
-			.filter((line) => !MODULE_TAG_LINE.test(line))
-			.join('\n')
-	);
+	const parsed = parseCommentText(dropModuleTagLines(text));
 	return parsed && hasDocContent(parsed) ? parsed : undefined;
 };
 
