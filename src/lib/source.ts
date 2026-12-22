@@ -24,7 +24,7 @@ export type AnalyzerType = 'typescript' | 'svelte' | 'css' | 'json';
 export interface SourceFileInfo {
 	/** The absolute path. Windows separators are accepted. */
 	id: string;
-	/** The text to analyze. The file on disk is not read. */
+	/** The text to analyze, in place of the file on disk. */
 	content: string;
 	/**
 	 * The absolute paths of the modules this file imports, for a build tool that already has them.

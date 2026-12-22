@@ -1,29 +1,9 @@
 /**
- * Import resolver primitives for the analysis session.
+ * Finds the imports of a file and resolves them, for `ModuleJson.dependencies` and for the files
+ * that a session reads by itself. The checker resolves the imports in types separately
+ * (`typescript-program.ts`).
  *
- * Exposes the `ImportResolver` token contract (`{resolve, identity, invalidate?}`) plus
- * building blocks the session uses inside its three-phase setFiles pipeline:
- *
- * - `lexImports` — sync specifier extraction from already-prepared content
- *   (raw TS/JS, or svelte2tsx virtual content for `.svelte` files).
- * - `createDefaultResolver` — the TS + tsconfig fallback used when neither
- *   `AnalysisSessionOptions.resolveImport` nor a per-call override is provided.
- *   Carries a fresh symbol identity per session (cache-key-safe) and an
- *   `invalidate` that clears its module-resolution cache.
- * - `normalizeResolveImport` — coerces the public `ResolveImport` union (bare
- *   function or token-paired resolver) to an `ImportResolver` at each boundary.
- * - `wrapResolveImport` — the fn→token primitive behind `normalizeResolveImport`:
- *   wraps a bare function in an `ImportResolver`, synthesizing a throwaway
- *   identity unless a stable one is passed.
- *
- * `ImportResolver`, `ResolveImport`, `ResolveImportFn`, and
- * `normalizeResolveImport` are on the main barrel; the lexing and
- * default-resolver building blocks are subpath-only and not stable API.
- *
- * @see `session.ts` for the three-phase ingestion pipeline that consumes these
- * @see `loadTsconfig` in `typescript-program.ts` for producing the merged
- *   compiler options the default resolver consumes (the session reuses its
- *   LS's parse via `getCompilerOptions()` rather than calling it again)
+ * @see `session.ts`, which runs these for each file it's given
  *
  * @module
  */
@@ -35,15 +15,14 @@ import ts from 'typescript';
 import { toPosixPath } from './paths.ts';
 
 /**
- * Bare import-resolver function — the convenience form.
+ * Resolves an import specifier to the absolute path of a file, or to `null` when there is no such
+ * file in the project. A result that isn't a source file, such as a path in `node_modules` or a
+ * bundler's virtual id, adds no dependency, so it doesn't need to be filtered out.
  *
- * Resolve an import specifier to an absolute file path, or `null` if the
- * specifier is unresolvable (external package, missing file, etc.). May return
- * synchronously or asynchronously; sync returns are awaited harmlessly in the
- * session's parallel resolve phase.
+ * If it throws, the importing file gets a `resolver_failed` warning, and the import counts as
+ * unresolved.
  *
- * @param specifier - import specifier from source code
- * @param fromFile - absolute path of the importing file
+ * @param fromFile - absolute path of the importing file, with forward slashes
  */
 export type ResolveImportFn = (
 	specifier: string,
@@ -51,71 +30,45 @@ export type ResolveImportFn = (
 ) => string | null | Promise<string | null>;
 
 /**
- * Token-paired import resolver.
+ * An import resolver that a session can recognize from one call to the next. A session looks up the
+ * imports of an unchanged file again when the `identity` differs from last time.
  *
- * `identity` is a stable opaque token that keys the session's resolve cache
- * alongside content. Cache hits require both (a) byte-for-byte identical
- * source content and (b) identity equality. Naive function-reference keys
- * would silently destroy cache reuse when callers wrap the resolver in fresh
- * closures (a very common pattern in Vite/Rollup plugins) — opaque tokens
- * lift the responsibility to the caller, where it can be done correctly.
+ * Use this form for a resolver that is built anew for each call but gives the same answers, as in a
+ * bundler's plugin.
  */
 export interface ImportResolver {
-	/** Resolve an import specifier to an absolute file path, or `null`. */
 	resolve: ResolveImportFn;
 	/**
-	 * Stable opaque token identifying this resolver's cache scope.
-	 *
-	 * Two `ImportResolver`s with `identity` `===` to each other are treated
-	 * as cache-equivalent. `string` for human-readable identities (e.g.,
-	 * `'vite-plugin-container'`); `symbol` for generated sentinels.
+	 * Identifies the resolver to a session. Two with an equal `identity` are taken to give the same
+	 * answers, so change it when the answers can differ, as with other options. A symbol can't
+	 * collide with another resolver's.
 	 */
 	identity: string | symbol;
 	/**
-	 * Drop any cached resolution state. Optional — implement it when the
-	 * resolver caches results across calls, and especially when it caches
-	 * *failed* lookups, which go stale the moment a previously-missing file
-	 * appears.
+	 * Drop what the resolver has cached. One that remembers failed lookups needs this, or an import
+	 * stays unresolved after its file is added.
 	 *
-	 * The session calls this at the start of a batch whenever its owned file
-	 * set gained or lost a path since this resolver last ran, so a dep ingested
-	 * after an importer already failed to resolve it still produces an edge.
-	 * Content-only changes never trigger it (they can't change what exists).
-	 * Files appearing on *disk* without being ingested are invisible to the
-	 * session — a resolver caching disk misses owns that invalidation itself.
+	 * A session calls it before it first uses the resolver. After the session has gained or lost a
+	 * file, it calls it again at the next call that sets a file without `dependencies`. A file that
+	 * is only added on disk doesn't count, so a resolver that remembers failed lookups there has to
+	 * notice those itself.
 	 */
 	invalidate?: () => void;
 }
 
 /**
- * Public resolver shape accepted across the API — a bare `ResolveImportFn` or
- * the token-paired `ImportResolver`.
+ * An import resolver, as every `resolveImport` option takes it: a function, or an `ImportResolver`.
  *
- * Every entry point that accepts `resolveImport` (`analyze`, `analyzeFromFiles`,
- * `createAnalysisSession`, and the session's `setFile`/`setFiles` per-call
- * override) takes this union, so the same value copy-pastes between them. Pass:
- *
- * - a **bare function** for the common case — a fresh cache identity is
- *   synthesized at the boundary. Correct for one-shot use (`analyze`,
- *   `analyzeFromFiles`) and for a session default (wrapped once at
- *   construction, so identity is stable for the session's lifetime).
- * - an **`ImportResolver`** with a stable `identity` when you need the session
- *   to reuse its resolve cache across calls where the same logical resolver is
- *   rebuilt as a fresh closure (Vite/Rollup plugins). A bare function handed to
- *   a *per-call* `setFile`/`setFiles` override is treated as a distinct
- *   resolver each call (fresh identity → touched files re-resolve), which is
- *   the expected behavior for a deliberate one-off override.
+ * A function is enough for one-shot analysis and as a session's default. Passed with a single
+ * `setFile` or `setFiles` call, a function counts as a new resolver each time, so the files of that
+ * call have their imports resolved again even when unchanged. An `ImportResolver` avoids that.
  */
 export type ResolveImport = ResolveImportFn | ImportResolver;
 
 /**
- * Normalize the public `ResolveImport` union to an `ImportResolver`.
- *
- * Wraps a bare function via `wrapResolveImport` (fresh synthesized identity);
- * passes a token-paired resolver through unchanged. `undefined` in, `undefined`
- * out — callers fall back to the session default. Call once per logical
- * resolver scope: at session construction for the default, per call for an
- * override.
+ * Turn a `ResolveImport` into an `ImportResolver`. A function gets a new `identity` on each call,
+ * so wrap it once and keep the result. `undefined` and an `ImportResolver` are returned as they
+ * are.
  */
 export const normalizeResolveImport = (
 	value: ResolveImport | undefined
@@ -123,32 +76,24 @@ export const normalizeResolveImport = (
 	value === undefined ? undefined : typeof value === 'function' ? wrapResolveImport(value) : value;
 
 /**
- * Lex import specifiers from prepared content.
+ * The import specifiers in a file's text, in source order, without type checking. A specifier
+ * imported twice is listed twice.
  *
- * Parses with TypeScript (`ts.createSourceFile`, no binding or checking)
- * rather than lexing as JS, so TypeScript syntax a JS lexer misreads as a
- * regex or comparison (`a! / b`, `Promise<Result<A, B>> => {}`) can't derail
- * it, and every ES form is seen, including `export * as ns from` (which
- * TypeScript's lighter `preProcessFile` scanner misses).
+ * Collected are `import` and `export … from` statements, type-only ones included,
+ * `import x = require('…')`, `declare module '…'` in a file that is a module, and, at any depth,
+ * `import('…')` as a call or a type. Left out are `require('…')` calls, `import()` of anything but
+ * a fixed string, and imports written in JSDoc.
  *
- * Collects, in source order: static imports and re-exports (type-only ones
- * included: `import type`, inline `type` specifiers, `export type {...}
- * from`, `export type * from`), `import x = require()`, module augmentations
- * (`declare module '…'` in a module), and anywhere in the file, dynamic
- * `import()` with a string literal and `import('…')` types. CommonJS
- * `require()` calls and non-literal `import()` are omitted.
+ * @param content - TypeScript or JS. For a component, pass the code that svelte2tsx generated
+ *   (`SvelteVirtualFile.content`), not the `.svelte` source
+ * @param path - the file's path, needed for JSX: only with a `.tsx` or `.jsx` path is the content
+ *   parsed as JSX, and imports in it can be lost otherwise
  *
- * For `.svelte` files, pass the svelte2tsx-transformed virtual content, not
- * the raw `.svelte` source.
- *
- * @param content - prepared file content (TS/JS, or svelte2tsx virtual)
- * @param path - the file's path, when its extension should pick the parse:
- *   `.tsx` and `.jsx` content parses as TSX, since the TS parse reads JSX
- *   markup as type assertions and can lose the imports inside it; any other
- *   path, or none, parses as TS
- * @returns specifiers in source order
+ * @internal Not a stable API.
  */
 export const lexImports = (content: string, path?: string): Array<string> => {
+	// TypeScript's own parser, since a JS lexer reads some TypeScript as a regex or a
+	// comparison (`a! / b`), and `ts.preProcessFile` misses `export * as ns from`
 	const sourceFile = ts.createSourceFile(
 		'lex.ts',
 		content,
@@ -191,43 +136,29 @@ export const lexImports = (content: string, path?: string): Array<string> => {
 };
 
 /**
- * Whether a lexed specifier names a Node builtin (`fs`, `node:fs/promises`, …).
+ * Whether a specifier names a Node builtin, such as `fs` or `node:fs/promises`. A session doesn't
+ * resolve these, so one never adds a dependency, even where a tsconfig path maps the name to a
+ * project file.
  *
- * Builtins can never be a project source file, so resolving them is pointless —
- * and routing them through a host resolver (Vite/Rollup) makes that host emit
- * "externalized for browser compatibility" warnings for browser-targeted
- * configs. Callers skip resolution for these and treat them as unresolved
- * (`null`), which the downstream `isSource` filter would do anyway.
+ * @internal Not a stable API.
  */
 export const isNodeBuiltin = (specifier: string): boolean => isBuiltin(specifier);
 
 /**
- * Create the default `ImportResolver` (TypeScript + tsconfig).
+ * Create the resolver that a session uses when it's given none: TypeScript's module resolution with
+ * the tsconfig's options, and for a relative or absolute specifier, a `.svelte` file at that path.
+ * The `.svelte` can be left off.
  *
- * Uses `ts.resolveModuleName` against `host` (default `ts.sys`) — no
- * `ts.Program` is built. Identity is a fresh symbol per call, so each session
- * that constructs its own default gets a unique cache scope. Multiple
- * sessions sharing one resolver instance share the cache scope (correct,
- * since resolver state is shared too).
+ * A component imported through a tsconfig path or from a package, like `$lib/Foo.svelte`, isn't
+ * found. The result is `null`, or a `.svelte.ts` or `.svelte.d.ts` file beside it.
  *
- * `ts.resolveModuleName` cannot resolve real `.svelte` files (no compiler
- * option teaches it the extension), so relative and absolute `.svelte`
- * specifiers — with or without the extension written — fall back to manual
- * resolution against `fromFile` through the same host. Non-relative `.svelte`
- * specifiers (tsconfig `paths` aliases, package subpaths) stay unresolved;
- * supply a custom `resolveImport` for those setups.
+ * TypeScript's results are cached, failed lookups too, until `invalidate`.
  *
- * The resolution cache lives for the resolver's lifetime and caches failed
- * lookups alongside successful ones, so `invalidate` clears it — the session
- * calls that whenever its owned set's membership changed (see `ImportResolver`).
- *
- * @param compilerOptions - parsed tsconfig (from `loadTsconfig`, or the LS
- *   handle's `getCompilerOptions()`)
- * @param projectRoot - absolute project root for the module-resolution cache
- * @param host - resolution surface; the session passes an owned-content-aware
- *   host so dependency edges see the same world the checker does (in-memory
- *   files, including ones in directories that exist nowhere on disk), disk-only
- *   callers take the `ts.sys` default
+ * @param compilerOptions - from `AnalysisLanguageService.getCompilerOptions`, to agree with the
+ *   checker. Those from `loadTsconfig` can lack `allowJs`
+ * @param projectRoot - absolute path
+ * @param host - where files are looked up. A session's host includes the files it holds in memory
+ * @internal Not a stable API.
  */
 export const createDefaultResolver = (
 	compilerOptions: ts.CompilerOptions,
@@ -268,19 +199,9 @@ export const createDefaultResolver = (
 };
 
 /**
- * Wrap a bare `resolveImport` function into an `ImportResolver` token.
+ * Turn a function into an `ImportResolver`. Without an `identity` it gets a new one on each call.
  *
- * `identity` is optional; when omitted, a fresh `Symbol('wrapped')` is
- * synthesized per call. The synthesized default suits single-use scopes —
- * `normalizeResolveImport` relies on it to wrap a bare function for a one-shot
- * `analyze` call or for a session default (wrapped once at construction, so the
- * identity stays stable for the session's lifetime).
- *
- * For a long-lived session that re-wraps the *same* logical resolver across
- * calls (Vite plugin, LSP), a throwaway identity cache-misses every time — the
- * fresh `Symbol('wrapped')` never compares equal. Pass a stable `identity`
- * here, or — simpler — construct an `ImportResolver` (`{resolve, identity}`)
- * directly and pass it through the `ResolveImport` union.
+ * @internal Not a stable API.
  */
 export const wrapResolveImport = (
 	resolveImport: ResolveImportFn,
@@ -291,19 +212,9 @@ export const wrapResolveImport = (
 });
 
 /**
- * Shared no-op `ImportResolver` for the "dependency resolution disabled" case.
+ * Resolves nothing, for `resolveDependencies: false`.
  *
- * Stable string identity (`'no-deps'`) instead of a per-call symbol so that
- * repeated ingests within a long-lived session cache-hit on identity. Each
- * session still owns its own cache (entries live on the per-session `owned`
- * map; sessions don't share state), but within one session every reference
- * to `noDepsResolver` is `===` to every other — so a Vite re-save of
- * byte-identical content with `resolveDependencies: false` exercises the
- * cache-hit branch. The resolver always returns `null`, so any two calls
- * with identical content under this identity produce identical resolution
- * results — `string` identity correctly captures that. Used by both the
- * one-shot `analyzeFromFiles` path and the long-lived Vite plugin
- * (`resolveDependencies: false`).
+ * @internal Not a stable API.
  */
 export const noDepsResolver: ImportResolver = {
 	resolve: () => null,

@@ -1,18 +1,8 @@
 /**
- * One-shot analysis wrappers — `analyze` and `analyzeFromFiles`.
+ * One-shot analysis: `analyzeFromFiles` finds a project's files on disk, and `analyze` takes files
+ * that the caller has loaded.
  *
- * Both wrap a single-use `AnalysisSession`: `createAnalysisSession → setFiles →
- * query → dispose`. Incremental consumers (Vite plugin, LSP) should use
- * `createAnalysisSession` directly so parsed ASTs and svelte2tsx output
- * survive between calls.
- *
- * - `analyzeFromFiles` — high-level: file discovery from disk + dependency
- *   resolution + analysis. Recommended for CLI / build-time generation.
- * - `analyze` — mid-level: caller supplies `SourceFileInfo[]`. For build-tool
- *   integrations that own discovery but don't run incrementally.
- *
- * @see `session.ts` for the persistent session API
- * @see `analyze-core.ts` for the two-phase orchestrator
+ * @see `session.ts` to analyze again as files change without starting over
  *
  * @module
  */
@@ -40,34 +30,31 @@ import type { SourceFileInfo } from './source.ts';
 
 // analyze: one-shot, caller-supplied sourceFiles
 
-/**
- * Options for `analyze`.
- *
- * Requires pre-loaded `SourceFileInfo` arrays — use `analyzeFromFiles` for
- * automatic file discovery and loading from disk, or `createAnalysisSession`
- * for incremental use.
- */
 export interface AnalyzeOptions {
 	/**
-	 * Source files to analyze (must have content loaded). Files outside
-	 * `sourceOptions.sourcePaths` or matching `exclude` emit no module — they
-	 * still feed the checker as in-memory content, so passing extra files
-	 * (unsaved buffers, virtual-only helpers) shapes type resolution without
-	 * polluting the output.
+	 * The files to analyze, with their content. The checker uses it in place of the file on disk,
+	 * except for a `.d.ts` or `.json`, which it reads from disk. A file that fails `isSource` emits
+	 * no module, but other files still get their types from it.
+	 *
+	 * Include each component that the others import, those in `internal/` too. TypeScript and JS
+	 * files that are missing here are read from disk, but components aren't. Types taken from a
+	 * missing one are `any`, and a re-export of it is a `partial` component without props. No
+	 * diagnostic says so.
 	 */
 	sourceFiles: ReadonlyArray<SourceFileInfo>;
-	/** Module source options for path extraction and source filtering. */
+	/**
+	 * Which files emit a module, and the directory that module paths are relative to. No defaults
+	 * are filled in, so build it with `createSourceOptions`.
+	 */
 	sourceOptions: ModuleSourceOptions;
 	/** Opt-in check that declaration names are unique across modules (see `OnDuplicates`). */
 	onDuplicates?: OnDuplicates;
-	/** Optional logger for status and diagnostic messages. */
+	/** Logger for progress. Most diagnostics are only returned and not logged. */
 	log?: AnalysisLog;
 	/**
-	 * Optional custom import resolver for the session default — a bare
-	 * `ResolveImportFn` or a token-paired `ImportResolver` (see `ResolveImport`).
-	 * For one-shot `analyze()` the session is single-use, so a bare function is
-	 * the natural form; pass an `ImportResolver` with a stable `identity` only if
-	 * you have a reason to control the cache scope.
+	 * Finds the files that imports refer to, for `ModuleJson.dependencies`. Files with
+	 * `dependencies` set don't use it. The default is TypeScript's module resolution with the
+	 * tsconfig's options.
 	 */
 	resolveImport?: ResolveImport;
 	/**
@@ -86,17 +73,17 @@ export interface AnalyzeOptions {
 }
 
 /**
- * Analyze library source files and extract metadata (one-shot).
+ * Analyze files that the caller has loaded, once. Nothing is discovered: the caller finds the
+ * files, and passes the components they depend on as well (see `AnalyzeOptions.sourceFiles`). For
+ * files on disk, use `analyzeFromFiles`.
  *
- * Wraps a single-use `AnalysisSession`. For repeated analyses of the same
- * source set (e.g., a Vite plugin reacting to file edits), use
- * `createAnalysisSession` directly.
+ * A problem in one file doesn't throw. It is reported in `diagnostics`.
  *
- * @returns analyzed modules (sorted alphabetically) + concatenated ingest +
- *   query diagnostics
- * @throws Error if `sourceOptions` validation fails or the tsconfig is
- *   missing or can't be loaded (see `loadTsconfig`; `tsconfig: false` skips it). Also
- *   propagates `onDuplicates: 'throw'` errors.
+ * @returns the modules, sorted by path, and the diagnostics from loading and analyzing the files
+ *
+ * @throws Error when `sourceOptions` is invalid, when the tsconfig can't be loaded (see
+ *   `loadTsconfig`), when a component is analyzed with a Svelte older than 5, or for a duplicate
+ *   name under `onDuplicates: 'throw'`
  */
 export const analyze = async (options: AnalyzeOptions): Promise<AnalyzeResultJson> => {
 	const session = createAnalysisSession({
@@ -129,12 +116,6 @@ export const analyze = async (options: AnalyzeOptions): Promise<AnalyzeResultJso
 
 // analyzeFromFiles: high-level disk-discovery wrapper
 
-/**
- * Options for `analyzeFromFiles`.
- *
- * @see `AnalyzeOptions` for the build-tool-integration API where you supply
- *   `sourceFiles` and a fully-formed `sourceOptions: ModuleSourceOptions` directly.
- */
 export interface AnalyzeFromFilesOptions {
 	/** Absolute path to project root directory. */
 	projectRoot: string;
@@ -142,7 +123,7 @@ export interface AnalyzeFromFilesOptions {
 	sourceOptions?: SourceOptionsOverrides;
 	/** Opt-in check that declaration names are unique across modules (see `OnDuplicates`). */
 	onDuplicates?: OnDuplicates;
-	/** Optional logger for status and diagnostic messages. */
+	/** Logger for progress and for each diagnostic of the result. */
 	log?: AnalysisLog;
 	/**
 	 * Glob patterns to include, relative to `projectRoot`. Collapses
@@ -152,40 +133,35 @@ export interface AnalyzeFromFilesOptions {
 	 */
 	include?: Array<string>;
 	/**
-	 * Glob patterns to exclude — supersedes `sourceOptions.exclude` whole (no
-	 * merge; the callback form still receives the built-in defaults). An array
-	 * replaces the defaults, a callback extends them — see `ExcludeOption`.
+	 * Glob patterns to leave out, or a function that extends the default ones (see
+	 * `ExcludeOption`). When set, `sourceOptions.exclude` is ignored.
 	 */
 	exclude?: ExcludeOption;
 	/**
-	 * Whether to resolve import dependencies (default `true`).
+	 * Whether to resolve imports. With `false`, `ModuleJson.dependencies` and `dependents` are
+	 * empty.
 	 *
-	 * When `false`, the session uses a no-op resolver that always returns
-	 * `null`, so `ModuleJson.dependencies` / `dependents` stay empty.
-	 * `analyzeFromFiles`'s discovery layer does not pre-populate
-	 * `SourceFileInfo.dependencies`, so the session's pre-resolved fast path
-	 * isn't reachable through this API — to exercise it, drive `analyze` or
-	 * `createAnalysisSession` directly with files whose `dependencies` field
-	 * is already filled in by your build tool.
-	 *
-	 * @default `true`
+	 * It also stops the search for components that discovery leaves out, such as those in
+	 * `internal/`. Types taken from one are then `any`, and a re-export of it has no props. No
+	 * diagnostic says so.
+	 * @default true
 	 */
 	resolveDependencies?: boolean;
 	/**
-	 * Optional custom import resolver — a bare `ResolveImportFn` or a
-	 * token-paired `ImportResolver` (see `ResolveImport`). One-shot use doesn't
-	 * benefit from a stable cache identity, so the bare function form is the
-	 * natural choice here; for long-lived consumers (Vite plugin, LSP) construct
-	 * an `ImportResolver` with a stable `identity` and pass it via
-	 * `createAnalysisSession` so cache hits survive across calls.
-	 *
-	 * Cannot be combined with `resolveDependencies: false` — resolution is then
-	 * off, so the resolver would never be consulted; passing both throws.
+	 * Finds the files that imports refer to, in place of TypeScript's module resolution with the
+	 * tsconfig's options. Setting it with `resolveDependencies: false` throws.
 	 */
 	resolveImport?: ResolveImport;
-	/** Discovery strategy for source files. @default 'auto' */
+	/**
+	 * How to find the source files (see `Discovery`).
+	 * @default 'auto'
+	 */
 	discovery?: Discovery;
-	/** Dist directory name for exports-based discovery. @default 'dist' */
+	/**
+	 * The build output's directory, which `exports` paths are mapped back from. It's relative to
+	 * `projectRoot`, with no `./` or trailing slash.
+	 * @default 'dist'
+	 */
 	distDir?: string;
 	/**
 	 * Path to the tsconfig, relative to the project root, or `false` to analyze
@@ -203,18 +179,21 @@ export interface AnalyzeFromFilesOptions {
 }
 
 /**
- * Analyze a library from files on disk with automatic file discovery.
+ * Find a project's source files on disk and analyze them, once. Files that they import and that
+ * discovery leaves out, such as a component in `internal/`, are read too, but emit no module.
  *
- * Recommended high-level API for one-shot use (CLI, build-time generation):
+ * @returns the modules, sorted by path, and the diagnostics from finding, loading, and analyzing
+ *   the files
  *
- * 1. **Discovery** — `discoverSourceFiles` (exports-first, glob fallback)
- * 2. **Ingest** — push discovered files into a single-use session
- * 3. **Analysis** — `session.query()`
+ * @throws Error when options are invalid or contradict each other, when discovery fails (see
+ *   `discoverSourceFiles`), when the tsconfig can't be loaded (see `loadTsconfig`), when a
+ *   component is analyzed with a Svelte older than 5, or for a duplicate name under
+ *   `onDuplicates: 'throw'`
  *
- * @returns analyzed modules + concatenated ingest, discovery, and query diagnostics
- * @throws Error on invalid or contradictory options, a missing or unloadable
- *   `tsconfig.json` (see `loadTsconfig`), failed strict `'exports'` discovery,
- *   or a collision under `onDuplicates: 'throw'`
+ * @example
+ * ```ts
+ * const {modules, diagnostics} = await analyzeFromFiles({projectRoot: process.cwd()});
+ * ```
  */
 export const analyzeFromFiles = async (
 	options: AnalyzeFromFilesOptions

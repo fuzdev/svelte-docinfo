@@ -1,20 +1,15 @@
 /**
- * TypeScript program and language-service creation.
+ * Builds the TypeScript programs that analysis reads types from, out of the project's tsconfig and
+ * files held in memory, such as the TypeScript that svelte2tsx generates for a component.
  *
- * Two entry points sharing host configuration (tsconfig parsing, virtual file
- * plumbing, `.svelte` module resolution, svelte2tsx shim roots):
+ * - `createAnalysisLanguageService` keeps a program current as files change. A session runs on it.
+ * - `createAnalysisProgram` builds a program once, for callers that run `analyzeModule` or
+ *   `analyzeSvelteModule` themselves.
  *
- * - `createAnalysisProgram` — one-shot `ts.Program` from a `ts.CompilerHost`.
- *   Lower-level escape hatch for power users. Does not support incremental
- *   updates.
- * - `createAnalysisLanguageService` — persistent `ts.LanguageService` with
- *   versioned `IScriptSnapshot`s. Incremental: subsequent `getProgram()` calls
- *   reuse parsed ASTs and checker state for unchanged files. Used by
- *   `createAnalysisSession` (in `session.ts`).
+ * Both read the tsconfig with `loadTsconfig` and turn `allowJs` on. In both, a relative import of a
+ * component resolves to its generated TypeScript, when that is among the files in memory.
  *
- * @see `typescript-exports.ts` for `analyzeExports`, `analyzeDeclaration`
- * @see `typescript-extract-*.ts` for the per-declaration extractors
- * @see `session.ts` for `createAnalysisSession`, the high-level incremental API
+ * @see `session.ts` for the API that most callers want
  *
  * @module
  */
@@ -29,99 +24,69 @@ import { type ModuleSourceOptions, getSourceRoot } from './source-config.ts';
 import { toPosixPath } from './paths.ts';
 import { compareStrings } from './postprocess.ts';
 
-/**
- * Base configuration shared by every entry point in this module.
- *
- * `projectRoot` + `tsconfig` + `compilerOptions` together drive `loadTsconfig`,
- * which is also exposed publicly. `AnalysisProgramOptions` and
- * `AnalysisLanguageServiceOptions` extend this with their own fields.
- */
+/** Which tsconfig a program uses, and what overrides it. */
 export interface LoadTsconfigOptions {
 	/**
-	 * Absolute path to project root directory.
+	 * The project's root directory, as an absolute path.
 	 * @default process.cwd()
 	 */
 	projectRoot?: string;
 	/**
-	 * Path to tsconfig.json, relative to `projectRoot`; parent directories are
-	 * searched when it isn't there. Any config file name works, `jsconfig.json`
-	 * included.
+	 * The path of the config file, relative to `projectRoot`, or `false` to use none. When there is
+	 * no file at that path, it's looked for in each parent directory.
 	 *
-	 * `false` analyzes without a config file: no lookup runs, the compiler
-	 * options are `DEFAULT_COMPILER_OPTIONS` with `compilerOptions` merged on
-	 * top, and there are no config roots. It's an explicit choice, never a
-	 * fallback — a config that's named or defaulted and can't be found still
-	 * throws.
+	 * With `false`, the compiler options are `DEFAULT_COMPILER_OPTIONS`, with `compilerOptions`
+	 * over them, and there are no config roots. That is never a fallback: a config that can't be
+	 * found throws.
 	 * @default 'tsconfig.json'
 	 */
 	tsconfig?: string | false;
 	/**
-	 * Compiler options merged on top of those parsed from `tsconfig.json`
-	 * (per-key override; user-supplied keys win), or on top of
-	 * `DEFAULT_COMPILER_OPTIONS` under `tsconfig: false`. Does not by itself
-	 * bypass the config file requirement — without `tsconfig: false`,
-	 * `loadTsconfig` still throws when no config file is found.
+	 * Compiler options that override the tsconfig's one by one. They don't replace the config file:
+	 * without `tsconfig: false`, a missing one still throws.
 	 */
 	compilerOptions?: ts.CompilerOptions;
 	/**
-	 * The program's root files beyond the analyzed ones, replacing the roots
-	 * the tsconfig's `files`/`include` produce (see `RootFileNames`).
+	 * The program's root files besides the analyzed ones, in place of those that the tsconfig's
+	 * `files` and `include` name (see `RootFileNames`).
 	 * @default the tsconfig's roots
 	 */
 	rootFileNames?: RootFileNames;
 }
 
 /**
- * Root files for the analysis program: a list, or a function from the
- * tsconfig's roots to the ones to keep (it receives `[]` under
- * `tsconfig: false`). Paths are absolute or relative to `projectRoot`.
+ * The root files of a program: a list, or a function that gets the tsconfig's roots and returns the
+ * ones to use. Paths are absolute or relative to `projectRoot`. Under `tsconfig: false` the
+ * function gets `[]`.
  *
- * By default every file the tsconfig includes is a root, so the cold cost of
- * a program scales with the project — tests, routes, and config files are
- * parsed and bound, along with the packages only they import — however few
- * files are analyzed. The files a session or a one-shot entry analyzes, and
- * their imports, are always in the program (they're roots of their own), so
- * narrowing the roots changes output only where a type reaches a
- * file through no import: an ambient declaration (`declare global`, a
- * `declare module` augmentation, a script-style `.d.ts`) in a file nothing
- * imports. Drop such a root and the types it declares resolve to `any`, with
- * no diagnostic.
+ * TypeScript loads the roots and everything that they import. By default every file that the
+ * tsconfig includes is a root, so tests and routes are loaded too, however few files are analyzed.
+ * Fewer roots make a faster start, and `[]` the fastest.
  *
- * `declarationFileRoots` keeps the declaration files, the usual home of
- * ambient types, and is the narrowing to reach for first:
+ * The files that a session analyzes are always loaded. What fewer roots can lose is an ambient
+ * type, such as one in a `declare global`, whose file nothing imports. What is typed through it
+ * becomes `any`, with no diagnostic. `declarationFileRoots` keeps the `.d.ts` files, where ambient
+ * types usually are:
  *
  * ```ts
  * rootFileNames: declarationFileRoots
  * ```
- *
- * `[]` roots nothing but the analyzed files — the fastest program, for
- * projects known to declare no ambient types.
  */
 export type RootFileNames = Array<string> | ((tsconfigRoots: Array<string>) => Array<string>);
 
 /**
- * A `RootFileNames` function that keeps the tsconfig's declaration files
- * (`.d.ts`, `.d.mts`, `.d.cts`) and drops its other roots.
- *
- * Declaration files are where ambient types usually live (`app.d.ts`, a
- * `global.d.ts`), so this keeps them resolving while the program stops
- * loading every test, route, and config file the tsconfig includes. It does
- * not cover an ambient declaration written in an ordinary `.ts` file that
- * nothing imports — a `declare global` block or a `declare module`
- * augmentation there is dropped with its file.
+ * A `RootFileNames` function that keeps the tsconfig's declaration files (`.d.ts`, `.d.mts`,
+ * `.d.cts`) and drops its other roots. A `declare global` or `declare module` in a `.ts` file that
+ * nothing imports is lost.
  */
 export const declarationFileRoots = (tsconfigRoots: Array<string>): Array<string> =>
 	tsconfigRoots.filter((file) => DECLARATION_FILE_SUFFIXES.some((suffix) => file.endsWith(suffix)));
 
 /**
- * The compiler options used under `tsconfig: false`, before the caller's
- * `compilerOptions` are merged on top.
+ * The compiler options under `tsconfig: false`, which the caller's `compilerOptions` override.
  *
- * Set explicitly because the compiler's own defaults vary by TypeScript
- * version, and before TypeScript 6 they are non-strict: without
- * `strictNullChecks` a `string | null` prop prints as `string`.
- * `allowJs`/`checkJs` type the imports of JS-lang components and `.js`
- * modules (`allowJs` is forced on under any options; see `withAllowJs`).
+ * `strict` is written out because TypeScript 5 defaults to `false`, and without it `string | null`
+ * prints as `string`.
  */
 export const DEFAULT_COMPILER_OPTIONS: ts.CompilerOptions = {
 	strict: true,
@@ -135,70 +100,53 @@ export const DEFAULT_COMPILER_OPTIONS: ts.CompilerOptions = {
 };
 
 /**
- * `compilerOptions` with `allowJs` on, the same reference when it already is.
+ * `compilerOptions` with `allowJs` on, as every program here runs, whatever the tsconfig says.
+ * Without it, a JS file is left out of the program. It then documents nothing, and what a
+ * TypeScript file imports from it is `any`.
  *
- * Both program paths (`createAnalysisProgram`, `createAnalysisLanguageService`)
- * always run with these options, whatever the tsconfig says: without
- * `allowJs` the program leaves a JS file out, so it documents nothing
- * (`module_skipped`) and every TypeScript import of it types as `any`.
- * Forcing it unconditionally, rather than while a JS file is served, keeps
- * output a function of the file set: the language service reuses its program
- * when the roots don't change, so a settings flip wouldn't reach a JS file
- * that's already a root, and JS reached only through imports (an out-of-root
- * file, a `.cjs`) would type by whether some unrelated JS file was owned.
- * `checkJs` stays as configured; it adds type errors, not types. The
- * tsconfig's own roots are fixed when it's parsed, so a JS file the analysis
- * doesn't serve joins the program only through an import.
+ * It doesn't depend on whether a JS file is analyzed. If it did, adding one would change the types
+ * of files that import some other JS file.
  */
 const withAllowJs = (compilerOptions: ts.CompilerOptions): ts.CompilerOptions =>
 	compilerOptions.allowJs ? compilerOptions : { ...compilerOptions, allowJs: true };
 
-/**
- * A host-served file entry: content plus optional parser treatment.
- */
+/** A file held in memory, which is read in place of any file on disk at its path. */
 export interface VirtualFileEntry {
 	content: string;
 	/**
-	 * Overrides script-kind inference from the path's extension; `undefined`
-	 * defers to the extension. JS-lang Svelte virtuals set this to parse as JS
-	 * despite their `.ts` suffix; no `allowJs` needed, since virtuals are
-	 * host-served.
+	 * How to parse the file. Left out, the path's extension decides. A JS component's generated
+	 * code needs `ts.ScriptKind.JS`, since its path ends in `.ts`.
 	 */
 	scriptKind?: ts.ScriptKind;
 }
 
 /**
- * Ancestor-directory index over a path set, maintained as the set mutates.
+ * The directories above a set of files, for a host's `directoryExists`. TypeScript doesn't look for
+ * a file in a directory that the host says is missing. So a directory that exists only in the paths
+ * of in-memory files has to be reported as present, or imports of those files don't resolve.
  *
- * Module resolution probes `directoryExists` before trying file candidates
- * inside it (`directoryProbablyExists`): a directory reported absent has
- * every candidate recorded as a failed lookup with `fileExists` never
- * consulted, so a directory that exists only as the prefix of served
- * in-memory paths must report present. Refcounted per ancestor so removal is
- * exact — O(path depth) per mutation, O(1) per query; a per-probe scan of the
- * path set would multiply into resolution's hot path (bare-specifier
- * resolution walks many nonexistent ancestor `node_modules` directories per
- * import).
+ * Each directory has a count of the files below it, so a check is one lookup. Resolving one import
+ * can check many directories.
  *
- * The index owns its path set, so `add`/`remove` are idempotent and a caller
- * can't skew the refcounts by double-adding or by removing something it never
- * added (which would drop an ancestor still holding live paths). Membership
- * bookkeeping therefore stays here rather than in each caller's guard.
- *
- * @internal Shared by the one-shot host, the LS host, and the session's
- *   dependency-resolution host; not a stable API.
+ * @internal Not a stable API.
  */
 export interface OwnedDirIndex {
-	/** Count `path`'s ancestor directories into the index. Idempotent. */
+	/**
+	 * Index the directories above `path`, an absolute path with forward slashes. Adding a path
+	 * again does nothing.
+	 */
 	add(path: string): void;
-	/** Reverse of `add`; a path that isn't indexed is a no-op. */
+	/** Undo `add`. A path that wasn't added is ignored. */
 	remove(path: string): void;
-	/** Whether `dir` is an ancestor of any indexed path (trailing slash tolerated). */
+	/**
+	 * Whether `dir` is above an indexed path. It can end with a slash. For the root `/` this is
+	 * always `false`.
+	 */
 	has(dir: string): boolean;
 	clear(): void;
 }
 
-/** Create an empty `OwnedDirIndex`. @internal */
+/** @internal Not a stable API. */
 export const createOwnedDirIndex = (): OwnedDirIndex => {
 	const paths = new Set<string>();
 	const counts = new Map<string, number>();
@@ -232,25 +180,17 @@ export const createOwnedDirIndex = (): OwnedDirIndex => {
 };
 
 /**
- * Decorate a compiler host so `virtualFiles` shadow the filesystem —
- * `getSourceFile` (honoring per-entry `scriptKind`), `fileExists`, `readFile`,
- * and `directoryExists`.
+ * Make a compiler host serve `virtualFiles`, by absolute path, before the disk. A later change to
+ * the map has no effect.
  *
- * Entries are copied to minimal `{content, scriptKind}` records so the host's
- * closures don't retain larger caller objects (a `SvelteVirtualFile`'s source
- * map, say) for the program's lifetime. The copied map is returned so callers
- * layering module resolution on top (`.svelte` specifier mapping) can key it
- * off the same snapshot instead of re-capturing the caller's map. The entry
- * set is fixed at decoration time — the returned `ReadonlyMap` and the
- * directory index are built in the same pass, so no host answer can be served
- * from a staler view of the set than another (a `LanguageService` is the
- * mutable counterpart; see `createAnalysisLanguageService`).
+ * @returns a copy of the entries, for resolving modules against the same files. It holds only
+ *   `content` and `scriptKind`, so that the program doesn't keep the rest of each
+ *   `SvelteVirtualFile` in memory
  *
- * @internal Shared host decoration for `createAnalysisProgram`; exported for
- *   test-side hosts — not a stable API.
- * @mutates host - replaces `getSourceFile`, `fileExists`, `readFile`, and
- *   (when the host defines it) `directoryExists`
- * @returns the copied entries, keyed by path
+ * @mutates host - replaces `getSourceFile`, `fileExists`, `readFile`, and `directoryExists` if the
+ *   host has one
+ *
+ * @internal Not a stable API.
  */
 export const applyVirtualFiles = (
 	host: ts.CompilerHost,
@@ -260,7 +200,7 @@ export const applyVirtualFiles = (
 	const originalFileExists = host.fileExists;
 	const originalReadFile = host.readFile;
 	// A virtual entry may live in a directory that exists nowhere on disk, so
-	// its ancestor chain must report present (see `createOwnedDirIndex` for
+	// its ancestor chain must report present (see `OwnedDirIndex` for
 	// why resolution never reaches `fileExists` otherwise). A host with no
 	// `directoryExists` assumes all directories exist — nothing to fix there,
 	// and no index to pay for.
@@ -300,119 +240,87 @@ export const applyVirtualFiles = (
 	return entries;
 };
 
-/**
- * Options for `createAnalysisProgram`.
- */
 export interface AnalysisProgramOptions extends LoadTsconfigOptions {
 	/**
-	 * Virtual files to seed the program, keyed by virtual path.
+	 * Files to serve from memory, by absolute path with forward slashes. Each is a root of the
+	 * program, and is read in place of any file on disk at its path.
 	 *
-	 * Used to include svelte2tsx transformed outputs alongside real source files,
-	 * enabling full type resolution for Svelte components via the checker.
-	 * `SvelteVirtualFile` satisfies the entry shape structurally, so transform
-	 * results can be passed as entries directly.
-	 *
-	 * On a `LanguageService`, virtuals can also be added/replaced/removed after
-	 * construction via `setFile` / `deleteFile`.
+	 * A component is only visible to the checker through one of these. `transformSvelteSource`
+	 * makes it, and its key is its `virtualPath`.
 	 */
 	virtualFiles?: Map<string, VirtualFileEntry>;
 }
 
-/**
- * Options for `createAnalysisLanguageService`.
- */
 export interface AnalysisLanguageServiceOptions extends AnalysisProgramOptions {
 	/**
-	 * Optional document registry for AST sharing across services.
+	 * Lets several language services share the files they parse. Left out, a service has a registry
+	 * of its own.
 	 *
-	 * Pass an explicit registry to share parsed source files when running
-	 * multiple language services (e.g., LSP integration). Defaults to a fresh
-	 * registry per service when omitted.
+	 * Share one only between services that serve the same content at each path. The registry
+	 * compares versions and not content, and each service counts its own versions. So where two
+	 * serve different content at one path, the second can get what the first parsed, without an
+	 * error.
 	 */
 	documentRegistry?: ts.DocumentRegistry;
 }
 
 /**
- * Persistent language-service handle that drives a `ts.Program` incrementally.
+ * A `ts.Program` that follows changes to its files. `setFile` and `deleteFile` record a change, and
+ * the next `getProgram` applies it, parsing again only what changed.
  *
- * Owns the LS, document registry, and a `Map<path, {content, version,
- * scriptKind}>` of "owned" files (real source files + virtuals pushed via
- * `setFile`). Files not in the owned map are read from disk on demand by the
- * LS host.
+ * A file that wasn't set is read from disk when the program first needs it. Later edits to it on
+ * disk aren't noticed.
  *
- * Each `setFile(path, entry)` bumps the version when content or script kind
- * differs from cache, so the next `getProgram()` reparses only the changed
- * file. Calling `getProgram()` with no version bumps returns the same
- * `ts.Program` as the previous call (reference-stable when nothing changed).
- *
- * @see `createAnalysisSession` in `session.ts` for the high-level API that
- * wraps this with content cache + svelte virtual cache + analysis pipeline.
+ * @see `session.ts` for the API that also transforms components and caches their dependencies
  */
 export interface AnalysisLanguageService {
 	/**
-	 * Get the current `ts.Program`.
-	 *
-	 * Returns the same reference as the previous call when no `setFile` /
-	 * `deleteFile` invalidated state in between. Returns a fresh `ts.Program`
-	 * (sharing parsed ASTs for unchanged files via the document registry) when
-	 * versions changed.
-	 *
-	 * @throws Error if the underlying LS returned undefined (should not happen
-	 *   in practice — TS only returns undefined during initialization)
+	 * The program over the current files. It is the same object as before when nothing changed
+	 * since. After a change it's a new one, and those fetched earlier are out of date.
 	 */
 	getProgram(): ts.Program;
 	/**
-	 * The merged compiler options the service was constructed with — parsed
-	 * tsconfig with the caller's `compilerOptions` overrides applied per-key.
+	 * The compiler options that the program runs with: the tsconfig's, with the caller's
+	 * `compilerOptions` over them and `allowJs` on. This is cheap, where `getProgram` can have to
+	 * build a program.
 	 *
-	 * Cheap accessor over the construction-time `loadTsconfig` result; prefer
-	 * it over `getProgram().getCompilerOptions()` when only the options are
-	 * needed — `getProgram()` forces the LS to sync and parse every root file.
-	 * `allowJs` is forced on (see `withAllowJs`), so these are the options the
-	 * program runs with. Module resolution reads `allowJs` only for a package's
-	 * self-name imports through its `exports`, so a resolver built from the
-	 * unforced options would resolve the same otherwise; the session's default
-	 * resolver is built from these, matching the program there too. There,
-	 * output can differ from the project's own `tsc` without `allowJs`: an
-	 * `exports` entry listing `import`/`default` before `types` resolves to the
-	 * JS target.
+	 * A resolver that should agree with the program has to use these. `allowJs` changes how
+	 * TypeScript resolves a package's import of itself by name.
 	 *
-	 * Treat the returned object as read-only: it is the same reference the LS
-	 * host serves via `getCompilationSettings`, so mutating it would desync
-	 * consumers (e.g., the session's default import resolver) from the checker.
+	 * Don't modify the object. The language service uses it too.
 	 */
 	getCompilerOptions(): ts.CompilerOptions;
 	/**
-	 * Set or replace a file's content (real path or virtual path).
+	 * Add a file or replace its content. `path` is absolute, with forward slashes, and can be a
+	 * component's `virtualPath`.
 	 *
-	 * - New file: added to the owned map with version 1.
-	 * - Existing file with identical content and script kind: no-op (version unchanged).
-	 * - Existing file with new content or script kind: version bumped.
-	 *
-	 * @returns `true` when the file was added or its version bumped, `false` on no-op.
+	 * @returns `false` when the file was already set to the same content and script kind, so that
+	 *   nothing changed
 	 */
 	setFile(path: string, entry: VirtualFileEntry): boolean;
 	/**
-	 * Remove a file from the owned set.
+	 * Stop serving a file. If it's also on disk, and the program still needs it, it is read from
+	 * there.
 	 *
-	 * @returns `true` when the file was tracked, `false` when it was unknown.
+	 * To replace a file, set it without deleting it. After a delete, call `getProgram` before
+	 * setting the same path again, or the program can keep the deleted content.
+	 *
+	 * @returns `false` when the file wasn't set
 	 */
 	deleteFile(path: string): boolean;
-	/** Whether the given path is currently tracked. */
+	/** Whether the file is set. One that the program reads from disk isn't. */
 	hasFile(path: string): boolean;
-	/**
-	 * Release LS resources.
-	 *
-	 * Calls `ts.LanguageService.dispose()` and clears the owned map. The
-	 * service must not be used after disposal.
-	 */
+	/** Release the language service and drop every file. Don't use it afterwards. */
 	dispose(): void;
 }
 
 // `ts.Diagnostics` isn't in the public typings, so the codes are literals
-const TS_FILE_NOT_FOUND = 6053; // `extends` bare specifier that doesn't resolve
-const TS_CANNOT_READ_FILE = 5083; // `extends` path that doesn't exist or can't be read
-const TS_ROOT_NOT_OBJECT = 5092; // `extends` target whose root value isn't an object
+/** An `extends` bare specifier that doesn't resolve. */
+const TS_FILE_NOT_FOUND = 6053;
+/** An `extends` path that doesn't exist or can't be read. */
+const TS_CANNOT_READ_FILE = 5083;
+/** An `extends` target whose root value isn't an object. */
+const TS_ROOT_NOT_OBJECT = 5092;
 
 /**
  * Whether a `parseJsonConfigFileContent` diagnostic means a config in the
@@ -444,42 +352,24 @@ const formatConfigDiagnostic = (diagnostic: ts.Diagnostic, configPath: string): 
 };
 
 /**
- * Load and parse tsconfig.json into compiler options + initial file list.
+ * Load a project's tsconfig: its compiler options, and the files it includes as the program's
+ * roots, with the overrides of `LoadTsconfigOptions` applied.
  *
- * Shared by `createAnalysisProgram` and `createAnalysisLanguageService` so
- * tsconfig-resolution behavior stays identical across the two paths. Also
- * useful directly when a caller needs only `CompilerOptions` (e.g., import
- * resolution via `ts.resolveModuleName`) without the cost of building a full
- * `ts.Program`.
+ * Relative paths inside the config resolve against its own directory, as with `tsc -p`, even when
+ * it was found in a parent of `projectRoot`.
  *
- * Each call globs the tsconfig `include` to build `rootFileNames`; reuse the
- * result rather than calling per resolve.
+ * Other mistakes in the config, such as an unknown option or an `include` that matches nothing, are
+ * ignored here without a warning.
  *
- * The config is located like `tsc -p`: `options.tsconfig` relative to
- * `projectRoot`, walking up through parent directories when it isn't there.
- * Relative paths inside it (`extends`, `include`, path-valued options) resolve
- * against the config file's own directory, not `projectRoot`.
+ * Each call reads the config and searches the disk for the files, so keep the result.
  *
- * A config that can't be fully loaded throws rather than analyzing with a
- * partial config: TypeScript reports a missing `extends` target as a
- * diagnostic and carries on without the inherited options (`lib`, `types`,
- * `paths`, `rootDirs`), so external types would silently degrade to `any`.
- * SvelteKit's generated config is the common case (`$app/tsconfig`, or
- * `.svelte-kit/tsconfig.json` before SvelteKit 3) — it exists only after
- * `svelte-kit sync`. Option-level diagnostics (an unknown option, a bad
- * value) and an `include` matching no files don't throw: TypeScript still
- * applies the rest of the config, and the project's own typecheck reports
- * them.
+ * @returns `compilerOptions` as configured, and `rootFileNames` as absolute paths. The programs of
+ *   this module turn `allowJs` on afterwards, so it can be off here
  *
- * Under `tsconfig: false` no file is read: the options are
- * `DEFAULT_COMPILER_OPTIONS` with `options.compilerOptions` merged on top, and
- * the config contributes no roots. `options.rootFileNames` then replaces or
- * filters the roots either way (see `RootFileNames`).
- *
- * @throws Error if tsconfig.json (or the file named by `options.tsconfig`) is
- *   not found or fails to parse, or a config in its `extends` chain is missing
- *   or fails to parse. A missing SvelteKit-generated target adds a hint to run
- *   `svelte-kit sync`.
+ * @throws Error when the config is missing or isn't valid JSON, or one that it `extends` is.
+ *   TypeScript itself would go on without the inherited options, and types would become `any` with
+ *   no sign of why. A SvelteKit project's generated config is missing until `svelte-kit sync` has
+ *   run, and the message then says to run it.
  */
 export const loadTsconfig = (
 	options?: LoadTsconfigOptions,
@@ -559,11 +449,11 @@ const resolveRootFileNames = (
 };
 
 /**
- * Resolve `.svelte` import specifiers to their virtual `.__svelte2tsx__.ts` paths.
+ * The generated TypeScript that a relative import of a `.svelte` file stands for. `undefined`
+ * leaves the import to TypeScript, for any other specifier and for a component that has no virtual.
  *
- * Shared between the `CompilerHost` and `LanguageServiceHost` paths so cross-Svelte
- * re-exports (`export {X} from './Other.svelte'`) work uniformly. Returns `undefined`
- * for non-Svelte specifiers; the caller falls back to default module resolution.
+ * A component imported through an alias, like `$lib/Foo.svelte`, isn't matched, even when it has a
+ * virtual. Its importers don't get its types.
  */
 const resolveSvelteVirtualSpecifier = (
 	specifier: string,
@@ -584,9 +474,8 @@ const resolveSvelteVirtualSpecifier = (
 };
 
 /**
- * Build the `resolveModuleNameLiterals` hook shared by the `CompilerHost` and
- * `LanguageServiceHost` paths: `.svelte` specifiers map to owned virtuals via
- * `resolveSvelteVirtualSpecifier`; everything else falls through to
+ * Build the `resolveModuleNameLiterals` hook that both programs use. A relative `.svelte` specifier
+ * resolves to its virtual (`resolveSvelteVirtualSpecifier`), and every other one with
  * `ts.resolveModuleName` against `resolutionHost`.
  */
 const createResolveModuleNameLiterals =
@@ -602,30 +491,16 @@ const createResolveModuleNameLiterals =
 		});
 
 /**
- * svelte2tsx's ambient declarations for the code it generates, as file names
- * in the package root. They're joined onto the directory of the package's main
- * entry (the package root) rather than resolved as subpath specifiers, which an
- * `exports` map that doesn't list them would block. A layout change shows up as
- * the shim tests failing, with component types back to `any`.
+ * svelte2tsx's declarations of the helpers that its generated code calls, as file names in the
+ * package's root directory. Without them every component's default export is `any`, and so is what
+ * is typed through it, such as `ComponentProps<typeof Button>`.
  *
- * Every Svelte virtual calls helpers that only these declare — the component
- * export is `__sveltets_2_fn_component($$render())`, beside
- * `__sveltets_$$bindings`, `__sveltets_2_ensureSnippet`, and friends. Without
- * them those names don't resolve, so each component's default export is `any`,
- * and so is everything typed through one (`typeof Button`,
- * `ComponentProps<typeof Button>['variant']`) in a `.svelte` or `.ts` module.
- * Props extraction is unaffected either way: it reads the `$props()`
- * annotation, not the component's type.
+ * The path is built from that of the package's main entry. A subpath import would fail if the
+ * package had an `exports` map without these files.
  *
- * Only the `-v4` shims, the set svelte2tsx emits against for Svelte 4 and up
- * (`svelte.ts` enforces Svelte 5). The template-side `svelteHTML` namespace
- * (`svelte-jsx-v4.d.ts`, or `svelte/svelte-html.d.ts`, which svelte-check
- * roots in its place for Svelte 5) is deliberately left out: template
- * expressions live as statements inside `$$render`'s body, so they never reach
- * a documented type, and that file's `/// <reference lib="dom" />` would add
- * the DOM lib to projects whose `lib` doesn't have it, changing what their
- * own globals resolve to. The unresolved `svelteHTML` calls only produce
- * checker errors in the virtuals, which analysis never reads.
+ * `svelte-jsx-v4.d.ts` is left out on purpose. It types the markup, which isn't documented, and it
+ * references the DOM lib. In a project whose `lib` leaves that out, it would change what the
+ * project's own globals mean.
  */
 const SVELTE_SHIM_FILE_NAMES = ['svelte-shims-v4.d.ts'];
 
@@ -641,55 +516,29 @@ const resolveSvelteShimPaths = (): ReadonlyArray<string> => {
 };
 
 /**
- * Whether a file is one of the svelte2tsx shims `getSvelteShimRoots` roots,
- * compared by the same resolved path rather than by file name. The `TypeJson`
- * builder reads it to treat a shim-declared svelte2tsx alias as nameless
- * (`linkableAliasSymbol` in `typescript-extract-type-json.ts`).
+ * Whether a file is one of the shims that `getSvelteShimRoots` returns. The same file in another
+ * installed copy of svelte2tsx isn't.
  *
- * @param fileName - a POSIX path, as `ts.SourceFile.fileName` holds it
+ * @param fileName - with forward slashes, as `ts.SourceFile.fileName` has it
  * @internal Not a stable API.
  */
 export const isSvelteShimPath = (fileName: string): boolean =>
 	resolveSvelteShimPaths().includes(fileName);
 
 /**
- * The program roots svelte2tsx's shims add to a program over `paths`: the shim
- * files when any path is a Svelte virtual, otherwise none, so TS-only programs
- * keep exactly their tsconfig roots and globals.
+ * The root files that a program over `paths` needs for components: svelte2tsx's shims when a path
+ * is a component's virtual, and otherwise none, so that a program without components keeps its own
+ * globals. They go first in the root list.
  *
- * Callers put these first in the root list, ahead of the tsconfig roots.
+ * The shims are those of the svelte2tsx that svelte-docinfo imports, so they match the code it
+ * generates.
  *
- * - **Resolution** — the `svelte2tsx` main entry, resolved from svelte-docinfo's
- *   own location (the lookup `svelte.ts`'s `svelte2tsx` import makes), whose
- *   directory is the package root holding the shims. So the shims always match
- *   the copy that generated the virtuals; the helper signatures change in
- *   lockstep with the emitted calls. Resolved once and cached, as POSIX paths.
- * - **A project that also roots the shims** (a tsconfig `include`, or a
- *   triple-slash reference) — the same file dedupes by path. A different copy
- *   (another installed svelte2tsx) declares the same globals twice, and no
- *   single copy wins: a duplicate type alias keeps its first declaration (ours,
- *   rooted first), while duplicate functions merge into one overload set
- *   whose resolution order doesn't follow root order. The duplicate-identifier
- *   errors land in files analysis never reads, but where the two copies
- *   disagree a component's type can mix them. svelte2tsx renames a helper (the
- *   `__sveltets_2_` prefix) when its shape changes incompatibly, which keeps
- *   that rare; it's not detected.
- * - **Shim globals are project-visible** — beside the `__sveltets_` helpers,
- *   the shims declare unprefixed global types (`Expand`, `KeysMatching`,
- *   `SvelteStore`, and others). A project global of the same name collides,
- *   and the shim's declaration wins, being rooted first, so a `.ts` module
- *   typed through that global documents the shim's meaning.
- * - **Never documented** — the files resolve under `node_modules`, so they're
- *   external (`createIsExternalFile`), never `isSource`, and outside the alias
- *   registry. As global scripts they never print as `typeof import("…")`, so
- *   `normalizeModulePathsInTypes` never sees them.
- * - **Order** — a fixed list, so the language service's root-list comparison
- *   still reuses the program when nothing changed. Resolving the helpers can
- *   move when the checker first creates a type, which reorders an origin-less
- *   union printed elsewhere (see "Input order" on `AnalysisSession`).
+ * They also declare global types with ordinary names, such as `Expand` and `SvelteStore`. Where the
+ * project has a global type of the same name, the shim's wins, being loaded first. So with a
+ * component in the program, a file that uses that global can be documented with the shim's meaning,
+ * without a warning.
  *
- * @internal Shared by both program paths and the test-side program helpers;
- *   not a stable API.
+ * @internal Not a stable API.
  */
 export const getSvelteShimRoots = (paths: Iterable<string>): ReadonlyArray<string> => {
 	for (const path of paths) {
@@ -699,19 +548,12 @@ export const getSvelteShimRoots = (paths: Iterable<string>): ReadonlyArray<strin
 };
 
 /**
- * A program's root list: the Svelte shims for `extraRoots` (see
- * `getSvelteShimRoots`), then `tsconfigRoots`, then `extraRoots`, deduped by
- * path with first occurrence kept. Dedupe covers an extra root the tsconfig
- * also roots, and a shim the tsconfig (or a caller) roots itself.
+ * A program's root files: the Svelte shims if they're needed (`getSvelteShimRoots`), then
+ * `tsconfigRoots`, then `extraRoots`, each path once.
  *
- * Callers own the order of `extraRoots`; the language-service path passes its
- * owned roots sorted, so the list is a function of the file set.
- *
- * @param tsconfigRoots - the tsconfig's root file names
- * @param extraRoots - roots beyond the tsconfig's, virtual files included
- * @returns a fresh array
- * @internal Shared by both program paths and the test-side program helpers;
- *   not a stable API.
+ * @param extraRoots - the analyzed files, virtuals included. Their order can change the output,
+ *   since it decides the order in which global declarations merge, so pass them sorted
+ * @internal Not a stable API.
  */
 export const buildRootFileNames = (
 	tsconfigRoots: Iterable<string>,
@@ -721,16 +563,12 @@ export const buildRootFileNames = (
 ];
 
 /**
- * Create TypeScript program for one-shot analysis.
+ * Build a program once, from the tsconfig's files and `virtualFiles`. A file that is in neither,
+ * and that none of them import, isn't in it.
  *
- * Use `createAnalysisLanguageService` instead when you need to analyze the
- * same source set multiple times — the LS path reuses parsed ASTs and checker
- * state across calls.
+ * For files that change, `createAnalysisSession` reuses what it has parsed.
  *
- * @param options - configuration options for program creation
- * @param log - optional logger for info messages
- * @returns the TypeScript program
- * @throws Error if the tsconfig can't be loaded (see `loadTsconfig`)
+ * @throws Error when the tsconfig can't be loaded (see `loadTsconfig`)
  *
  * @example
  * ```ts
@@ -762,27 +600,21 @@ export const createAnalysisProgram = (
 };
 
 /**
- * Create a persistent language service for incremental analysis.
+ * Create a program that can be updated file by file. `createAnalysisSession` is built on it and
+ * suits most callers. Used directly, each component has to be transformed first
+ * (`transformSvelteSource`) and set at its `virtualPath`.
  *
- * The LS owns parsed source ASTs and checker state across calls. Use the
- * returned handle to push file-content updates (`setFile` / `deleteFile`)
- * between analysis passes; subsequent `getProgram()` calls return either the
- * same `ts.Program` (no changes since last call) or a fresh one that reuses
- * unchanged files via the document registry.
+ * The tsconfig is read here and not again.
  *
- * @param options - configuration options
- * @param log - optional logger for info messages
- * @returns the language service handle
- * @throws Error if the tsconfig can't be loaded (see `loadTsconfig`)
+ * @throws Error when the tsconfig can't be loaded (see `loadTsconfig`)
  *
  * @example
  * ```ts
- * const ls = createAnalysisLanguageService({projectRoot});
+ * const ls = createAnalysisLanguageService({projectRoot: process.cwd()});
  * ls.setFile('/abs/path/to/foo.ts', {content: 'export const x = 1;'});
- * const program = ls.getProgram();
- * // ... use program ...
- * ls.setFile('/abs/path/to/foo.ts', {content: 'export const x = 2;'}); // bumps version
- * const program2 = ls.getProgram(); // fresh program, foo.ts reparsed
+ * const before = ls.getProgram();
+ * ls.setFile('/abs/path/to/foo.ts', {content: 'export const x = 2;'});
+ * const after = ls.getProgram(); // a new program, with only foo.ts parsed again
  * ls.dispose();
  * ```
  */
@@ -800,16 +632,17 @@ export const createAnalysisLanguageService = (
 		snapshot: ts.IScriptSnapshot;
 	}
 	const owned = new Map<string, OwnedFile>();
-	// Ancestor directories of the owned set, kept in lockstep by
-	// `setFileInternal`/`deleteFile` — see `createOwnedDirIndex`.
+	/**
+	 * The directories above the owned files, for `directoryExists`. Every change to `owned` has to
+	 * be made here too.
+	 */
 	const ownedDirs = createOwnedDirIndex();
-	// Root file names from the tsconfig (or the `rootFileNames` option) — kept
-	// as a Set for fast membership checks during deleteFile (so a deleted owned
-	// file that was *also* a configured root stays in the program's root set,
-	// falling through to disk).
+	/**
+	 * The configured root files. One that is also owned stays a root after `deleteFile`, and is
+	 * then read from disk.
+	 */
 	const tsconfigRoots = new Set<string>(rootFileNames);
-	// Virtual roots (e.g., `.__svelte2tsx__.ts` paths) added via `setFile`.
-	// Tracked separately so `deleteFile` can drop them from the LS's root list.
+	/** The owned files that aren't in `tsconfigRoots`, which are roots only while they're owned. */
 	const ownedRoots = new Set<string>();
 
 	const setFileInternal = (path: string, entry: VirtualFileEntry): boolean => {
@@ -834,16 +667,17 @@ export const createAnalysisLanguageService = (
 		return true;
 	};
 
-	// Seed initial virtuals from options. Common path for one-shot callers.
+	// Seed initial virtuals from options.
 	if (options?.virtualFiles) {
 		for (const [path, entry] of options.virtualFiles) {
 			setFileInternal(path, entry);
 		}
 	}
 
-	// Combined module-resolution host — used both as the LS host's resolution
-	// surface and (cast) as the fallback host for `ts.resolveModuleName`. Owned
-	// content takes precedence over `ts.sys` so virtuals resolve correctly.
+	/**
+	 * Resolves modules against the owned files first, then the disk. The language-service host
+	 * shares its methods.
+	 */
 	const moduleResolutionHost: ts.ModuleResolutionHost = {
 		fileExists: (path) => owned.has(path) || ts.sys.fileExists(path),
 		readFile: (path) => {
@@ -852,7 +686,7 @@ export const createAnalysisLanguageService = (
 			return ts.sys.readFile(path);
 		},
 		// Owned files may live in directories that exist nowhere on disk
-		// (virtuals, unsaved buffers) — see `createOwnedDirIndex` for why the
+		// (virtuals, unsaved buffers) — see `OwnedDirIndex` for why the
 		// answer must come from the owned set as well as the disk.
 		directoryExists: (path) => ownedDirs.has(path) || ts.sys.directoryExists(path),
 		getCurrentDirectory: () => projectRoot,
@@ -864,7 +698,7 @@ export const createAnalysisLanguageService = (
 	const host: ts.LanguageServiceHost = {
 		getCompilationSettings: () => compilerOptions,
 		getScriptFileNames: () => {
-			// Combine tsconfig roots with owned virtual roots. Set semantics
+			// Combine tsconfig roots with owned roots. Set semantics
 			// dedupe when an owned file was also a tsconfig root. Owned roots
 			// are sorted rather than kept in ingest order: root order sets the
 			// program's file order, and with it the merge order of
@@ -947,12 +781,10 @@ export const createAnalysisLanguageService = (
 };
 
 /**
- * Predicate for determining whether a TypeScript source file is external to the project.
- * Used by external-contribution filtering (`filterDocumentedProperties` and the
- * index/call-signature origin checks) and `externalTypes` attribution to separate
- * project-authored contributions from library/framework ones.
- *
- * Built by `createIsExternalFile`, which defines externality.
+ * Whether a source file is outside the project, by the rule of `createIsExternalFile`. What such a
+ * file adds to a type, such as the attributes of `svelte/elements` that a component's props extend,
+ * is left out of the output, except the props that the component's script names. `externalTypes`
+ * lists what was left out.
  */
 export type IsExternalFile = (sourceFile: ts.SourceFile) => boolean;
 
@@ -969,14 +801,14 @@ const externalityPrefixes = (
 };
 
 /**
- * Create an `IsExternalFile` predicate from `ModuleSourceOptions`.
+ * Create the check for files outside the project. A file is external when it is outside
+ * `projectRoot`, in a `node_modules`, or a declaration file outside the source root
+ * (`getSourceRoot`). The last covers generated files such as `.svelte-kit/non-ambient.d.ts`, while
+ * a `.d.ts` beside the source is the project's own.
  *
- * A file is external if it is:
- * - Outside the project root
- * - Inside `node_modules/`
- * - A `.d.ts` declaration file outside the source root (catches framework-generated
- *   declarations like `.svelte-kit/non-ambient.d.ts` while keeping user `.d.ts` files
- *   in the source tree)
+ * `createIsExternalPath` applies the same rule to a path. Change the two together.
+ *
+ * @param options - normalized, as `createSourceOptions` returns them
  */
 export const createIsExternalFile = (options: ModuleSourceOptions): IsExternalFile => {
 	const { projectPrefix, sourcePrefix } = externalityPrefixes(options);
@@ -990,15 +822,13 @@ export const createIsExternalFile = (options: ModuleSourceOptions): IsExternalFi
 const DECLARATION_FILE_SUFFIXES = ['.d.ts', '.d.mts', '.d.cts'];
 
 /**
- * Path-string counterpart of `IsExternalFile`, for call sites that hold a
- * file path rather than a `ts.SourceFile` (re-export classification). Same
- * rule, with declaration-file suffixes standing in for `isDeclarationFile`.
+ * `createIsExternalFile` for a path with forward slashes, where there is no `ts.SourceFile`. The
+ * extension tells whether it's a declaration file.
  *
- * Deliberately distinct from `isSource`: `isSource` answers "does this file
- * emit a module?" while this answers "is this file outside the project?" —
- * an in-root file can fail `isSource` (the `src/lib/internal/` convention,
- * user excludes) while remaining project-local, and conflating the two
- * mis-files project-local re-exports as external-package facts.
+ * This isn't the opposite of `isSource`. A file in `src/lib/internal/`, which the default `exclude`
+ * leaves out, is neither source nor external, and a re-export from it isn't one from a package.
+ *
+ * @param options - normalized, as `createSourceOptions` returns them
  */
 export const createIsExternalPath = (options: ModuleSourceOptions): ((file: string) => boolean) => {
 	const { projectPrefix, sourcePrefix } = externalityPrefixes(options);

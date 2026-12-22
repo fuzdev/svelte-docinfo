@@ -1,37 +1,15 @@
 /**
- * Persistent analysis session — δ-shaped API over a `ts.LanguageService`.
+ * The analysis session: holds a project's files and analyzes them again as they change, for a dev
+ * server or an editor.
  *
- * Maps cleanly onto LSP and Vite/HMR consumers:
+ * An ingest has three phases (`runBatch`): transform each component and find its imports, resolve
+ * the imports of the whole batch in parallel, then store each file and hand it to the language
+ * service. Two passes can follow. One reads dependencies that the caller didn't supply
+ * (`ingestContextClosure`), and one retries imports that earlier ingests couldn't resolve
+ * (`healUnresolvedEdges`).
  *
- * - `setFile` / `setFiles` — additive ingest; transform-if-Svelte, lex
- *   specifiers, resolve imports (parallel), push content/virtual to the LS.
- *   Returns ingest-time diagnostics + a `changed` flag. Cache-hit no-op
- *   when content matches AND the mode-specific cache key matches (resolver
- *   identity for lex+resolve, dependency-snapshot equality for pre-resolved).
- * - `deleteFile` — drop owned entry, evict from LS.
- * - `has` / `list` — owned-set introspection, so consumers need no mirror
- *   cache of their own.
- * - `query` — sync analysis pass against the source-gated owned set; returns
- *   analysis-pass diagnostics only (ingest diagnostics come from the
- *   `setFile`/`setFiles` returns, and cumulatively, context-closure ingest
- *   included, from `allIngestDiagnostics`).
- * - `getProgram` — the LS-backed `ts.Program`, for consumers doing their own
- *   checker work.
- * - `dispose` — release LS resources.
- *
- * The session owns a single `Map<id, OwnedEntry>` covering content, svelte
- * virtuals, unfiltered deps, the mode-specific cache key (resolver identity
- * or pre-resolved snapshot), and ingest-time diagnostics. svelte2tsx runs
- * at most once per content change. Resolver work parallelizes across the
- * batch in phase 2 of the three-phase setFiles pipeline; fully pre-resolved
- * batches skip phase 2 and the default-resolver construction (see
- * `AnalysisSessionOptions.contextClosure` for the exception).
- * A batch that adds paths then retries the import specifiers earlier batches
- * couldn't resolve, since the file that settles one is the dep rather than
- * the importer (see `AnalysisSession` → Deferred resolutions).
- *
- * @see `analyze-core.ts` for the two-phase analysis orchestrator
- * @see `dep-resolver.ts` for the `ImportResolver` token contract
+ * @see `analyze-core.ts` for the analysis that `AnalysisSession.query()` runs
+ * @see `analyze.ts` for one-shot use
  *
  * @module
  */
@@ -74,352 +52,209 @@ import {
 } from './analyze-core.ts';
 import { compareStrings, computeDependents } from './postprocess.ts';
 
-/**
- * Options for a per-file or per-batch resolver override.
- */
 export interface SetFileOptions {
 	/**
-	 * Per-call override of the session-default resolver — a bare
-	 * `ResolveImportFn` or a token-paired `ImportResolver` (see `ResolveImport`).
+	 * Resolves the imports of this call's files, in place of the session's resolver. Files with
+	 * `dependencies` don't use it. Pass it again each time these files are set, since a call
+	 * without it resolves them with the session's.
 	 *
-	 * A bare function is normalized with a fresh identity on each call, so the
-	 * files touched by this call re-resolve rather than cache-hitting — the
-	 * expected behavior for a deliberate one-off override. To reuse the resolve
-	 * cache across calls, pass an `ImportResolver` with a stable `identity`.
+	 * The files are resolved again even if unchanged, unless it's an `ImportResolver` with the
+	 * `identity` they were last resolved with (see `ResolveImport`).
 	 */
 	resolveImport?: ResolveImport;
 	/**
-	 * The role the call's files take: `false` (the default) makes them
-	 * *inputs*, which emit a module when they pass `isSource`; `true` makes
-	 * them *context*, which feed the checker and never emit.
+	 * Whether this call's files are context: they inform the types of other files, and emit no
+	 * module. Without it they are inputs, which emit a module when they pass `isSource`.
 	 *
-	 * The role is set by every call, not only the first, so a consumer
-	 * forwarding edits has to say which it means. Passing a file the context
-	 * closure ingested (see `AnalysisSessionOptions.contextClosure`) without
-	 * this makes it an input, and its module appears in the next `query()`;
-	 * a watcher refreshing such a file passes `true` to leave it context.
-	 * Passing `true` for a file that is an input removes its module. Either
-	 * change of role is reported as `changed`, content edit or not.
-	 *
+	 * Each call sets the role again, so pass `true` when updating a file that should stay context.
+	 * That includes the files the session read by itself (see
+	 * `AnalysisSessionOptions.contextClosure`). A call that only changes a file's role reports it
+	 * as changed, if it passes `isSource`.
 	 * @default false
 	 */
 	context?: boolean;
 }
 
-/**
- * Result of `setFile` (single-file ingest).
- *
- * `changed` is `true` when content or the mode-specific cache key (resolver
- * identity for lex+resolve; dependency snapshot for pre-resolved) differed
- * from the cached entry — the owned entry was rewritten. An LS push
- * accompanies the entry write only when the file is TS/JS or has a
- * successful Svelte virtual; CSS/JSON and transform-failed Svelte rewrite
- * the entry without touching the LS. `false` indicates a cache-hit no-op:
- * the cached `ingestDiagnostics` are returned but no work ran.
- */
 export interface SetFileResult {
-	/** Whether content or the mode-specific cache key differed from the cached entry. */
+	/**
+	 * `false` when nothing was done: the file was already held with the same content and role, and
+	 * the same resolver. For a file with `dependencies`, the same list counts in place of the
+	 * resolver. `true` doesn't mean that the output differs.
+	 */
 	changed: boolean;
-	/** Ingest-time diagnostics for this file (durable on the entry). */
+	/**
+	 * The problems found while loading the file, also when `changed` is `false`. The objects are
+	 * the session's own, so copy one before modifying it.
+	 */
 	diagnostics: Array<Diagnostic>;
 }
 
-/**
- * Result of `setFiles` (batch ingest).
- *
- * Carries both aggregate views (`changedIds`, pre-flattened `diagnostics`)
- * and a structured `perFile` map. HMR-style consumers want
- * `changedIds.size > 0` as the hot check; LSP-style consumers want per-file
- * diagnostic association via `perFile`. Both are populated in the same
- * single-pass walk over the batch — no extra cost.
- */
 export interface SetFilesResult {
-	/**
-	 * IDs whose content or mode-specific cache key differed from the cached
-	 * entry — the subset of input file IDs that actually triggered work.
-	 * Empty when every file was a cache-hit no-op.
-	 */
+	/** The ids of the files whose `SetFileResult.changed` is `true`. */
 	changedIds: ReadonlySet<string>;
 	/**
-	 * Pre-flattened union of every file's `ingestDiagnostics`. Consumers
-	 * can group by `Diagnostic.file` for per-file publish — already
-	 * project-root-relative, normalized at rest before the entry was stored.
-	 *
-	 * The array is fresh but its elements are the *stored* diagnostic objects,
-	 * so mutating one (re-running `normalizeDiagnosticPaths` against a
-	 * different root, say) corrupts the session's own state. Copy before
-	 * mutating.
+	 * The diagnostics of all files in the call. Those of files that the session read by itself are
+	 * only in `AnalysisSession.allIngestDiagnostics()`. The objects are the session's own, so copy
+	 * one before modifying it.
 	 */
 	diagnostics: Array<Diagnostic>;
 	/**
-	 * Per-file `SetFileResult` keyed by input file ID. Use this when the
-	 * grouping `Diagnostic.file` would do isn't enough — e.g., LSP wanting
-	 * to publish empty-diagnostic-list updates for files that ingested
-	 * cleanly.
+	 * The result for each file, by its id with forward slashes. A file without problems is here
+	 * too, with an empty `diagnostics`.
 	 */
 	perFile: ReadonlyMap<string, SetFileResult>;
 }
 
-/**
- * Per-call input to `query`.
- */
 export interface QueryOptions {
 	/** Opt-in check that declaration names are unique across modules (see `OnDuplicates`). */
 	onDuplicates?: OnDuplicates;
-	/** Per-call logger override (defaults to the session-level logger). */
+	/**
+	 * Logger for this query.
+	 * @default the session's logger
+	 */
 	log?: AnalysisLog;
 }
 
 /**
- * Persistent analysis handle.
+ * Holds a project's files between analyses. Each file's content, the TypeScript generated for a
+ * component, its resolved imports, and its loading diagnostics are kept until the file is set again
+ * with something different, or deleted. `query` analyzes every module again each time, over a
+ * program that parses only what changed.
  *
- * **Concurrency**: not safe across overlapping calls. Serialize externally
- * (each caller awaits the previous `setFile`/`setFiles` before starting the
- * next). The LS underneath is sync, but the resolver phase awaits I/O for
- * async resolvers (Vite/Rollup), so the session does cross await boundaries.
+ * The caller reports changes, since the session doesn't watch the disk. Ids are absolute paths.
  *
- * **Cache-hit semantics**: per-entry, all-or-nothing. The implementation
- * must not split the guarantee across separate caches (e.g. transform-cache
- * hit + lex re-run). The match criterion is mode-discriminated:
+ * **One call at a time.** Await each `setFile` and `setFiles` before the next call of any method.
+ * They can wait on the resolver with only part of their work done.
  *
- * - lex+resolve mode: `existing.content === incoming.content` AND
- *   `existing.resolverIdentity === incoming.resolverIdentity`.
- * - pre-resolved mode: `existing.content === incoming.content` AND
- *   `arraysShallowEqual(existing.preResolvedDepsSnapshot, incoming.dependencies)`.
+ * **Which files emit a module.** Any file can be set. `query` returns a module for each one that
+ * passes `isSource` and isn't context (see `SetFileOptions.context`). The others inform types, and
+ * are left out without a diagnostic.
  *
- * Mode flips (an entry previously ingested as lex+resolve now arrives with
- * `dependencies`, or vice versa) always cache-miss.
+ * **Unresolved imports.** An import whose file isn't there yet gives no dependency. When a later
+ * call adds files, the session resolves it again, so files can be set in any order. It does this
+ * only if that call's resolver has the same `identity`. It doesn't for a file set with
+ * `dependencies`.
  *
- * **Deferred resolutions**: a cache hit reuses the entry's dependency edges,
- * but an import specifier that resolved to nothing isn't a settled answer —
- * its target may be ingested later, and the file that changes then is the
- * *dep*, not the importer, so the importer would stay a cache hit with a
- * missing edge. A `setFiles` that adds paths therefore retries the unresolved
- * specifiers of already-owned entries and updates their edges in place,
- * retiring any `resolver_failed` that has since resolved. This is the one way
- * an entry changes without being re-ingested; it consumes no resolver work for
- * files whose imports all resolved, and none at all for pre-resolved callers,
- * whose edges are theirs to declare.
+ * **Input order.** In a new session, `query` gives the same output whatever order the files were
+ * set in, with these known limits:
  *
- * **Promise resolution**: `setFile` / `setFiles` resolve only after the
- * serial LS push (phase 3) completes for every file in the batch. Awaiting
- * the returned promise is sufficient — no separate flush step.
- *
- * **Owned ⊇ emitted**: ingest is additive and ungated — any file can be
- * pushed, and owned entries are served to the checker from memory before the
- * disk fallback, so non-source files (unsaved buffers, virtual-only helpers,
- * configs) can shape type resolution in the modules that import them.
- * `query()` gates the *module set* through `isSource`: only owned files under
- * `sourceOptions.sourcePaths` and not matching `exclude` emit a `ModuleJson`,
- * and of those, not a dependency the closure ingested on its own (see
- * `contextClosure`). The gate emits no diagnostics — `query()` logs the gated count as info, and
- * `list()` reports the full owned set for introspection. By default the
- * session completes the owned set itself: `contextClosure` ingests the
- * in-root non-source dependency closure (e.g. `internal/` modules public
- * files import) so those files are version-tracked rather than pinned at
- * their first disk read. Source files the caller didn't supply are ingested
- * the same way, since a Svelte dependency among them reaches the checker
- * only through an ingested virtual.
- *
- * **Input order**: `query()` analyzes the owned set in `compareStrings` order
- * of file ID, and the language-service host returns owned program roots in
- * that order too, so the same files ingested in any order, in one batch or
- * across many `setFile` calls, give identical output from a fresh session.
- * Analysis order matters because TypeScript prints a union with no alias
- * origin (`z.enum` members, literal unions) in type-creation order, which
- * follows the order the checker first visits files; root order matters
- * because it sets the merge order of `declare global`, module augmentations,
- * and interface merging. Two limits remain, both from type-creation order, for
- * flat strings and for `typeInfo` unions with no written form (see `TypeJson`):
- * an edit to an unrelated file can still reorder such a union's members,
- * since it can change which file first creates a member type, and checker
- * work done through `getProgram()` before the first `query()` on a fresh
- * program can reorder them in that query's output.
+ * - The member order of a union without an alias, such as a list of literals. TypeScript prints one
+ *   in the order it first met the members, and `typeInfo` can follow that (see `TypeJson`). An edit
+ *   to an unrelated file can reorder such a union. So can using the checker of `getProgram` before
+ *   the first `query`.
+ * - An import that resolved to a file on disk (`dep.js`) before the file that should win (`dep.ts`)
+ *   was set.
  */
 export interface AnalysisSession {
 	/**
-	 * Ingest one file's content into the session. Idempotent on cache hit.
+	 * Add a file, or replace its content. It does nothing when the file is unchanged.
 	 *
-	 * @returns `{changed, diagnostics}` — `changed: false` indicates a
-	 *   cache-hit no-op where the cached ingest diagnostics are returned.
+	 * @throws Error as `setFiles` does
 	 */
 	setFile(file: SourceFileInfo, opts?: SetFileOptions): Promise<SetFileResult>;
 	/**
-	 * Ingest a batch of files. Additive — never removes; use `deleteFile` for
-	 * removal. Cache hits are folded into the result with `changed: false`.
+	 * Add files, or replace their content. The session's other files stay. When the promise
+	 * resolves, `query` and `getProgram` see the change.
+	 *
+	 * A problem in a file doesn't throw. It is reported in `diagnostics`.
+	 *
+	 * The checker gets the content of components and of the TypeScript and JS files that are
+	 * analyzed. It reads any other file, such as a `.d.ts` or `.json`, from disk once, so types
+	 * from one don't follow what is set here.
+	 *
+	 * @throws Error when a component is among the files and Svelte is older than 5
 	 */
 	setFiles(files: ReadonlyArray<SourceFileInfo>, opts?: SetFileOptions): Promise<SetFilesResult>;
-	/** Drop a file from the session and evict from the LS. */
+	/**
+	 * Remove a file. Its module goes, and so do the dependencies on it. If it's still on disk,
+	 * files that import it still get their types from there, unless it's a component.
+	 *
+	 * To replace a file, set it without deleting it. After a delete, call `query` before setting
+	 * the same path again, or its types can stay those of the deleted content.
+	 *
+	 * An id that isn't held is ignored.
+	 */
 	deleteFile(id: string): Promise<void>;
-	/** Whether the given file ID is currently owned by the session. */
+	/** Whether the session holds a file, including one that it read by itself. */
 	has(id: string): boolean;
-	/** Snapshot of currently-owned file IDs (sort order is insertion order). */
+	/**
+	 * The ids of the files that the session holds, including those it read by itself, in the order
+	 * they were added.
+	 */
 	list(): ReadonlyArray<string>;
 	/**
-	 * Run a two-phase analysis pass against the current owned set, gated by
-	 * `isSource` — owned files outside `sourcePaths` (or matching `exclude`)
-	 * provide checker context but emit no module (see "Owned ⊇ emitted"
-	 * above).
+	 * Analyze the files as they are now.
 	 *
-	 * @returns analyzed modules and analysis-pass diagnostics. Ingest
-	 *   diagnostics from prior `setFile`/`setFiles` calls are NOT included
-	 *   here — concat with those returns for the full picture.
-	 * @throws Error if `onDuplicates: 'throw'` and duplicates exist
+	 * @returns the modules, sorted by path, and the diagnostics of this analysis. Those from
+	 * loading the files aren't included: add `allIngestDiagnostics()` for the full list
+	 *
+	 * @throws Error for a duplicate name under `onDuplicates: 'throw'`
 	 */
 	query(opts?: QueryOptions): AnalyzeResultJson;
 	/**
-	 * Concatenated ingest-time diagnostics across every owned entry — the
-	 * cumulative view of every `setFile`/`setFiles` return, kept current as
-	 * entries are added/replaced/deleted.
-	 *
-	 * Lets long-lived consumers (Vite plugin, LSP) publish the full ingest
-	 * picture without tracking per-batch returns themselves. Cheap: walks
-	 * the owned map.
+	 * The diagnostics from loading each file that the session holds now, including files it read by
+	 * itself. The objects are the session's own, so copy one before modifying it.
 	 */
 	allIngestDiagnostics(): Array<Diagnostic>;
 	/**
-	 * The LS-backed `ts.Program`, for incremental consumers doing their own
-	 * checker work over analyzed declarations (e.g., a docgen provider
-	 * converting `ts.Type`s into its own structured model).
+	 * The program over the current files, for work of your own with the checker. It's the same
+	 * object as before when no file changed since. After a change it's a new one, and those fetched
+	 * earlier are out of date.
 	 *
-	 * Freshness caveat: returns whatever the most recent ingest produced —
-	 * the same reference as the prior call when no file version bumped, else
-	 * a fresh program reusing unchanged ASTs via the document registry. A
-	 * retained reference goes stale after any `setFile` / `setFiles` /
-	 * `deleteFile`; re-call after mutating. Subject to the session's
-	 * concurrency contract above; invalid after `dispose()`.
-	 *
-	 * Checker work done before `query()` on a fresh program can reorder
-	 * origin-less unions in that query's output (see "Input order" above);
-	 * call `query()` first.
+	 * Call `query` first: checker work can change the order in which it prints some unions (see
+	 * `AnalysisSession`, Input order).
 	 */
 	getProgram(): ts.Program;
-	/**
-	 * Release LS resources and clear the owned set. The session must not be
-	 * used after disposal.
-	 */
+	/** Release the language service and drop every file. Don't use the session afterwards. */
 	dispose(): void;
 }
 
-/**
- * Options for `createAnalysisSession`.
- *
- * `documentRegistry` flows through to the underlying `LanguageService` only.
- * `tsconfig`, `compilerOptions`, and `rootFileNames` drive the LS's
- * construction-time `loadTsconfig` parse — the session's only tsconfig parse.
- * The lazy default `ImportResolver` reuses the LS's merged options via
- * `getCompilerOptions()`, so module resolution and the checker see the same
- * merge semantics — user-supplied `compilerOptions` override parsed tsconfig
- * keys, and only `tsconfig: false` lifts the config file requirement. The
- * parse is a construction-time snapshot: a tsconfig.json edit mid-session is
- * not picked up — create a new session.
- *
- * `rootFileNames` narrows the program to what the session is asked about: a
- * session fed a few files of a large project otherwise pays for every file
- * the tsconfig includes (see `RootFileNames` for what narrowing can cost).
- *
- * `projectRoot` and `virtualFiles` from the LS options shape are excluded —
- * the session derives `projectRoot` from `sourceOptions` and manages
- * svelte2tsx virtuals internally per file.
- */
 export interface AnalysisSessionOptions extends Omit<
 	AnalysisLanguageServiceOptions,
 	'projectRoot' | 'virtualFiles'
 > {
 	/**
-	 * Module source options for path extraction and source filtering.
-	 *
-	 * Must be a fully-constructed `ModuleSourceOptions` — the session re-runs
-	 * `normalizeSourceOptions` (idempotent) but does not apply any defaults.
-	 * Pass through `createSourceOptions(projectRoot, overrides?)` to merge with
-	 * `DEFAULT_SOURCE_OPTIONS`. (The `SourceOptionsOverrides` ergonomic shape —
-	 * exclude-callback form included — exists only on
-	 * `AnalyzeFromFilesOptions.sourceOptions` and the Vite plugin, where the
-	 * defaults merge happens inside `createSourceOptions`.)
+	 * Which files emit a module, and the directory that module paths are relative to. No defaults
+	 * are filled in, so build it with `createSourceOptions`.
 	 */
 	sourceOptions: ModuleSourceOptions;
 	/**
-	 * Session-default custom import resolver used when no per-call override is
-	 * supplied — a bare `ResolveImportFn` or a token-paired `ImportResolver`
-	 * (see `ResolveImport`). A bare function is normalized once at construction,
-	 * so its synthesized identity is stable for the session's lifetime (cache
-	 * reuse works). When omitted, the session lazily constructs the TS+tsconfig
-	 * default on first use.
+	 * Finds the files that imports refer to, for `ModuleJson.dependencies` and for the files that
+	 * the session reads by itself. A `setFile` or `setFiles` call can use another (see
+	 * `SetFileOptions.resolveImport`). The default is TypeScript's module resolution with the
+	 * tsconfig's options (`createDefaultResolver`).
 	 */
 	resolveImport?: ResolveImport;
 	/**
-	 * Own the in-root dependency closure the caller didn't supply as context
-	 * files (default `true`).
+	 * Whether the session reads, from disk, the files that its files import and the caller didn't
+	 * supply, and those that these import in turn. It takes files of a type it can analyze, inside
+	 * `projectRoot`, outside `node_modules` and dot-directories. They become context: they inform
+	 * types and emit no module (see `SetFileOptions.context`).
 	 *
-	 * After each ingest batch, the session reads from disk any file the
-	 * batch's imports resolved to that is under `projectRoot`, isn't owned
-	 * yet, has no `node_modules`/dot-directory segments, and has an analyzer
-	 * type — transitively, until the closure converges. Context files are
-	 * owned but never emit modules, and add no dependency edges. For a file
-	 * that fails `isSource` (outside `sourcePaths` or matching `exclude` —
-	 * e.g. the `src/lib/internal/` convention) what this changes is
-	 * *freshness*: an owned file's edit version-bumps the LS, whereas a
-	 * disk-resolved file is read once and pinned for the session's lifetime.
+	 * It matters most for components. The checker sees a component only once the session holds it,
+	 * and until then types taken from it are `any`. A missing TypeScript or JS file is read from
+	 * disk either way, but one that the session doesn't hold is read once, and later edits don't
+	 * count.
 	 *
-	 * A file that passes `isSource` is ingested as context too when the
-	 * caller didn't supply it — a module left out of package `exports` under
-	 * exports discovery, or the rest of the project when a caller hands over
-	 * one component. That one changes output: the checker reads a Svelte
-	 * file only through its svelte2tsx virtual, so without the ingest every
-	 * type drawn from an unsupplied component (`ComponentProps<typeof
-	 * Sibling>`) is `any`, and the walk passes through unsupplied TS files
-	 * because a component can sit behind one (a barrel).
+	 * The caller still has to report edits to these files. A watcher finds them with `has`, and
+	 * sets them with `context: true`. They stay until they're deleted, even when nothing imports
+	 * them any more. If one fails to load, the diagnostic is in `allIngestDiagnostics()` and not in
+	 * the result of `setFiles`. One that can't be read is skipped without a diagnostic.
 	 *
-	 * Such a file still emits no module. Supplying it through `setFile` /
-	 * `setFiles` later makes it an emitted input, and that call reports it
-	 * changed; a consumer forwarding an edit to a file it doesn't mean as an
-	 * input passes `context: true` to keep it context (see
-	 * `SetFileOptions.context`). A context
-	 * component's `<script module>` exports and the component itself, when
-	 * re-exported from an emitted module, document there as they do for a
-	 * gated `internal/` component, and its transform failure surfaces as
-	 * `transform_failed` through `allIngestDiagnostics()`. Watch-style
-	 * consumers (the Vite plugin) gate their watchers on
-	 * `isSource(file) || session.has(file)`, so context-file edits trigger
-	 * re-analysis and public output tracks internal types live.
+	 * `has` is `false` for a file created on disk later, so forward it anyway, with
+	 * `context: true`. The session can miss it, even when a file that imports it is set again.
 	 *
-	 * Context batches always ingest in lex+resolve mode (their edges exist
-	 * only to walk the closure — context files emit nothing), so a fully
-	 * pre-resolved consumer whose files import in-root paths it didn't supply
-	 * constructs the default resolver after all. Context ingest diagnostics
-	 * surface via `allIngestDiagnostics()`, not the batch return, and
-	 * `setFiles` results stay keyed by the caller's input IDs. Unreadable
-	 * candidates are skipped silently (the LS disk fallback covers them).
-	 *
-	 * Context files are never evicted: once owned they stay owned (and, under
-	 * the Vite plugin, watched) for the session's lifetime, even when no
-	 * importer remains.
-	 *
-	 * A context file created after its importer's last ingest becomes owned on
-	 * the importer's next change only if its specifier re-resolves — with the
-	 * default resolver a cached miss sticks until owned-set membership changes
-	 * (the Vite dev resolver doesn't cache).
-	 *
-	 * Set `false` only when the caller supplies every file the checker needs
-	 * (the internal `analyze()` wrapper does): TS/JS context is covered by the
-	 * LS disk fallback either way, but a gated `.svelte` dependency resolves
-	 * only through the closure's ingest (svelte2tsx runs there — the disk
-	 * fallback serves raw Svelte the checker can't parse), so
-	 * `analyzeFromFiles()` keeps the closure on despite being one-shot.
+	 * Turn it off only when the caller supplies every component that the others import.
+	 * @default true
 	 */
 	contextClosure?: boolean;
-	/** Optional logger for session-level messages. */
+	/** Logger for progress. Most diagnostics are only returned and not logged. */
 	log?: AnalysisLog;
 }
 
 /**
- * Element-wise equality on two readonly string arrays. Used for the
- * pre-resolved-deps cache key: a fresh array with identical contents
- * cache-hits (matches Gro filer's `[...Map.keys()]`-per-call pattern), while
- * any length, element, or order difference cache-misses. Order-sensitive
- * because `unfilteredDeps` ordering reflects the caller's declared graph
- * shape — reordering without a content change is a caller-driven intent
- * signal worth honoring.
+ * Whether two arrays have equal elements in the same order. A caller's `dependencies` are compared
+ * with it, so a new array with the same paths counts as unchanged.
  */
 const arraysShallowEqual = (a: ReadonlyArray<string>, b: ReadonlyArray<string>): boolean => {
 	if (a === b) return true;
@@ -431,62 +266,51 @@ const arraysShallowEqual = (a: ReadonlyArray<string>, b: ReadonlyArray<string>):
 };
 
 /**
- * Shared shape across both ingest modes. `mode` discriminates whether the
- * entry's cache key is resolver-identity-based (`'lex+resolve'`) or
- * dependency-snapshot-based (`'pre-resolved'`).
+ * What both kinds of `OwnedEntry` hold. `mode` says which field, besides `content`, decides whether
+ * a file is unchanged.
  */
 interface OwnedEntryBase {
 	content: string;
 	virtual?: SvelteVirtualFile;
 	/**
-	 * All absolute paths this file depends on (post `isSource` filter, pre
-	 * owned-set filter). Cache strategy A — query-time filter to the current
-	 * owned set covers transient absences correctly. Populated either from
-	 * resolver output (lex+resolve path) or from caller-supplied
-	 * `SourceFileInfo.dependencies` (pre-resolved path).
+	 * The source files that this file imports, whether or not the session holds them. `query` keeps
+	 * those that emit a module, so an edge comes and goes with its target and nothing has to update
+	 * it here.
 	 */
 	unfilteredDeps: Array<string>;
-	/** Ingest-time diagnostics, durable across cache hits. */
+	/**
+	 * Relative to the project root already, so that `allIngestDiagnostics` can return them as they
+	 * are.
+	 */
 	ingestDiagnostics: Array<Diagnostic>;
-	/** svelte2tsx threw during ingest — query synthesizes placeholder ModuleJson. */
+	/** Whether svelte2tsx failed. The file then emits a `partial` module without declarations. */
 	transformFailed?: boolean;
 	/**
-	 * Set when the file has the context role although it passes `isSource`,
-	 * so `query()` can't gate it by path: the entry feeds the checker and
-	 * emits no module. The closure ingests with it, and each caller ingest
-	 * sets or clears it (see `SetFileOptions.context`).
+	 * Whether the file passes `isSource` but shouldn't emit a module (see
+	 * `SetFileOptions.context`). Never set for a file that fails `isSource`, which emits none
+	 * anyway.
 	 */
 	context?: boolean;
 }
 
 interface OwnedEntryLexResolve extends OwnedEntryBase {
 	mode: 'lex+resolve';
-	/** Identity that produced `unfilteredDeps`. Cache key for re-resolve elision. */
+	/** The `identity` of the resolver that gave `unfilteredDeps`. */
 	resolverIdentity: string | symbol;
 	/**
-	 * The lexed specifiers and their resolutions, kept only while at least one
-	 * non-builtin specifier resolved to `null` — a file whose imports all
-	 * resolved can't gain edges from a later ingest, so it stores nothing.
+	 * The file's specifiers and what each resolved to, for `healUnresolvedEdges`. Only set while
+	 * one that isn't a Node builtin is unresolved.
 	 *
-	 * An unresolved specifier is a *deferred* answer, not a final one: the
-	 * target may be ingested later, and this entry is a cache hit until its own
-	 * content changes, so nothing would re-resolve it. `healUnresolvedEdges`
-	 * retries these slots after a batch adds paths and rebuilds
-	 * `unfilteredDeps` from the full array rather than appending to it, so a
-	 * healed entry stores exactly what a fresh ingest would (same dedupe rule,
-	 * same first-occurrence order) and nothing downstream can tell the two
-	 * apart.
+	 * All of them are kept, not only the unresolved ones. That lets `unfilteredDeps` be rebuilt as
+	 * a new ingest would give it, in the same order and without duplicates.
 	 */
 	unresolved?: {
 		specifiers: ReadonlyArray<string>;
 		resolved: Array<string | null>;
 		/**
-		 * The `ingestSeq` these slots were resolved under. The heal skips its
-		 * own call's entries: everything a `setFiles` adds is already in the
-		 * resolution host's overlay during that call's phase 2, so retrying
-		 * them would re-run a resolver over answers that can't have changed —
-		 * observable as duplicate resolver calls, and endless for an import
-		 * that is simply a typo.
+		 * The `ingestSeq` when these were last resolved. They aren't retried within that call,
+		 * since the default resolver sees a call's files from the start. A custom resolver that
+		 * sees only the files the session holds finds them at the next call that adds a file.
 		 */
 		seq: number;
 	};
@@ -495,11 +319,8 @@ interface OwnedEntryLexResolve extends OwnedEntryBase {
 interface OwnedEntryPreResolved extends OwnedEntryBase {
 	mode: 'pre-resolved';
 	/**
-	 * Snapshot of the caller's `SourceFileInfo.dependencies` at storage time.
-	 * Used as the cache key — element-wise (shallow) equality + content
-	 * equality → cache hit; any length or per-element difference invalidates.
-	 * Owning a snapshot rather than the caller's reference means mid-flight
-	 * mutation by the caller doesn't produce false cache hits.
+	 * A copy of the caller's `dependencies`. With the caller's own array, a change made to it in
+	 * place would look like no change.
 	 */
 	preResolvedDepsSnapshot: ReadonlyArray<string>;
 }
@@ -511,61 +332,54 @@ interface PendingIngest {
 	virtual: SvelteVirtualFile | undefined;
 	transformFailed: boolean;
 	ingestDiagnostics: Array<Diagnostic>;
-	/** Specifiers from lex; empty for cache hits, CSS/JSON, transform-failed Svelte, pre-resolved deps. */
+	/**
+	 * Empty for a file that is unchanged, has `dependencies`, has no imports to find (CSS, JSON),
+	 * or failed to transform.
+	 */
 	specifiers: Array<string>;
 	/**
-	 * Resolver identity in effect for this file. `undefined` when the file is
-	 * pre-resolved (no resolver consulted, snapshot drives the cache key) or
-	 * when the entire batch is pre-resolved (resolver never constructed).
+	 * `undefined` when every file of the batch has `dependencies`, so that no resolver was picked,
+	 * or when the file is unchanged.
 	 */
 	resolverIdentity: string | symbol | undefined;
-	/** True when an existing entry matched on content + (identity or pre-resolved snapshot). */
+	/** Whether the file is unchanged. Its role can still differ. */
 	cacheHit: boolean;
 	/**
-	 * Caller-supplied pre-resolved dependencies for this file, when present.
-	 * Phase 3 uses these directly (filtered through `isSource`) instead of the
-	 * resolver output, and stores a snapshot on the entry as
-	 * `preResolvedDepsSnapshot` for the next cache check.
+	 * The caller's `dependencies`, as given: native separators and files that aren't source
+	 * included.
 	 */
 	preResolvedDeps?: ReadonlyArray<string>;
 	/**
-	 * Virtual path of the *previous* successful Svelte transform, captured at
-	 * cache-miss time. Phase 3 evicts it from the LS when the new ingest
-	 * doesn't push a fresh virtual (transform regressed to `transform_failed`),
-	 * so other files importing this `.svelte` don't see stale checker state.
-	 * `undefined` when the file had no prior virtual (cold ingest, or prior
-	 * transform also failed).
+	 * The path of the component's virtual from before this ingest. If the transform fails now,
+	 * phase 3 removes that virtual, or importers would keep the types of the old source.
 	 */
 	previousVirtualPath: string | undefined;
 }
 
 /**
- * Create a persistent analysis session.
+ * Create a session. It starts empty: the caller finds the files, with `discoverSourceFiles` for
+ * example, and sets them.
  *
- * @example Vite plugin integration
+ * The tsconfig is read here and not again, so an edit to it needs a new session.
+ *
+ * @throws Error when `sourceOptions` is invalid or the tsconfig can't be loaded (see
+ *   `loadTsconfig`)
+ *
+ * @example
  * ```ts
- * const session = createAnalysisSession({sourceOptions, resolveImport, log});
- * await session.setFiles(initialFiles);
- * const result = session.query();
- * // on watcher events:
- * await session.setFile({id, content});
- * await session.deleteFile(removedId);
+ * const sourceOptions = createSourceOptions(process.cwd());
+ * const {files} = await discoverSourceFiles({sourceOptions});
+ *
+ * const session = createAnalysisSession({sourceOptions});
+ * await session.setFiles(files);
+ * const {modules} = session.query();
+ *
+ * // when a file changes or goes away
+ * await session.setFile({id: '/abs/path/src/lib/a.ts', content: 'export const a = 1;'});
+ * await session.deleteFile('/abs/path/src/lib/b.ts');
  * const next = session.query();
- * // on shutdown:
- * session.dispose();
- * ```
  *
- * @example One-shot via the public wrapper
- * ```ts
- * // Equivalent to `analyze(...)` — the wrapper goes through a session internally
- * // (and opts out of the context closure, since its callers supply the inputs).
- * const session = createAnalysisSession({sourceOptions, contextClosure: false});
- * try {
- *   await session.setFiles(sourceFiles);
- *   return session.query();
- * } finally {
- *   session.dispose();
- * }
+ * session.dispose();
  * ```
  */
 export const createAnalysisSession = (options: AnalysisSessionOptions): AnalysisSession => {
@@ -583,42 +397,37 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	);
 
 	const owned = new Map<string, OwnedEntry>();
-	// Ancestor directories of the owned set, kept in lockstep at the three
-	// mutation sites (phase-3 `owned.set`, `deleteFile`, `dispose`) — the
-	// default resolver's host answers `directoryExists` from it, see
-	// `createOwnedDirIndex`.
+	/**
+	 * The directories above the owned files, for the resolver's `directoryExists`. Every change to
+	 * `owned` has to be made here too.
+	 */
 	const ownedDirs = createOwnedDirIndex();
 
-	// Bumped whenever the owned set's *membership* changes (a path added or
-	// removed — content changes can't change what exists). Resolvers cache
-	// failed lookups, which the next membership change may falsify, so each
-	// resolver's cache is dropped when it predates the current generation.
-	// Per-resolver rather than a single flag: a per-call override must not
-	// consume the session default's invalidation, or vice versa.
+	/**
+	 * Changes when `owned` gains or loses a path. A resolver last used in an earlier generation has
+	 * its cache dropped first, since a lookup that failed then could succeed now.
+	 */
 	let ownedGeneration = 0;
+	/**
+	 * The `ownedGeneration` each resolver was last used in. It's tracked for each, so that using
+	 * one for a single call doesn't count for the session's own.
+	 */
 	const resolverGenerations = new WeakMap<ImportResolver, number>();
 
-	// Incremented once per `setFiles` (so the context closure's batches share
-	// the caller's number) — stamps deferred resolutions so the heal pass can
-	// tell "resolved before this call" from "resolved during it".
+	/** The number of the current `setFiles` call. The batches of its context closure share it. */
 	let ingestSeq = 0;
 
-	// The in-flight ingest batch, overlaid on `owned` by the resolution host:
-	// dependency resolution (phase 2) runs before the batch commits (phase 3),
-	// and a batch must resolve against itself — first ingest of importer + dep
-	// in one call. Registered/removed per batch in `runBatch`. Batches never
-	// nest (the context closure runs after `runBatch` returns) and overlapping
-	// calls are unsupported (see `AnalysisSession`), so the overlay is only
-	// ever one batch deep.
+	/**
+	 * The files of the batch being ingested, by id. Imports are resolved before the batch is
+	 * stored, and its files have to find each other. Only one batch runs at a time.
+	 */
 	const pendingBatch = new Map<string, string>();
 	const pendingDirs = createOwnedDirIndex();
 
-	// The default resolver must see the same world the checker does: owned
-	// content over disk (the LS host already serves it — see
-	// `typescript-program.ts`). Without this, a file in a directory that
-	// exists nowhere on disk (unsaved buffers, virtual-only layouts) resolves
-	// for types but silently drops its dependency edges. Keys are POSIX like
-	// the owned map; `ts.resolveModuleName` probes forward-slash paths.
+	/**
+	 * Where the default resolver looks up files: in memory first, as the checker does, or an import
+	 * of a file that isn't on disk would have a type and no dependency.
+	 */
 	const resolutionHost: ts.ModuleResolutionHost = {
 		fileExists: (path) => pendingBatch.has(path) || owned.has(path) || ts.sys.fileExists(path),
 		readFile: (path) => pendingBatch.get(path) ?? owned.get(path)?.content ?? ts.sys.readFile(path),
@@ -641,15 +450,10 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	// cache key would need the same `(content, mode-specific key)` discipline
 	// the session already uses, plus the version stamp.
 
-	// Lazy default resolver — only constructed when needed: a `setFiles` batch
-	// has at least one file lacking `dependencies`, the call doesn't supply a
-	// per-call override, and no session-default resolver was configured. Fully
-	// pre-resolved batches skip the construction (see `needsResolver` gating
-	// below), though a context-closure batch can still trigger it, since
-	// context files always lex+resolve. Compiler options come from the LS handle — the session's
-	// one tsconfig parse, at LS construction — so the resolver and the checker
-	// see the same merged config. The TS module-resolution cache is kept on
-	// the resolver so consecutive resolves share state.
+	/**
+	 * The resolver for a session that was given none, created on first use. A session whose files
+	 * all come with `dependencies` may never need it.
+	 */
 	let lazyDefault: ImportResolver | undefined;
 	const getDefaultResolver = (): ImportResolver => {
 		lazyDefault ??= createDefaultResolver(
@@ -660,9 +464,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		return lazyDefault;
 	};
 
-	// Normalize the session default once at construction. A bare function gets a
-	// single synthesized identity here, stable for the session's lifetime — so
-	// repeated ingests of byte-identical content cache-hit on identity.
+	// wrapped once, so that a plain function keeps its `identity` for the session's lifetime
 	const sessionDefaultResolver = normalizeResolveImport(options.resolveImport);
 
 	const pickResolver = (override?: ImportResolver): ImportResolver => {
@@ -671,10 +473,12 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		return getDefaultResolver();
 	};
 
-	// Phase 1: sync per-file transform/lex
-	// `resolver` is `null` when the entire batch is pre-resolved — phase 1
-	// needs no resolver identity in that case, and skipping `pickResolver`
-	// avoids constructing the lazy default for fully pre-resolved consumers.
+	/**
+	 * Phase 1, for one file: compare it with what is held, and if it changed, transform it when
+	 * it's a component and find its imports. Nothing is stored yet.
+	 *
+	 * @param resolver - `null` when every file of the batch has `dependencies`
+	 */
 	const phase1 = (file: SourceFileInfo, resolver: ImportResolver | null): PendingIngest => {
 		const existing = owned.get(file.id);
 
@@ -691,7 +495,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		//                  cleanly across persistent-session calls)
 		//   lex+resolve  → match content + same resolver identity AND prior
 		//                  entry was lex+resolve mode (mode flip invalidates)
-		// All-or-nothing per the spec (no half-runs).
+		// All or nothing: a hit reuses the transform, the imports, and the diagnostics together.
 		const cacheHit =
 			existing !== undefined &&
 			existing.content === file.content &&
@@ -778,11 +582,10 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		};
 	};
 
-	// Project resolver output to stored edges: drop unresolved slots and
-	// non-source targets, dedupe in first-occurrence order — multiple
-	// statements importing the same module are one edge. Shared by phase 3 and
-	// `healUnresolvedEdges` so a healed entry's edges are byte-identical to a
-	// fresh ingest's.
+	/**
+	 * The dependencies to store for a file's resolved imports: source files only, each once, in the
+	 * order they're imported. Phase 3 and `healUnresolvedEdges` have to agree on this.
+	 */
 	const depsFromResolved = (resolved: ReadonlyArray<string | null>): Array<string> => {
 		const depSet = new Set<string>();
 		for (const r of resolved) {
@@ -793,16 +596,16 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		return [...depSet];
 	};
 
-	// Whether any resolution is *deferred* rather than settled: a specifier
-	// that resolved to `null` and isn't a Node builtin (builtins are never
-	// resolved by design — their slot stays `null` forever, so treating them
-	// as retryable would flag every file importing `node:fs`).
+	/**
+	 * Whether an import is unresolved and worth trying again. A Node builtin isn't: it's never
+	 * resolved.
+	 */
 	const hasDeferredResolution = (
 		specifiers: ReadonlyArray<string>,
 		resolved: ReadonlyArray<string | null>
 	): boolean => specifiers.some((s, i) => resolved[i] === null && !isNodeBuiltin(s));
 
-	// Phase 3: serial per-file LS push + entry write
+	/** Phase 3, for one file: store it and hand it to the language service. */
 	const phase3 = (
 		pending: PendingIngest,
 		resolved: ReadonlyArray<string | null>,
@@ -818,9 +621,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 				existing.context = context || undefined;
 				return { changed: true, diagnostics: [...pending.ingestDiagnostics] };
 			}
-			// Cached SetFileResult: same diagnostics array reference, changed: false.
-			// `[...]` clone keeps the caller from mutating the entry's stored array.
-			// Cached entry's diagnostics were normalized at the time the entry was stored.
+			// Unchanged. The copy keeps the caller from changing the entry's own array.
 			return { changed: false, diagnostics: [...pending.ingestDiagnostics] };
 		}
 
@@ -890,7 +691,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		owned.set(pending.file.id, entry);
 
 		// LS push — virtual path for successful Svelte transforms, real path
-		// for TS/JS. CSS/JSON aren't TypeScript-resolvable; skip the push.
+		// for TS/JS. Any other type is skipped, and the checker reads it from disk.
 		// Transform-failed Svelte: no virtual; skip.
 		const analyzer = sourceOptions.getAnalyzerType(pending.file.id);
 		if (pending.virtual) {
@@ -907,11 +708,12 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		return { changed: true, diagnostics: [...pending.ingestDiagnostics] };
 	};
 
-	// Batch ingest core: orchestrate three phases. `rawDeps` carries the
-	// batch's posixified resolved import targets before any `isSource`
-	// filtering — the context-closure seed; never stored on entries.
-	// `asContext` gives the batch's files the context role (see
-	// `SetFileOptions.context`); closure batches always have it.
+	/**
+	 * Ingest a batch in three phases, without the passes that `setFiles` adds after it.
+	 *
+	 * @returns `rawDeps`, the resolved imports of the files that changed, before any filtering,
+	 * from which the context closure starts
+	 */
 	const runBatch = async (
 		files: ReadonlyArray<SourceFileInfo>,
 		opts: SetFileOptions | undefined,
@@ -1108,29 +910,22 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		? sourceOptions.projectRoot
 		: `${sourceOptions.projectRoot}/`;
 
-	// A raw dependency target qualifies as a context candidate when it is
-	// in-root, not already owned, carries no `node_modules`/dot-directory
-	// segments (package deps and build caches are not project context), and
-	// has an analyzer type (binary assets a custom resolver resolves are not
-	// ingestable). Passing `isSource` doesn't disqualify it: a Svelte file
-	// reaches the checker only through an ingested virtual, and one can sit
-	// behind any number of TS files the caller didn't supply (a barrel), so
-	// the walk has to go through those too. Emitted modules still come only
-	// from the caller or discovery — under exports discovery an undiscovered
-	// source file must not sneak into the emitted set — which phase 3 keeps
-	// by marking such an entry `context`.
+	/**
+	 * Whether an import's target is a file to read as context (see
+	 * `AnalysisSessionOptions.contextClosure`). One that passes `isSource` counts too, TypeScript
+	 * files included, since a component can be behind any number of them.
+	 */
 	const isContextCandidate = (dep: string): boolean =>
 		!owned.has(dep) &&
 		dep.startsWith(rootPrefix) &&
 		!hasBaselineExcludedSegment(dep.slice(rootPrefix.length)) &&
 		sourceOptions.getAnalyzerType(dep) !== null;
 
-	// Walk the candidate set to a fixpoint: read each candidate from disk,
-	// ingest it through the normal batch pipeline (owned, LS-pushed,
-	// version-tracked — but gated from output by `query()`), and recurse on
-	// the new batch's raw deps. Terminates because each round only processes
-	// never-attempted paths. Unreadable candidates are skipped silently — the
-	// LS disk fallback (or a genuinely broken import) covers them.
+	/**
+	 * Read the context files that `seedDeps` lead to, a level of imports at a time, until there are
+	 * no new ones. A file that can't be read is skipped, and is tried again when a file that
+	 * imports it changes.
+	 */
 	const ingestContextClosure = async (
 		seedDeps: ReadonlySet<string>,
 		opts: SetFileOptions | undefined
@@ -1153,41 +948,19 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		}
 	};
 
-	// Retry the deferred resolutions of *owned* entries after a batch adds
-	// paths (see `OwnedEntryLexResolve.unresolved`).
-	//
-	// The entry cache is keyed on content, so an importer that resolved a
-	// specifier to nothing before its target existed is a cache hit forever
-	// after: without this pass its edge would only appear when the importer's
-	// own content next changed, which is the wrong trigger — the file that
-	// changed is the dep. The build-tool flow is exactly this shape (a watcher
-	// hands over the created file alone), so leaving it to the next edit means
-	// the graph is quietly wrong in between.
-	//
-	// Scoped tightly: only entries carrying deferred slots, only slots resolved
-	// before this call (see `unresolved.seq`), only their `null` slots, and
-	// only when the entry's resolver is the one in effect now (a different
-	// resolver is a different answer, not a stale one). No re-lex, no
-	// re-transform, and edges rebuild from the full array rather than being
-	// appended to, so the entry matches a fresh ingest byte for byte. Deletion
-	// needs no counterpart — a resolved target that goes away is filtered out
-	// at query time by the owned-set projection.
-	//
-	// The resolver's own cache needs no clearing here even though phase 3 just
-	// moved the generation: everything this call commits was already visible to
-	// its phase 2 through the pending overlay, so the cache cannot be holding a
-	// false negative for it. Only a *previous* call's answers are stale, and
-	// `runBatch` cleared those at the top.
-	//
-	// A settled slot also retires the `resolver_failed` its ingest emitted, if
-	// any — the claim was true then and isn't now. Gaps, each corrected only on
-	// the importer's next content change: a resolver that throws *here* leaves
-	// the slot deferred with its original diagnostic standing; a newly resolved
-	// edge to an in-root file the session doesn't own doesn't seed a
-	// context-closure round;
-	// and an owned file *shadowing* a target that already resolved from disk
-	// (`dep.ts` displacing `dep.js`) is outside this pass entirely, since the
-	// entry has no deferred slot to retry.
+	/**
+	 * Resolve again what earlier calls couldn't, after a call that added files. The importer itself
+	 * hasn't changed, so setting it again would do nothing, and a watcher reports only the file
+	 * that was added.
+	 *
+	 * Only unresolved imports are tried, and only for files last resolved by a resolver with the
+	 * same `identity`. When one resolves, its `resolver_failed` diagnostic is dropped. If the
+	 * resolver throws here, the import stays unresolved for the next call that adds a file.
+	 *
+	 * Two cases are left until the importer itself changes. A file that is found this way isn't
+	 * read as context if the session doesn't hold it. And an import that resolved to a file on disk
+	 * isn't tried again when a new file would now come first (`dep.ts` before `dep.js`).
+	 */
 	const healUnresolvedEdges = async (opts: SetFileOptions | undefined): Promise<void> => {
 		// A scan of the owned set rather than a side index of deferred entries:
 		// it can't desync, and it only runs on a batch that added paths.
@@ -1282,10 +1055,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		return batch.perFile.get(toPosixPath(file.id))!;
 	};
 
-	// `deleteFile` returns `Promise<void>` for symmetry with `setFile`/`setFiles`
-	// (the spec calls this "async-by-convention"). The body is purely sync —
-	// `ls.deleteFile` and `Map.delete` are sync — so we wrap the return rather
-	// than declaring `async` (which would trip eslint's require-await).
+	// synchronous, but returns a promise like `setFile`
 	const deleteFile = (id: string): Promise<void> => {
 		const posixId = toPosixPath(id);
 		const entry = owned.get(posixId);

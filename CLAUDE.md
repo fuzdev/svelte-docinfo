@@ -380,7 +380,8 @@ expose every module's full API.
   package, an out-of-root file, or a `.d.ts` outside the source root — a separate axis
   from gating.
 - **`SourceFileInfo`** — `{id, content, dependencies?}`, from disk, memory, or a build
-  pipeline. Owned content is served to the checker before the disk fallback; `query()`
+  pipeline. Owned content is served to the checker before the disk fallback (not a `.d.ts`'s or
+  `.json`'s, which it reads from disk); `query()`
   gates emission through `isSource` (under `sourcePaths`, not matching `exclude`).
 - **Reverse edges** — `dependents` come from `computeDependents` over the emitted set's
   forward edges, never from the caller.
@@ -518,8 +519,10 @@ plugin, a future LSP); `analyze()`/`analyzeFromFiles()` wrap single-use sessions
 
 - **Caching** — owned entries hold content, the svelte2tsx virtual, dependency edges, and
   ingest diagnostics. An ingest compares content plus a mode-specific dependency key: a hit
-  is a no-op, a miss re-ingests and version-bumps the LS. Ingest is additive (`deleteFile`
-  removes). `getProgram()` is reference-stable until a version bumps.
+  does nothing but update the file's role, and a miss ingests the file again. The LS version
+  moves only when the content or script kind the checker sees changed. Ingest is additive
+  (`deleteFile` removes). `getProgram()` returns the same object until a file the checker
+  sees is added, changed, or deleted.
 - **Dependency resolution** — by default `lexImports` finds specifiers (type-only
   included), resolved in parallel. Pre-resolved `SourceFileInfo.dependencies` (e.g. a
   build tool's module graph) skip both steps, trusted unchecked. Resolver cache identity

@@ -1,35 +1,13 @@
 /**
- * Pure two-phase analysis orchestrator.
+ * The analysis of a set of files over a program that the caller has built, and the result's schema.
  *
- * Separate from `analyze.ts` so `session.ts` (which needs the orchestrator)
- * and `analyze.ts` (which needs the session) both import downward into this
- * module without a cycle.
+ * `analyzeCore` is what a session runs, and most callers use a session. A caller that builds
+ * modules itself, with `analyzeModule` and `analyzeSvelteModule`, runs
+ * `normalizeModulePathsInTypes` and `finalizeDiagnostics` on them, or absolute paths stay in the
+ * output.
  *
- * Public surface:
- *
- * - `analyzeCore` — runs phase 1 module dispatch + phase 2 re-export merge,
- *   returns `AnalyzeResultJson`. Caller supplies pre-prepared inputs (program,
- *   svelte virtuals, transform-failed IDs).
- * - `analyzeModule` — the per-module dispatcher for non-Svelte files (TS / CSS /
- *   JSON; Svelte needs `analyzeSvelteModule`). `@internal`; exposed for tests
- *   and power users via the subpath.
- * - `AnalyzeResultJson` / `parseAnalyzeResult` / `AnalyzeResultJsonWire` /
- *   `OnDuplicates` — the envelope schema, its parse helper, and shared types,
- *   surfaced through the main barrel directly from this module.
- * - `finalizeDiagnostics` — the diagnostic boundary passes (virtual position
- *   remap, then path normalization) in their required order; the one call for
- *   callers assembling modules themselves.
- * - `normalizeDiagnosticPaths` — boundary helper for build-tool integrations
- *   that bypass the session and collect their own diagnostics.
- * - `normalizeModulePathsInTypes` — output pass rewriting the absolute module
- *   paths the checker embeds in printed type text. Runs inside `analyzeCore`;
- *   exposed for the same reason as `normalizeDiagnosticPaths`, so a caller
- *   assembling modules itself through `analyzeModule` can meet the same
- *   output contract.
- *
- * The barrel-surfaced schemas and types are stable API.
- * Everything else is subpath-only; `analyzeCore` and `analyzeModule` are
- * `@internal`.
+ * It's apart from `analyze.ts` because `session.ts` imports it, and `analyze.ts` imports
+ * `session.ts`.
  *
  * @module
  */
@@ -78,22 +56,15 @@ import {
 // Duplicate handling
 
 /**
- * Opt-in check that declaration names are unique across modules.
+ * Opt-in check that declaration names are unique across modules, for a package that exports
+ * everything from one flat namespace. Left out, nothing is checked, since in most packages two
+ * modules can export the same name.
  *
- * For packages that keep a flat export namespace, where every exported name
- * is unique across the whole package. Most packages don't, and two modules
- * exporting the same name is ordinary, so the check is off by default:
- * omitted, duplicate detection doesn't run and nothing is reported.
+ * - `'diagnostic'`: a `duplicate_declaration` diagnostic for each name
+ * - `'warn'`: the diagnostics, and a warning that lists them, to `console` when there is no logger
+ * - `'throw'`: an `Error` that lists them, and no result
  *
- * Every mode emits a `duplicate_declaration` diagnostic per colliding name:
- *
- * - `'diagnostic'` — the diagnostics only
- * - `'warn'` — also log the collisions to `log.warn` and continue
- * - `'throw'` — also throw an `Error` listing every duplicate
- *
- * The throw fires before the result is returned, so `'throw'` callers never
- * reach the diagnostics array. For custom handling, use `'diagnostic'` and
- * read the records with `byKind(diagnostics, 'duplicate_declaration')`.
+ * A declaration marked `@nodocs` doesn't count.
  */
 export type OnDuplicates = 'diagnostic' | 'warn' | 'throw';
 
@@ -119,16 +90,11 @@ const formatDuplicates = (duplicates: Map<string, Array<DuplicateDeclaration>>):
 };
 
 /**
- * Emit one `duplicate_declaration` per colliding name.
+ * Add a `duplicate_declaration` for each name. Its `file` is the absolute path, which
+ * `finalizeDiagnostics` makes relative to the project root. Its `modules` and message have module
+ * paths, which are relative to the source root.
  *
- * The record carries both path bases on purpose: `file` names a file
- * (project-root-relative, like every diagnostic) while `modules` and the
- * message name modules (`ModuleJson.path`, relative to `sourceRoot`).
- *
- * @param sourceIdsByModulePath - `ModuleJson.path` → absolute source id, since
- *   `DuplicateDeclaration` carries only the module path. Covers every module
- *   `duplicates` can name by construction — `findDuplicates` reports paths of
- *   the modules handed to it — so the lookup's fallback never fires.
+ * @param sourceIdsByModulePath - the absolute file path of each module, by `ModuleJson.path`
  */
 const emitDuplicateDiagnostics = (
 	diagnostics: Array<Diagnostic>,
@@ -168,7 +134,13 @@ const dispatchOnDuplicates = (
 // passed where the envelope belongs fails rather than parsing as an empty
 // result
 const AnalyzeResultJsonEntries = {
+	/** The analyzed modules, sorted by `path`. */
 	modules: s.with_default_fn(s.array(ModuleJson), () => []),
+	/**
+	 * What went wrong or looks wrong. From `AnalysisSession.query()` this is only what the analysis
+	 * found, and `AnalysisSession.allIngestDiagnostics()` has what loading the files found.
+	 * `analyze` and `analyzeFromFiles` return both.
+	 */
 	diagnostics: s.with_default_fn(s.array(Diagnostic), () => [])
 };
 /** @nodocs */
@@ -179,29 +151,10 @@ export interface AnalyzeResultJsonSchema extends s.Schema<
 	typeof AnalyzeResultJsonEntries
 > {}
 /**
- * Result of `analyze`, `analyzeFromFiles`, and `AnalysisSession.query`.
+ * The result of an analysis.
  *
- * Modules sorted alphabetically by `path`. Diagnostics are query-time
- * (analysis-pass) diagnostics only when produced by `session.query`; one-shot
- * wrappers concatenate ingest + query diagnostics into this same array.
- *
- * ## Schema-validated round-trip
- *
- * The envelope is a fuz_schema schema (`AnalyzeResultJson`) — both fields default
- * to `[]`, so `JSON.stringify(result, compactReplacer)` strips empty arrays on
- * the wire and `parseAnalyzeResult(JSON.parse(json))` restores them.
- * Consumers programmatically ingesting analysis JSON should parse through
- * `parseAnalyzeResult` to get defaults restored; raw-JSON consumers (e.g., `jq`) treat
- * missing keys as null-equivalent (`jq '.diagnostics | length'` returns `0`
- * on `{}`) and don't need the parse step.
- *
- * Construction sites (one-shot wrappers, `session.query`) hand back hand-built
- * objects without re-parsing — the inner `modules` and `diagnostics` arrays
- * are already schema-validated upstream, and the envelope
- * schema is the type contract, not a validation gate.
- *
- * See `AnalyzeResultJsonWire` for the serialized input-side shape published on
- * `virtual:svelte-docinfo`.
+ * As JSON it's usually written with `compactReplacer`, which leaves out empty arrays and `false`.
+ * Read it back with `parseAnalyzeResult`, which restores them.
  */
 export const AnalyzeResultJson: AnalyzeResultJsonSchema = s.object(AnalyzeResultJsonEntries);
 export interface AnalyzeResultJson extends s.SchemaObjectOutput<typeof AnalyzeResultJsonEntries> {}
@@ -211,30 +164,16 @@ export interface AnalyzeResultJsonInput extends s.SchemaObjectInput<
 > {}
 
 /**
- * Validate an analysis result, restoring the defaults the wire form omits.
+ * Validate an analysis result, such as the CLI's JSON or the data of `virtual:svelte-docinfo`, and
+ * restore the defaults that `compactReplacer` leaves out.
  *
- * The stable way to consume serialized output (the CLI's JSON, a file written
- * with `compactReplacer`, `virtual:svelte-docinfo`'s data), independent of the
- * schema library behind `AnalyzeResultJson`: empty arrays and `false`
- * booleans that `compactReplacer` stripped come back, and anything that
- * doesn't match the schema throws.
+ * An object that needed no default isn't copied, so the result can be `value` itself or share
+ * objects with it. Mutating one then mutates the other.
  *
- * The result is not a fresh copy: an object that needed no default is the
- * one in `value`, so the result can be `value` itself or share objects with
- * it, and mutating one then mutates the other.
- *
- * @param value - an analysis result, typically from `JSON.parse`
- * @returns the validated result with every default present
- * @throws Error when `value` doesn't match the schema; the message lists the
- *   reported issues, one per line, as `path: message`
- *   (`modules.0.declarations.1.kind: expected …, received "funtion"`), the value that
- *   failed in place of its type when it's a string, number, or boolean (an unknown key's
- *   never), the dot path omitted for an issue at the root, and ends with a line saying there
- *   may be more when it holds a hundred. The class is the schema library's (fuz_schema's
- *   `SchemaError`, the structured list on `issues`), so catch it as a plain `Error` unless
- *   you depend on fuz_schema
- * @throws RangeError when `value` nests deeper than the call stack allows, as a
- *   `TypeJson` tree thousands of levels deep does
+ * @param value - a parsed result, not its JSON text
+ * @throws Error when `value` doesn't match the schema, its message a `path: message` line for each
+ *   issue, up to a hundred. The class is fuz_schema's `SchemaError`, which has them on `issues`
+ * @throws RangeError when `value` nests deeper than the call stack allows
  *
  * @example
  * ```ts
@@ -245,26 +184,12 @@ export const parseAnalyzeResult = (value: unknown): AnalyzeResultJson =>
 	parseWithSummary(AnalyzeResultJson, value);
 
 /**
- * Serialized wire shape of an analysis result, as published by the Vite plugin
- * on `virtual:svelte-docinfo` — the input-side counterpart to
- * `AnalyzeResultJson` (the validated output of `parseAnalyzeResult`).
+ * The data of the Vite plugin's `virtual:svelte-docinfo`. `parseAnalyzeResult` turns it into an
+ * `AnalyzeResultJson`.
  *
- * The two fields are deliberately asymmetric:
- *
- * - `modules` is `ModuleJsonInput` (the `s.InferInput` of `ModuleJson`)
- *   because the plugin runs it through `compactReplacer`, which strips
- *   defaulted empty arrays and `false` booleans. Default-bearing fields
- *   therefore arrive `undefined`.
- * - `diagnostics` is the output `Diagnostic` — the plugin serializes it
- *   without the replacer, and `Diagnostic` has no defaults to strip, so the
- *   array is always present and the shape matches runtime exactly.
- *
- * Consumers restore defaults with `parseAnalyzeResult`.
- *
- * Note this describes the Vite virtual module specifically. The CLI runs the
- * whole envelope through `compactReplacer`, so its JSON may additionally omit
- * an empty `diagnostics` array — CLI consumers should parse through
- * `parseAnalyzeResult` rather than assume this shape.
+ * The plugin writes `modules` with `compactReplacer`, so fields that have a default can be missing.
+ * `diagnostics` is always complete. That isn't so in the CLI's JSON, which leaves out an empty
+ * `diagnostics` or `modules`.
  */
 export interface AnalyzeResultJsonWire {
 	modules: Array<ModuleJsonInput>;
@@ -316,32 +241,25 @@ const toModuleJson = (raw: ModuleAnalysis): ModuleJson => {
 // Module dispatch
 
 /**
- * Analyze a single non-Svelte source file and extract module metadata — the
- * per-module dispatcher behind `analyzeCore`.
+ * Analyze one TypeScript, JS, CSS, or JSON file. For a component, use `analyzeSvelteModule`. A CSS
+ * or JSON file gives a module without declarations.
  *
- * Dispatches on file type:
- * - TypeScript/JS → `analyzeTypescriptModule`
- * - CSS/JSON → minimal module (no declarations, dependency tracking only)
- * - Svelte → `module_skipped: requires_program` (callers using session API
- *   should not reach this path; the session pre-handles Svelte)
+ * The result isn't finished as `analyzeCore`'s is. `alsoExportedFrom` is empty until
+ * `mergeReExports` runs over all modules, and absolute paths stay in types and diagnostics until
+ * `normalizeModulePathsInTypes` and `finalizeDiagnostics` run.
  *
- * Returns `undefined` when the file is skipped (see `findModuleSkip`); the
- * diagnostic is added to `diagnostics` so the caller can keep iterating.
+ * @param aliasRegistry - from `buildAliasRegistry` over all the modules. Without it, fewer
+ *   `typeInfo` trees name an alias, and `alias_lost` is never reported
+ * @param isEmittedFile - defaults to `isSource`, which is wrong for a source file that you leave
+ *   out: links to it lead nowhere
+ * @param fileExists - defaults to the disk
  *
- * `alsoExportedFrom` on returned declarations is always empty from this path —
- * cross-module re-export resolution requires all modules (`mergeReExports`
- * consumes the returned module's `reExports` in phase 2).
+ * @returns `undefined` when the file can't be analyzed, with a `module_skipped` diagnostic. It
+ *   isn't in the program, or its type isn't one of those above
  *
- * `aliasRegistry` is optional at this boundary: direct callers assembling
- * modules themselves get written-name recovery only, while `analyzeCore`
- * passes the registry its pre-pass built (see `buildAliasRegistry`).
- * `isEmittedFile` likewise: `analyzeCore` answers from its emitted set, and a
- * direct caller falls back to `isSource` (see `IsEmittedFile`). `fileExists`
- * too: `analyzeCore` sees its inputs' in-memory content, and a direct caller
- * falls back to the disk (see `SvelteFileStatus`).
+ * @mutates diagnostics - adds the file's problems
  *
- * @internal Importable from `svelte-docinfo/analyze-core.js` for tests and
- * power users; not stable API.
+ * @internal Not a stable API.
  */
 export const analyzeModule = (
 	sourceFile: SourceFileInfo & { dependents?: ReadonlyArray<string> },
@@ -408,10 +326,7 @@ export const analyzeModule = (
 	return toModuleJson(raw);
 };
 
-/**
- * `sourceFiles` less the `removed` ids, with the remaining files' dependency
- * edges to them dropped.
- */
+/** `sourceFiles` without the `removed` ids, in the list and in the dependencies of the rest. */
 const withoutModules = (
 	sourceFiles: ReadonlyArray<SourceFileInfo & { dependents?: ReadonlyArray<string> }>,
 	removed: ReadonlySet<string>
@@ -424,12 +339,10 @@ const withoutModules = (
 };
 
 /**
- * The `module_skipped` diagnostic the module dispatch gives a file, or
- * `undefined` when it analyzes: a Svelte file without its virtual (only the
- * session API transforms one), a TS/JS file or a Svelte virtual the program
- * lacks, or a file with no analyzer. `analyzeCore` asks before analyzing
- * anything, so a skipped file leaves the emitted set before any module can
- * link to it; `analyzeModule` asks for its direct callers.
+ * The `module_skipped` diagnostic of a file that can't be analyzed, or `undefined`. `analyzeCore`
+ * asks this of every file before it analyzes any, so that no module links to a skipped one.
+ *
+ * @param virtualFile - a component's virtual. Without one, a component is skipped
  */
 const findModuleSkip = (
 	sourceFile: SourceFileInfo,
@@ -476,46 +389,38 @@ const findModuleSkip = (
 
 // Core two-phase loop
 
-/**
- * Inputs to `analyzeCore`. The caller (one-shot wrapper or session.query)
- * is responsible for normalizing `sourceOptions`, obtaining the program,
- * and pre-transforming Svelte files into `svelteVirtualFiles`.
- *
- * `transformFailedIds` carries the IDs of `.svelte` files whose svelte2tsx
- * transform threw at ingest. The dispatch synthesizes a placeholder
- * `ModuleJson` (`partial: true`, empty declarations) for each so consumers
- * see the file's existence in `modules` even though analysis couldn't run.
- * Identifying these via a sibling Set keeps `svelteVirtualFiles` a clean
- * "files we can analyze" map; the failure side-channel doesn't pollute it.
- */
 export interface AnalyzeCoreInputs {
+	/**
+	 * The files to analyze. Each emits a module unless it's skipped (`module_skipped`), since
+	 * `isSource` isn't checked here. `ModuleJson.dependents` is empty unless `computeDependents`
+	 * ran on these first.
+	 */
 	sourceFiles: ReadonlyArray<SourceFileInfo>;
+	/** Normalized, as `createSourceOptions` returns them. */
 	sourceOptions: ModuleSourceOptions;
+	/**
+	 * Holds the TypeScript and JS files and the components' virtuals. A file that it lacks is
+	 * skipped with a `module_skipped` diagnostic.
+	 */
 	program: ts.Program;
+	/** The virtual of each component that was transformed, by the component's id. */
 	svelteVirtualFiles: ReadonlyMap<string, SvelteVirtualFile>;
-	/** Svelte file IDs whose svelte2tsx transform failed at ingest. */
+	/**
+	 * The ids of the components that svelte2tsx couldn't transform. Each gives a module with
+	 * `partial: true` and no declarations.
+	 */
 	transformFailedIds?: ReadonlySet<string>;
 	/**
-	 * Svelte files that are owned but emit no module — gated ones (the
-	 * `internal/` convention) and source-scope components ingested only as
-	 * checker context — whose virtuals are in `svelteVirtualFiles`. Analyzed only
-	 * when an emitted component alias references them, as canonical-fill
-	 * context for `resolveComponentAliases` — their modules never emit and
-	 * their analysis diagnostics are dropped (`partial` on the canonical
-	 * propagates to the filled alias instead).
-	 *
-	 * Resolution requires the component's virtual to exist — via the context
-	 * closure (`analyzeFromFiles` included) or by passing the file as `analyze()`
-	 * input. Without it a gated component re-export documents as a `partial`
-	 * component with nothing filled.
+	 * Components that emit no module, each with its virtual in `svelteVirtualFiles`. They're
+	 * analyzed only when an emitted module re-exports one, to fill in the re-export, and their
+	 * diagnostics are dropped. A re-export of a component that has no virtual is `partial` and has
+	 * no props.
 	 */
 	contextSvelteFiles?: ReadonlyArray<SourceFileInfo>;
 	/**
-	 * Whether a path exists — owned in-memory content or disk. It tells a
-	 * `.svelte` file with no svelte2tsx virtual from a mistyped specifier (see
-	 * `SvelteFileStatus`). Defaults to the files handed in plus the disk; a
-	 * session passes its whole owned set, which also holds files that emit
-	 * nothing and aren't offered as context.
+	 * Whether an absolute path exists, in memory or on disk. It tells a component that has no
+	 * virtual from a mistyped import.
+	 * @default the files given here, and the disk
 	 */
 	fileExists?: FileExists;
 	onDuplicates?: OnDuplicates;
@@ -523,11 +428,9 @@ export interface AnalyzeCoreInputs {
 }
 
 /**
- * Analyze the gated Svelte canonicals referenced by an emitted component
- * alias, as `resolveComponentAliases` fill context only (see
- * `AnalyzeCoreInputs.contextSvelteFiles`). Unreferenced files are skipped
- * entirely; analysis diagnostics are dropped — the canonical's `partial`
- * flag propagates through the fill, which is the emitted signal.
+ * Analyze the components that emit no module and that an emitted one re-exports, for
+ * `resolveComponentAliases`. Their diagnostics are dropped. A `partial` component makes its
+ * re-export `partial` too, which is the sign in the output.
  */
 const analyzeContextComponents = (
 	contextSvelteFiles: ReadonlyArray<SourceFileInfo>,
@@ -570,23 +473,15 @@ const analyzeContextComponents = (
 };
 
 /**
- * Run the two-phase analysis loop on pre-prepared inputs. The orchestrator
- * behind `session.query`, and so behind the one-shot wrappers, which query a
- * single-use session.
+ * Analyze files over a program that holds them. `AnalysisSession.query()` prepares the inputs and
+ * calls this.
  *
- * Runs the alias-registry pre-pass (`buildAliasRegistry`) over the emitted
- * set, then phase 1: per-file dispatch (TS / Svelte / CSS / JSON /
- * placeholder for transform-failed Svelte), plus gated Svelte canonicals
- * analyzed as fill context. Phase 2: re-export merge, component-alias fill,
- * sort, duplicate detection, and module-path normalization in printed types
- * (`normalizeModulePathsInTypes`), then `finalizeDiagnostics`.
+ * First it analyzes each file into a module, then it connects them: re-exports, components that are
+ * re-exported, sorting, and the check for duplicates.
  *
- * Dependents are read from `sourceFile.dependents` via `extractDependencies`;
- * `analyzeCore` does not compute them. `session.query` runs
- * `computeDependents` on the emitted set before invoking this.
+ * @throws Error for a duplicate name under `onDuplicates: 'throw'`
  *
- * @internal Importable from `svelte-docinfo/analyze-core.js` for tests and
- * power users; not stable API.
+ * @internal Not a stable API.
  */
 export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 	const {
@@ -783,21 +678,18 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 };
 
 /**
- * Run the diagnostic boundary passes in their required order: virtual
- * position remap first (`remapVirtualDiagnosticPositions`), then path
- * normalization (`normalizeDiagnosticPaths` — it strips the virtual suffix
- * the remap matches `file` against, so the reverse order silently keeps
- * virtual positions). The one call for callers assembling modules themselves
- * through `analyzeModule` / `analyzeSvelteModule`; using it makes the
- * ordering unrepresentable instead of a contract to remember. Omit
- * `virtualFiles` when no Svelte virtuals are in play.
+ * Make diagnostics ready for output: positions in a component's generated code become positions in
+ * its source, paths become relative to the project root, and repeats are removed. Something
+ * analyzed twice, such as a class through an alias of it, reports the same problem twice.
  *
- * Last, identical diagnostics collapse to the first: a symbol analyzed more
- * than once (a renamed re-export's alias re-analyzes its canonical, a type
- * alias over a class reads its members) re-reports the same warning at the
- * same position.
+ * A session does this already. It's for a caller that uses `analyzeModule` or
+ * `analyzeSvelteModule`.
  *
- * @mutates diagnostics - rewrites positions, `file`, and `message`, and removes duplicates
+ * @param options.projectRoot - absolute path, with forward slashes
+ * @param options.virtualFiles - the components' virtuals. Without them, positions stay those of the
+ *   generated code
+ *
+ * @mutates diagnostics - rewrites positions, `file`, and `message`, and removes repeats
  */
 export const finalizeDiagnostics = (
 	diagnostics: Array<Diagnostic>,
@@ -820,32 +712,19 @@ export const finalizeDiagnostics = (
 };
 
 /**
- * Normalize the paths a `Diagnostic` carries to project-root-relative form,
- * in place.
+ * Make the paths in diagnostics relative to the project root, for a caller that collects
+ * diagnostics of its own. A `file` outside the root becomes a `../` path. In `message`, only paths
+ * inside the root are changed.
  *
- * Producers inside the analysis pipeline can write absolute paths or virtual
- * paths (svelte2tsx output like `Foo.svelte.__svelte2tsx__.ts`). This pass
- * collapses both to the public contract: a path relative to `projectRoot`
- * with no leading slash and no `./` prefix. A file outside the root gets the
- * `../` form, matching module paths in printed type text — so the documented
- * "rejoin with `projectRoot` to get an absolute path" holds for it too.
+ * Give it absolute paths. A `file` that is already relative stays as it is, whatever it's relative
+ * to.
  *
- * `message` gets the same treatment as `file`, by textual substitution. A
- * message is free-form, and not every path in one comes from a field this
- * pass can see — a wrapped error message can embed the file name itself. Scrubbing here means the contract holds for
- * the whole record rather than one field, so a producer can't reintroduce an
- * absolute path through prose.
+ * With components among the files, use `finalizeDiagnostics`. This removes the suffix that
+ * positions are mapped back by.
  *
- * Exposed for build-tool integrations that bypass the session and collect
- * their own discovery/dep diagnostics — they need the same normalization to
- * match the public contract. **Hand it absolute paths.** An already-relative
- * `file` is left alone (relativizing it would resolve against `cwd`), so this
- * pass can only correct the absolute form — a relative path on a base other
- * than the project root passes through and ships as-is.
+ * @param projectRoot - absolute path, with forward slashes
  *
- * @mutates diagnostics - rewrites each diagnostic's `file` and `message`
- * @see `finalizeDiagnostics` — when Svelte virtuals are in play, the position
- * remap must run before this pass (it strips the suffix the remap matches on)
+ * @mutates diagnostics - rewrites each `file` and `message`
  */
 export const normalizeDiagnosticPaths = (
 	diagnostics: Array<Diagnostic>,
@@ -876,16 +755,10 @@ export const normalizeDiagnosticPaths = (
 };
 
 /**
- * Extensions TypeScript elides when it prints a module specifier inside a type
- * (`typeof import("…/dep")` for `…/dep.ts`), in module-resolution preference
- * order.
- *
- * Order encodes preference, not match order: `elidedExtensionOf` takes the
- * *longest* match, so `.d.ts` beats `.ts` on `b.d.ts` regardless of position.
- * That frees the order to break the tie when two program files elide to the
- * same path — which is the only thing standing between this pass and a
- * dependence on `program.getSourceFiles()` iteration order, in a pass whose
- * whole purpose is output that doesn't vary between machines.
+ * The extensions that TypeScript drops from a path when it prints `typeof import("…")`, in the
+ * order that module resolution prefers them. The order decides between two files that print alike,
+ * such as `a.ts` and `a.d.ts`. Which extension a path has doesn't depend on it, since the longest
+ * match counts.
  */
 const ELIDED_MODULE_EXTENSIONS = [
 	'.ts',
@@ -926,29 +799,20 @@ const elidedExtensionRank = (path: string): number => {
 };
 
 /**
- * Matches a double-quoted absolute path inside printed type text — the
- * checker's `import("…")` form. Deliberately not anchored to the `import(`
- * wrapper: the pass fails open, and the resolution check downstream is the
- * real guard.
+ * A quoted absolute path inside a printed type. It also matches other strings, so what it finds is
+ * only rewritten when it names a file of the program.
  *
- * The absolute-path alternation mirrors `isAbsolutePosixPath` — same rule, but
- * this one has to match *inside* a larger string rather than test a whole one.
+ * `isAbsolutePosixPath` tests a whole string for the same paths. Change the two together.
  */
 const QUOTED_ABSOLUTE_PATH_RE = /"((?:\/|[A-Za-z]:\/)[^"\n]*)"/g;
 
 /**
- * Keys holding author-written text or already-relative paths, never printed
- * type text. Skipped by the walk so a doc comment, a raw `defaultValue`, or a
- * written heritage field can't be rewritten — `extends` and `implements` are
- * `getText()` of the written node, and `externalTypes` is written text with
- * identifier-scoped splices (rename resolution, type-parameter substitution),
- * never a checker print.
+ * The keys whose value isn't a type printed by the checker: text from the source, and paths that
+ * are relative already. The rewrite skips them, so that it can't change an author's text.
  *
- * A denylist rather than an allowlist of type-bearing keys, deliberately: the
- * failure this pass exists to prevent is a *missed* type field, so it should
- * fail open. A new author-text field added later gets walked, but the rewrite
- * still only fires on a quoted absolute path resolving to a loaded file — the
- * resolution check, not this list, is the real guard.
+ * It lists what to skip, not what to rewrite, so that a new field with a type is covered without an
+ * edit here. A new field with an author's text belongs here, though the rewrite only touches quoted
+ * absolute paths of files in the program.
  */
 const NON_TYPE_TEXT_KEYS: ReadonlySet<string> = new Set([
 	'cssCustomProperties',
@@ -978,19 +842,9 @@ const NON_TYPE_TEXT_KEYS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Build the printed-path → public-path mapper for one analysis run.
- *
- * Tiers, in order: a module in this output emits its `ModuleJson.path`; a
- * package emits the tail after the last `node_modules/`; everything else is
- * relative to `projectRoot`, which covers both an in-project file that emits
- * no module and an out-of-project one (`../sibling/src/x.ts`).
- *
- * The relative form is not *guaranteed* stable across machines — a target with
- * no near common ancestor gets a `../` run whose length tracks how deep
- * `projectRoot` happens to sit. It's still strictly better than the absolute
- * path it replaces: stable whenever the layout is (the sibling-repo and
- * monorepo cases this actually arises from), and it never carries a home
- * directory.
+ * Create the function that maps a printed absolute path to the one in the output, for
+ * `normalizeModulePathsInTypes`, which has the rules. A path that names no file of the program is
+ * returned as it is, since it can be a string literal type like `"/usr/bin"`.
  */
 const createModulePathNormalizer = (
 	modules: ReadonlyArray<ModuleJson>,
@@ -1002,13 +856,13 @@ const createModulePathNormalizer = (
 	// Recovers the extension the checker elided. Two program files can elide to
 	// the same path (`a.ts` beside `a.d.ts`), and picking the wrong one costs
 	// more than it looks: `byModule` is keyed on the resolved path, so a wrong
-	// pick *misses* tier 1 and silently degrades to a root-relative path. Ranked
+	// pick *misses* the module lookup and silently degrades to a root-relative path. Ranked
 	// by resolution preference rather than first-wins, so the choice doesn't
 	// ride on `getSourceFiles()` order.
 	const byElidedExtension = new Map<string, string>();
 	// Resolved absolute → `ModuleJson.path`, built from the program files that
 	// actually became modules. Keyed on the *resolved* path — the same form the
-	// lookup computes — so no extension guess enters tier 1. Keying on the
+	// lookup computes — so no extension guess enters the module lookup. Keying on the
 	// elided form instead would collide `Foo.svelte` with a sibling
 	// `Foo.svelte.ts` (the Svelte 5 rune-module idiom), and let a non-module
 	// `.d.ts` sibling claim a module's key.
@@ -1073,11 +927,9 @@ const createModulePathNormalizer = (
 };
 
 /**
- * Idempotent: a rewritten string no longer matches, because every tier but the
- * out-of-project one emits a relative path and the pattern requires a leading
- * `/` (or drive letter). Load-bearing — phase 2 shares structure between
- * modules (`mergeReExports`, `resolveComponentAliases` copy only what changes),
- * so one array can be reached through more than one declaration.
+ * Rewrite the paths in one printed type. Running it again changes nothing, since the new paths
+ * aren't absolute. That matters because modules share objects after `mergeReExports` and
+ * `resolveComponentAliases`, so a text can be reached twice.
  */
 const replaceQuotedPaths = (text: string, rewrite: (printed: string) => string): string => {
 	if (!text.includes('"')) return text;
@@ -1091,11 +943,9 @@ const replaceQuotedPaths = (text: string, rewrite: (printed: string) => string):
 };
 
 /**
- * The import attribute the checker adds to a printed `typeof import("…")`
- * (`, { with: { "resolution-mode": "import" } }`). Printing has no enclosing
- * declaration, so the checker assumes a CommonJS importer and spells out the
- * ES target's mode: it describes the printer's context, not the author's
- * source, and only clutters the text.
+ * The import attribute in `import("…", { with: { "resolution-mode": "import" } })`. TypeScript adds
+ * it under `node16` and `nodenext` when it prints a path without knowing which file it's for, so it
+ * says nothing about the source.
  */
 const RESOLUTION_MODE_ATTRIBUTE_RE =
 	/(?<=import\("[^"]*"), \{ (?:with|assert): \{ "resolution-mode": "(?:import|require)" \} \}/g;
@@ -1129,33 +979,20 @@ const rewriteTypeText = (value: unknown, rewrite: (printed: string) => string): 
 };
 
 /**
- * Normalize the absolute module paths TypeScript embeds in printed type text,
- * in place, dropping the `resolution-mode` import attribute the checker adds
- * beside them (`RESOLUTION_MODE_ATTRIBUTE_RE`).
+ * Replace the absolute paths in printed types. TypeScript prints a module object as
+ * `typeof import("/abs/path")`, which would put local paths in the output and make it differ
+ * between machines.
  *
- * The checker prints a module object as `typeof import("<absolute path>")`,
- * which reaches output through every checker-printed field — `typeSignature`
- * on declarations and members, `returnType`, and the `text` of a
- * `TypeJson` node (a module object is a terminal `other` node, never a
- * `reference`). Left alone it makes output machine-dependent (two checkouts
- * of the same source produce different bytes), publishes local filesystem
- * paths on any site that renders `typeSignature`, and exposes the svelte2tsx
- * virtual suffix that `stripVirtualSuffix` exists to hide. A written
- * `import('./x').T` annotation resolves to the type's own name and never
- * carries a path.
+ * - A module of the output becomes its `ModuleJson.path`, so a renderer can look it up and link it.
+ * - A file of a package becomes its path below the innermost `node_modules/`.
+ * - Any other file becomes its path relative to `projectRoot`, starting with `../` when it's
+ *   outside.
  *
- * A path that resolves to a module in this output is rewritten to that
- * module's `ModuleJson.path`, so the string doubles as a lookup key: a
- * consumer linkifies with `modules.find((m) => m.path === s)` and reads a miss
- * as "not a module here." See `createModulePathNormalizer` for the remaining
- * tiers. The string's shape doesn't distinguish them (`sub/nested.ts` and
- * `pkg/index.d.ts` look alike) — the lookup does, which keeps `sourceRoot` out
- * of the output envelope.
+ * It goes over the whole output at the end, so that a type printed somewhere new is covered too.
  *
- * Runs as a whole-output pass rather than at the ~20 `typeToString` /
- * `signatureToString` call sites, so a new printing site can't miss it.
+ * @param options - normalized, as `createSourceOptions` returns them
  *
- * @mutates modules - rewrites printed type text on declarations and members
+ * @mutates modules - rewrites the printed types
  */
 export const normalizeModulePathsInTypes = (
 	modules: Array<ModuleJson>,

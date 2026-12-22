@@ -53,7 +53,8 @@
 				<a href="#Paths">Paths</a>).
 			</li>
 			<li>
-				<strong><code>content</code></strong>: required; inputs are never read from disk.
+				<strong><code>content</code></strong>: required; the file on disk isn't read, except that
+				types from a <code>.d.ts</code> or <code>.json</code> come from disk.
 			</li>
 			<li>
 				<strong><code>dependencies</code></strong>: optional absolute paths. When supplied, the
