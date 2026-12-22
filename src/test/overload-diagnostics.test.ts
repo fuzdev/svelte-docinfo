@@ -25,6 +25,7 @@ import type { SourceFileInfo } from '#lib/source.ts';
 import { createSourceOptions } from '#lib/source-config.ts';
 
 import { withTestProject } from './test-helpers.ts';
+import { analyzeTestProject } from './test-module-helpers.ts';
 
 const createSourceFiles = (
 	projectRoot: string,
@@ -365,6 +366,23 @@ export function fn(ctx: {node: string; nested: {deep: boolean}}): string { retur
 					'nested.deep': 'a deeply nested property'
 				});
 			});
+		});
+
+		test('a JSDoc function type, whose parameters have no name, analyzes', async () => {
+			const { modules } = await analyzeTestProject({
+				'src/lib/a.js': `/**
+ * @typedef {Object} A
+ * @property {function(string, number=): void} b
+ */
+export const c = 1;
+`
+			});
+			const a = modules[0]?.declarations.find((d) => d.name === 'A');
+			assert(a?.kind === 'type', 'expected a type declaration');
+			assert.deepStrictEqual(
+				a.members.map((m) => m.name),
+				['b']
+			);
 		});
 
 		test('a destructured parameter takes its @param by position, dotted keys included', async () => {

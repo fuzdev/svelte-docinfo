@@ -576,15 +576,17 @@ export const extractSignatureParameters = (
 		}
 
 		// Get TSDoc description for this parameter. A destructured one has only
-		// the positional name `__0`, so its tag is the one TS matches by position
-		const docTag =
-			paramDecl && ts.isParameter(paramDecl) && !ts.isIdentifier(paramDecl.name)
-				? destructuredParamTag(paramDecl)
+		// the positional name `__0`, so its tag is the one TS matches by position.
+		// A JSDoc function type's parameter (`function(string)`) has no name node
+		const pattern =
+			paramDecl &&
+			ts.isParameter(paramDecl) &&
+			(paramDecl.name as ts.BindingName | undefined) &&
+			!ts.isIdentifier(paramDecl.name)
+				? paramDecl.name
 				: undefined;
-		const docName =
-			paramDecl && ts.isParameter(paramDecl) && !ts.isIdentifier(paramDecl.name)
-				? (docTag?.name as ts.Identifier | undefined)?.text
-				: param.name;
+		const docTag = pattern && destructuredParamTag(paramDecl as ts.ParameterDeclaration);
+		const docName = pattern ? (docTag?.name as ts.Identifier | undefined)?.text : param.name;
 		const description = docName === undefined ? undefined : tsdocParams?.[docName];
 
 		// Collect dotted `@param obj.prop` descriptions for object/destructured
@@ -628,19 +630,13 @@ export const extractSignatureParameters = (
 			name: param.name,
 			// a destructured parameter has no name but the positional one
 			// TypeScript gives it, so its pattern rides beside that
-			pattern:
-				paramDecl && ts.isParameter(paramDecl) && !ts.isIdentifier(paramDecl.name)
-					? printBindingPattern(paramDecl.name)
-					: undefined,
+			pattern: pattern && printBindingPattern(pattern),
 			// the tag's name, unless an array pattern's, whose name is no name
 			// (`[a, b]`, or a bracketed `[a]` over an array binding)
 			docName:
 				docTag &&
 				!isArrayPatternParamTag(docTag) &&
-				!(
-					docTag.isBracketed &&
-					ts.isArrayBindingPattern((paramDecl as ts.ParameterDeclaration).name)
-				)
+				!(docTag.isBracketed && pattern && ts.isArrayBindingPattern(pattern))
 					? docName
 					: undefined,
 			type: typeString,
