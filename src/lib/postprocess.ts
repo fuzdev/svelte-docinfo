@@ -221,8 +221,7 @@ export const sortModules = (modules: Array<ModuleJson>): Array<ModuleJson> => {
  * (collected in phase 1); this phase-2 pass inverts them onto the canonical
  * declarations so both directions of the same fact are queryable. Edges whose
  * canonical module or declaration is absent from `modules` are skipped — the
- * forward entry remains without a back-link (see `ReExportJson` for the
- * presence caveats).
+ * forward entry remains without a back-link.
  *
  * Component-only fields on renamed component aliases (`props`,
  * `acceptsChildren`, etc.) are populated separately by `resolveComponentAliases`

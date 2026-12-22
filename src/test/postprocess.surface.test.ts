@@ -81,9 +81,8 @@ describe('resolveExportSurface', () => {
 	});
 
 	test('an edge whose canonical module is outside the set surfaces without a declaration', () => {
-		// Session with a partial owned set — the forward edge persists (see the
-		// presence caveats on `ReExportJson`), so the surface reports it with
-		// the canonical module but no resolved declaration.
+		// The forward edge persists, so the surface reports it with the canonical
+		// module but no resolved declaration.
 		const modules = [m({ path: 'barrel.ts', reExports: [{ name: 'foo', module: 'unowned.ts' }] })];
 
 		const surface = resolveExportSurface(modules, 'barrel.ts')!;

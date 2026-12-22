@@ -587,7 +587,7 @@ shared doc fields (`docFields` in `types.ts`); `ParameterJson` carries none of `
 `OverloadJson` carries `returnTypeInfo` and the signature facts. A `throws` entry is a
 `ThrowsJson` (`type`, `typeInfo`, `description`).
 
-**Contracts that span fields** (full statements on the `types.ts` field docs):
+**Contracts that span fields** (what a consumer needs of each is on the `types.ts` field docs):
 
 - **Flat strings are the checker's rendering; structured fields are normalized.**
   `typeSignature` keeps the checker's text, truncation and member order included (for
