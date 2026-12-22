@@ -24,7 +24,7 @@
 			SvelteKit and Vite projects. It runs analysis at build time and serves the result as
 			<Code lang="ts" inline content="'virtual:svelte-docinfo'" />. In dev it watches your source
 			files, plus the other files they import like <code>internal/</code> modules, and reloads the
-			page when an edit changes the result.
+			page when an edit changes the result, if the browser loaded the module.
 		</p>
 		<p>
 			The plugin keeps a persistent <DeclarationLink name="createAnalysisSession" />, so dev
@@ -128,7 +128,7 @@ svelteDocinfo({
   // Merged into createSourceOptions(projectRoot, sourceOptions).
   sourceOptions: {sourcePaths: ['src/lib']},
 
-  // dev re-analysis debounce in ms. Default: 100.
+  // how long dev waits after a change before it re-analyzes, in ms. Default: 100.
   hmrDebounceMs: 100,
 
   // Opt-in check that names are unique across modules, for packages with a
@@ -172,10 +172,11 @@ svelteDocinfo({
 			outside the project root) fails at startup.
 		</p>
 		<p>
-			In dev the plugin watches the source files and the files they import, debounces re-analysis by
-			<code>hmrDebounceMs</code>, and re-parses only what changed. Only the files discovery selects
-			emit modules, as in a build: an edit elsewhere refreshes the analysis without adding a module,
-			and a newly created file is checked against discovery again.
+			In dev the plugin watches the source files and the files they import, re-analyzes
+			<code>hmrDebounceMs</code> after a change along with the changes made meanwhile, and re-parses
+			only what changed. Only the files discovery selects emit modules, as in a build: an edit
+			elsewhere refreshes the analysis without adding a module, and a newly created file is checked
+			against discovery again.
 		</p>
 		<p>
 			Any change to the output reloads the page, even one that only shifts a declaration's source

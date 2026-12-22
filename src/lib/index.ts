@@ -1,10 +1,11 @@
 /**
- * svelte-docinfo: static analysis for TypeScript and Svelte.
+ * Static analysis for TypeScript and Svelte: the common API, for analyzing source files and reading
+ * the output.
  *
- * This barrel export provides the common API surface. Every module also exports
- * its full public API via direct imports (e.g., `svelte-docinfo/typescript-exports.js`)
- * for power users who need lower-level access to TypeScript compiler wrappers,
- * Svelte analysis internals, or TSDoc parsing utilities.
+ * Every module can also be imported by its own path, such as
+ * `svelte-docinfo/typescript-exports.js`. The Vite plugin is only there, at
+ * `svelte-docinfo/vite.js`, and so are the lower-level functions over the TypeScript compiler, the
+ * Svelte analysis, and the TSDoc parser.
  *
  * @module
  */

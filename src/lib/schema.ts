@@ -1,46 +1,40 @@
 /**
- * A helper shared by the modules that declare output schemas (`types.ts`,
- * `diagnostics.ts`, `analyze-core.ts`).
+ * The validation that the public `parse*` helpers share.
  *
- * `parseWithSummary` is what the public `parse*` helpers throw through, so a
- * failure names every reported issue with its path, not just the first ten,
- * and says when the list may be cut off.
- *
- * A leaf: it imports only fuz_schema, so any schema module can depend on it
- * without pulling in another.
+ * This module imports only fuz_schema, so that any module that declares a schema can use it without
+ * importing another.
  *
  * @module
  */
 
 import * as s from '@fuzdev/fuz_schema/schema.ts';
 
-// fuz_schema builds at most this many issues for a parse and puts nothing on
-// the result to say that more failed, so a result holding exactly this many
-// may be cut off. The cap is fixed in fuz_schema and not exported: this
-// mirrors it, and a change there makes the note below silently stop appearing
-// (the `parse helpers` tests in `types.test.ts` fail then)
+/**
+ * The most issues fuz_schema builds for one parse. It doesn't say when it has dropped more, so a
+ * result with exactly this many may be cut off.
+ *
+ * fuz_schema fixes the number and doesn't export it. When it changes there, change it here, or the
+ * line saying that there may be more never appears.
+ */
 const ISSUE_CAP = 100;
 
 /**
- * Validate `value` against `schema`, throwing an error that lists every issue
- * the parse reports.
+ * Validate `value` and return the output, with defaults applied. An object that needed no default
+ * is the one in `value`, not a copy.
  *
- * `s.parse_or_throw`'s message stops at ten issues; this one lists every issue
- * the parse builds, one per line, as `s.format_issue_with_value` writes it:
- * `path: expected X, received Y`, or the bare text for an issue at the root,
- * where `Y` is the value that failed when it's a string, number, or boolean
- * (a string quoted as JSON and cut at 32 code units, so `received "funtion"`),
- * and its type otherwise (`received undefined`, `received object`). An unknown
- * key reads its value's type, never the value. So the message carries short
- * pieces of `value`'s values, which `issues` never does. Unknown keys of a strict
- * object are each reported. fuz_schema builds at most a hundred issues for a
- * parse, so a message of a hundred ends with a line saying there may be more.
+ * The error's message lists every reported issue, where the message of `s.parse_or_throw` stops at
+ * ten. Each is a line written by `s.format_issue_with_value`:
  *
- * @param schema - the schema to validate against
- * @param value - the value to validate
- * @returns the parsed output, defaults applied
- * @throws SchemaError when `value` doesn't match; `message` lists the issues
- *   in the format above and `issues` holds them structured
+ * - `declarations.0.kind: expected "function" | …, received "funtion"`, or without the path for an
+ *   issue at the root.
+ * - A string, number, or boolean that failed is shown itself, a long string cut short, and anything
+ *   else as its type. So the message can carry pieces of `value`.
+ * - The value under an unknown key is never shown, only its type.
+ *
+ * fuz_schema reports a hundred issues at most. A message with that many ends with a line saying
+ * that there may be more.
+ *
+ * @throws SchemaError when `value` doesn't match. `issues` holds the same issues as objects
  * @internal
  */
 export const parseWithSummary = <TSchema extends s.Schema>(

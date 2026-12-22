@@ -1,44 +1,29 @@
 /**
- * Internal concurrency helpers — bounded `Promise.all` for the few sites
- * where unbounded fan-out would risk resource exhaustion.
- *
- * - `MAX_FILE_CONCURRENCY` — parallel `readFile` cap. Bounds FD pressure so
- *   projects with thousands of source files don't trip `EMFILE` against the
- *   typical 1024-FD ulimit. Used by `files.globFiles`, `exports.discoverFromExports`,
- *   and the session's context-closure reads.
- * - `MAX_RESOLVE_CONCURRENCY` — parallel resolver-call cap for session phase 2.
- *   Async resolvers (Vite/Rollup `resolveId`, user-supplied) get backpressure
- *   instead of a 20k+ task fan-out at once. Sync resolvers (TS default,
- *   no-deps stub) settle in microtasks regardless of the bound. Also bounds
- *   `healUnresolvedEdges` retries.
- * - `mapConcurrent` — order-preserving, fail-fast worker pool applying either cap.
- *
- * Same numerical value today, separately named so a future tuning pass can
- * move them independently (FD pressure and resolver backpressure are unrelated
- * limits that happen to coincide at this cap).
+ * A bounded `Promise.all`, and the limits it is used with.
  *
  * @module
  */
 
+/**
+ * The most files read at once. A project with thousands of source files could otherwise run out of
+ * file descriptors (`EMFILE`), whose limit is often 1024 for a process.
+ */
 export const MAX_FILE_CONCURRENCY = 100;
 
+/**
+ * The most import resolutions in flight at once. Without a limit, a large project would start
+ * thousands of calls of an async resolver, such as Vite's, at the same time.
+ *
+ * It equals `MAX_FILE_CONCURRENCY` by coincidence, so either can change alone.
+ */
 export const MAX_RESOLVE_CONCURRENCY = 100;
 
 /**
- * Maps over `items` with a bounded number of in-flight promises, preserving
- * input order.
+ * Map over `items` with at most `concurrency` calls of `fn` in flight, keeping the results in input
+ * order.
  *
- * Fail-fast: when `fn` rejects, the outer promise rejects with that error and
- * idle workers stop pulling from the queue (already-in-flight `fn` calls run
- * to completion — there's no `AbortSignal` plumbing). Subsequent rejections
- * from in-flight calls are swallowed by `Promise.all` (only the first wins),
- * so a misbehaving `fn` can't surface a second error after the function
- * returns.
- *
- * @param items - input array
- * @param concurrency - maximum number of concurrent operations
- * @param fn - mapping function (receives item and index)
- * @returns array of results in input order
+ * When a call rejects, the returned promise rejects with that error and no further call starts. The
+ * calls already in flight run on, and what they return or reject with is dropped.
  */
 export const mapConcurrent = async <T, R>(
 	items: ReadonlyArray<T>,

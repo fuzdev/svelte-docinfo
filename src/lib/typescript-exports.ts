@@ -1,13 +1,11 @@
 /**
- * Module-level export analysis: resolve every export of a TypeScript source
- * file into a `DeclarationAnalysis`, including re-export classification.
+ * Analyzes what a TypeScript file exports: its own declarations, and its re-exports, each encoded
+ * by where the original is and what name it's re-exported under.
  *
- * Builds on the per-declaration extractors in `typescript-extract-*.ts` by
- * adding the orchestration layer — alias chain walking, namespace
- * classification, JSDoc routing for re-exports, default-slot handling.
+ * The files `typescript-extract-*.ts` extract each kind of declaration. This module decides which
+ * symbol an export stands for, and whose doc comment applies.
  *
- * @see `typescript-program.ts` for `IsExternalFile` and program construction
- * @see `typescript-extract-*.ts` for the per-declaration extractors
+ * @see `types.ts` for what the output records of each kind of re-export
  *
  * @module
  */
@@ -66,18 +64,13 @@ import { extractTypeInfo, extractEnumInfo } from './typescript-extract-type.ts';
 import { extractClassInfo } from './typescript-extract-class.ts';
 
 /**
- * Analyze a TypeScript file and extract module metadata.
+ * Analyze a TypeScript file as a module: its exports (`analyzeExports`), with the dependencies and
+ * dependents that `sourceFileInfo` carries. For a file of any kind use `analyzeModule`, and for a
+ * whole project `analyze`.
  *
- * The TypeScript arm of `analyzeModule`: wraps `analyzeExports` and adds
- * dependency information via `extractDependencies`. For whole-project analysis
- * use `analyze`/`analyzeFromFiles`.
- *
- * @param sourceFileInfo - the source file info (from file system, build pipeline, or other source)
- * @param tsSourceFile - TypeScript source file from the program
- * @param modulePath - the module path (relative to source root)
- * @param ctx - the extraction pass's context (see `analyzeExports` for the construction contract)
- * @param options - module source options for path extraction
- * @returns module metadata and re-export information
+ * @param tsSourceFile - the same file in the program
+ * @param modulePath - the file's `ModuleJson.path`
+ * @param ctx - built from the same `options` (see `createExtractContext`)
  */
 export const analyzeTypescriptModule = (
 	sourceFileInfo: SourceFileInfo & { dependents?: ReadonlyArray<string> },
@@ -121,15 +114,13 @@ const isImportBinding = (symbol: ts.Symbol): boolean => {
 };
 
 /**
- * The next export hop behind `symbol`: its immediate alias, stepping through
- * import bindings to the binding the imported module exports (for a
- * namespace import, the module symbol itself). `undefined` for a non-alias.
+ * The next export behind `symbol`: what its statement takes the name from. `undefined` when it
+ * isn't an alias.
  *
- * An import binding is a local name, not a re-export — `import {foo as bar}
- * from './x'; export {bar}` takes `foo` from `x` as `export {foo as bar}
- * from './x'` does — so rename detection and the same-name walk compare
- * against the name past it, and each import-then-export form documents like
- * its export-from twin.
+ * An import binding is stepped through, since it's only a local name. So
+ * `import {foo as bar} from './x'; export {bar}` leads to the `foo` that `x` exports, as
+ * `export {foo as bar} from './x'` does, and is read as the same rename. Past a namespace import it
+ * is the module itself (`isModuleHop`).
  */
 const nextExportHop = (symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol | undefined => {
 	let hop: ts.Symbol = symbol;
@@ -144,25 +135,18 @@ const nextExportHop = (symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol | 
 };
 
 /**
- * Whether an export hop is a module itself rather than an export of one —
- * what `nextExportHop` reaches past a namespace import.
+ * Whether an export hop is a module itself, as past a namespace import, and not one of its exports.
  */
 const isModuleHop = (hop: ts.Symbol): boolean =>
 	(hop.flags & ts.SymbolFlags.Alias) === 0 && (hop.flags & ts.SymbolFlags.ValueModule) !== 0;
 
 /**
- * Walk the export-hop chain (`nextExportHop`, so import bindings are stepped
- * through) while names match, returning the deepest symbol whose name still
- * equals `exportSymbol.name`. Used by both the namespace classifier and the
- * standard alias path in `analyzeExports` to locate the canonical-for-this-name
- * (which may be an upstream alias declaration, not the deeply-resolved root —
- * relevant when a chain renames partway through).
+ * The deepest symbol behind `exportSymbol` that still has its name, following `nextExportHop`. A
+ * same-name re-export links to this one. When a rename lies further down the chain, it is the
+ * declaration of the renamed alias and not the original.
  *
- * `getImmediateAliasedSymbol` asserts on non-alias symbols, so the walk also
- * stops when the chain reaches a real declaration. It also stops at the hop
- * declared by `stopAt`, past which the chain can't be read (a `.svelte` file
- * with no virtual, where the checker may resolve the `svelte` package's
- * ambient module, depending on unrelated files).
+ * @param stopAt - a declaration to stop at, past which the chain can't be read: the export that
+ *   takes its binding from a `.svelte` file with no virtual (see `virtuallessSvelteReExport`)
  */
 const walkSameNameCanonical = (
 	exportSymbol: ts.Symbol,
@@ -180,24 +164,17 @@ const walkSameNameCanonical = (
 };
 
 /**
- * Classification of a namespace re-export — `export * as ns from './x'` and
- * forwarding re-exports of such bindings.
+ * What a re-export of a namespace is:
  *
- * Three shapes:
- * - **origination** — this file declares the namespace via `export * as ns from './x'`,
- *   or exports a namespace import (`import * as ns from './x'; export {ns}`).
- * - **same-name** — this file forwards an existing namespace by the same name
- *   (`export {ns} from './has-namespace'`, or N-hop chains of such specifiers
- *   where names match). Linked via `alsoExportedFrom`.
- * - **renamed** — this file forwards a namespace under a different name
- *   (`export {ns as foo} from './has-namespace'`). Synthesized alias declaration
- *   with `aliasOf` pointing at the canonical.
+ * - **origination**: this file makes the namespace, with `export * as ns from './x'`, or by
+ *   exporting a namespace import.
+ * - **same-name**: it forwards another file's namespace under its own name, through any number of
+ *   files.
+ * - **renamed**: it forwards one under another name.
  *
- * Star-projected namespace bindings (`export * from` a module whose export
- * table contains `ns`) never reach classification when the star's target
- * emits a module — the caller's locality skip filters them first, and
- * `starExports` is their sole encoding like every other star-projected
- * binding. Over a target that emits nothing they classify as same-name.
+ * `sourceModule` is the module whose exports the namespace holds. `namespaceDefiningFile` is the
+ * one that makes the namespace. `canonicalModule` is the furthest one that has it under the same
+ * name, which can itself be a rename. All are `ModuleJson.path`s.
  */
 type NamespaceClassification =
 	| { kind: 'origination'; sourceModule: string }
@@ -206,10 +183,9 @@ type NamespaceClassification =
 			canonicalModule: string;
 			sourceModule: string;
 			/**
-			 * The canonical's file is project-local but gated from output
-			 * (`internal/` convention, user excludes) — there is no canonical
-			 * declaration to link, so the caller synthesizes the alias
-			 * unconditionally and skips the `reExports` edge.
+			 * Whether the file of `canonicalModule` is in the project but emits no module. There is
+			 * then no declaration to link to, so the caller documents the namespace here and adds
+			 * no edge.
 			 */
 			canonicalGated: boolean;
 	  }
@@ -221,17 +197,14 @@ type NamespaceClassification =
 	  };
 
 /**
- * Classify a namespace re-export, robust to arbitrary alias-chain depth.
+ * Classify a re-export of a namespace of the project's. `null` for anything else, a package's
+ * namespace included, which the caller handles as an ordinary re-export.
  *
- * Detection uses the `ValueModule` flag on the deeply-resolved alias —
- * `getImmediateAliasedSymbol` is fragile because intermediate hops are
- * `ExportSpecifier` nodes, not `NamespaceExport`, so a chain like
- * `c.ts: export {ns as foo} from './b'` → `b.ts: export {ns} from './a'` →
- * `a.ts: export * as ns from './x'` defeats immediate-alias detection.
+ * It goes by what the alias finally resolves to, a module, and not by the statement: in a chain,
+ * the files between only have `export {ns}`.
  *
- * Returns `null` for non-namespace re-exports (regular declarations and
- * external-module re-exports), letting the caller fall through to the
- * standard alias-handling path.
+ * @param starProjected - whether the name comes from an `export *` over a module that emits nothing
+ *   (`collectMaterializedStars`), and so is declared in another file
  */
 const classifyNamespaceReExport = (
 	exportSymbol: ts.Symbol,
@@ -348,32 +321,20 @@ const classifyNamespaceReExport = (
 };
 
 /**
- * The source file of a symbol's primary declaration (`valueDeclaration`,
- * else the first declaration), or `undefined` for declaration-less symbols.
- *
- * Resolves which file "owns" a symbol for canonical-module attribution.
- * Distinct from `isDeclaredInFile`, which asks whether *any* declaration
- * lives in a given file — the right question for ownership tests on
- * potentially-merged symbols.
+ * The file that a symbol belongs to: that of its `valueDeclaration`, else of its first declaration.
+ * To ask whether any of its declarations is in a file, use `isDeclaredInFile`.
  */
 const getPrimaryDeclarationSourceFile = (symbol: ts.Symbol): ts.SourceFile | undefined =>
 	(symbol.valueDeclaration ?? symbol.declarations?.[0])?.getSourceFile();
 
-/**
- * The virtual-suffix-normalized file name of a symbol's primary declaration,
- * or `undefined` for declaration-less symbols. String form of
- * `getPrimaryDeclarationSourceFile` for callers that only compare paths.
- */
+/** The path of `getPrimaryDeclarationSourceFile`, without a virtual's suffix. */
 const getPrimaryDeclarationFile = (symbol: ts.Symbol): string | undefined => {
 	const source = getPrimaryDeclarationSourceFile(symbol);
 	return source && stripVirtualSuffix(source.fileName);
 };
 
 /**
- * Whether a local export statement/specifier pair is type-only — either
- * statement-level (`export type {…} from`) or specifier-level
- * (`export {type A} from`). Type-only names are erased at runtime. An
- * `export default x` never is.
+ * Whether an export is type-only, by its statement (`export type {A}`) or its own `type` modifier.
  */
 const isTypeOnlyLocalExport = (local: {
 	node: ExportNode;
@@ -383,10 +344,11 @@ const isTypeOnlyLocalExport = (local: {
 	(local.statement.isTypeOnly || (ts.isExportSpecifier(local.node) && local.node.isTypeOnly));
 
 /**
- * Public name for a cross-file re-export: `default` re-keys to the
- * component's filename-derived name when the canonical is a Svelte component
- * (its declarations live in the svelte2tsx virtual), matching how the
- * canonical documents — every other name passes through.
+ * The name that a cross-file re-export documents under: the exported name, except that the default
+ * export of a Svelte file is named after the file, as the component itself is.
+ *
+ * @param canonicalVirtualFileName - the original's file name in the program, which is a virtual's
+ *   for a Svelte file
  */
 const reExportPublicName = (
 	exportName: string,
@@ -400,8 +362,7 @@ const reExportPublicName = (
 		: exportName;
 
 /**
- * The project file a relative `.svelte` specifier names, resolved against the
- * file that wrote it, or `undefined` for any other specifier.
+ * The absolute path that a relative `.svelte` specifier names. `undefined` for any other specifier.
  */
 const relativeSvelteSpecifierFile = (
 	specifier: ts.Expression | undefined,
@@ -412,24 +373,19 @@ const relativeSvelteSpecifierFile = (
 	return toPosixPath(resolve(dirname(currentFileName), specifier.text));
 };
 
-/** A re-export of a `.svelte` file the program has no virtual for (see `virtuallessSvelteReExport`). */
+/** A re-export from a `.svelte` file that has no virtual (see `virtuallessSvelteReExport`). */
 interface VirtuallessSvelteReExport {
 	/**
-	 * The component's file, or `undefined` when there's nothing to document —
-	 * the file is missing (a mistyped specifier) or outside the project.
+	 * The component's file. `undefined` when it's missing or outside the project, to document
+	 * nothing.
 	 */
 	file: string | undefined;
-	/**
-	 * The binding taken from the component: `'default'`, `'*'` for a namespace,
-	 * or a `<script module>` export's name.
-	 */
+	/** What is taken from it: `'default'`, `'*'` for a namespace, or a `<script module>` name. */
 	importedName: string;
 	/**
-	 * The export that publishes the binding straight off the component, in the
-	 * file that wrote it — this module's own statement, or a module further
-	 * down the chain. `declaredName` is what that file documents it as: the
-	 * component's name for `export {default} from './X.svelte'`, else the
-	 * exported name.
+	 * The export that takes the binding straight from the component, in this file or in one further
+	 * down the chain. `declaredName` is the name that its file documents it under: the component's
+	 * when the component is its default export, else the exported name.
 	 */
 	declaring: { file: string; node: ExportNode; declaredName: string };
 }
@@ -437,31 +393,24 @@ interface VirtuallessSvelteReExport {
 /** An export hop's declaration node. */
 type ExportNode = ts.ExportSpecifier | ts.NamespaceExport | ts.ExportAssignment;
 
-/**
- * The statement an export node belongs to, where its JSDoc lives: the
- * `ExportDeclaration` of a specifier or `export * as`, else the node itself
- * (`export default X`).
- */
+/** The statement that an export node belongs to, which is where its JSDoc is. */
 const exportStatementOf = (node: ExportNode): ts.ExportDeclaration | ts.ExportAssignment =>
 	ts.isExportSpecifier(node) ? node.parent.parent : ts.isNamespaceExport(node) ? node.parent : node;
 
 /**
- * Read a re-export whose chain reaches a relative `.svelte` specifier naming a
- * file the program has no svelte2tsx virtual for — its transform failed, or
- * it was never supplied (the context closure off). Returns `undefined` for
- * any other re-export, which resolves the ordinary way.
+ * Read a re-export that leads to a `.svelte` file with no svelte2tsx virtual, because its transform
+ * failed or nobody supplied it. `undefined` for any other re-export, which the checker can resolve.
  *
- * Decided by path and `ExtractContext.svelteFileStatus`, never by what the
- * checker resolves the specifier to: with no virtual, that is nothing, or the
- * `svelte` package's ambient `declare module '*.svelte'` once some file in the
- * program imports `svelte`, so a symbol-based reading would turn on unrelated
- * files. The walk follows immediate aliases syntactically — export
- * specifiers, `export * as`, `export default X`, and imports, in this file
- * or through other modules — until a hop takes the default or namespace of a
- * relative `.svelte` file, or reaches a real declaration. A `<script module>`
- * name taken from a component that has a virtual walks on through it, so a
- * component's own re-export of a failed one is reached too. Non-relative
- * specifiers (a `paths` alias) are not read.
+ * It goes by the path in a relative specifier and by `ExtractContext.svelteFileStatus`, and never
+ * by what the checker resolves the specifier to. Without a virtual that is nothing, or the ambient
+ * `declare module '*.svelte'` of the `svelte` package once any file in the program imports
+ * `svelte`. Going by the symbol would make the result depend on unrelated files. A specifier that
+ * isn't relative, such as a `paths` alias, isn't read.
+ *
+ * The walk follows exports and imports from file to file until one takes something from such a
+ * component. It ends without a result at a real declaration, or where the default or the namespace
+ * is taken from a component that has a virtual. A `<script module>` name is followed through a
+ * component's virtual, since that component can itself re-export from one that has none.
  */
 const virtuallessSvelteReExport = (
 	exportSymbol: ts.Symbol,
@@ -554,22 +503,13 @@ const isDefaultExportOf = (
 };
 
 /**
- * Synthesize a cross-file alias declaration for a renamed or documented
- * same-name re-export.
+ * The declaration for a re-export of another file's symbol, with `aliasOf` pointing at the
+ * original. It is a full analysis of the original, so the alias has its types and docs. Its
+ * `sourceLine` is the re-export's own.
  *
- * A Svelte component — the default export of a svelte2tsx virtual — gets a
- * `kind: 'component'` placeholder: running `analyzeDeclaration` on
- * svelte2tsx's `__SvelteComponent_` type alias would leak internal names;
- * phase-2 `resolveComponentAliases` copies props/acceptsChildren/lang/etc.
- * from the canonical (fill-gaps-only, so local JSDoc applied by the caller
- * sticks). Everything else, a component's `<script module>` exports included,
- * is analyzed in its own source file so the alias inherits `typeSignature`,
- * `reactivity`, `docComment`, `parameters`, etc.
- *
- * `aliasOf.name` is the canonical's own symbol name — `'default'` for
- * default-slot canonicals (renames into and out of the slot flow through
- * uniformly), the filename-derived component name for Svelte. `sourceLine`
- * is the local export specifier's line, not the canonical's location.
+ * A Svelte component gets only a placeholder, which `resolveComponentAliases` fills once every
+ * module is analyzed. Analyzing the type alias that svelte2tsx generates for it would expose
+ * generated names.
  */
 const synthesizeCrossFileAlias = (
 	publicName: string,
@@ -602,41 +542,38 @@ const synthesizeCrossFileAlias = (
 const resolveAlias = (symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol =>
 	symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 
-/** A star-projected binding to document, as `collectMaterializedStars` resolved it. */
+/**
+ * A name that a star brings in, and that this module documents (see `collectMaterializedStars`).
+ */
 interface MaterializedStar {
-	/** The `export * from` statement the binding is documented under. */
+	/** The `export * from` statement that brings it in. */
 	statement: ts.ExportDeclaration;
-	/** The binding the name resolves to through that star. */
+	/** What the name resolves to through that statement. */
 	resolved: ts.Symbol;
 }
 
 /**
- * The bindings a module publishes only through `export * from` a project file
- * that emits no module (gated, or outside the analyzed inputs), keyed by name
- * with the star statement that projects each.
+ * The names that a module exports only through `export * from` a project file that emits no module,
+ * with the statement that brings in each.
  *
- * `starExports` can't carry these: the target isn't in the output, so the
- * names would be documented nowhere. The caller instead treats each as the
- * named same-name re-export the star stands for, which routes it through the
- * ordinary re-export arms — a link when its canonical does emit, a
- * synthesized alias when it doesn't.
+ * `starExports` can't have an entry for such a file, since the output has no module to point at, so
+ * its names would be documented nowhere. The caller treats each as the same-name re-export that the
+ * star stands for.
  *
- * ES star semantics decide membership, not TypeScript's export table (which
- * keeps the first of two conflicting stars): `default` never projects, a
- * local export of the same name shadows, and a name two stars resolve to
- * different bindings is ambiguous and excluded. A name an emitted star target
- * also provides is left to that target's `starExports` entry.
- * svelte2tsx-generated names are skipped, and a statement-level `@nodocs`
- * suppresses the whole star, as it does for an emitted target — its bindings
- * still count toward ambiguity, since the module exports them all the same.
+ * Which names count follows JS and not TypeScript's export table, which keeps the first of two
+ * stars that conflict:
  *
- * Each entry carries the binding the star resolves the name to; the caller
- * checks the export table's symbol against it, so a symbol the table took
- * from some other star is never documented under this one.
+ * - `default` is never brought in, and a local export of the same name wins.
+ * - A name that two stars resolve to different things is ambiguous, and left out. A package's star
+ *   isn't considered.
+ * - A star with `@nodocs` adds no names, but still counts toward ambiguity.
  *
- * Not reconciled: a name an emitted star and a non-emitted star resolve
- * differently is ambiguous under ES, but stays with the emitted star's
- * `starExports` entry, which can't exclude a single name.
+ * A name that an emitted module's star also brings in is left to that star's `starExports` entry,
+ * even when the two differ and JS would leave the name out. An entry can't exclude one name. When
+ * that star is `@nodocs` it has no entry, and the name is recorded nowhere.
+ *
+ * The caller must check that the export table's symbol is the entry's `resolved`, so that a symbol
+ * from another star isn't documented under this one.
  */
 const collectMaterializedStars = (
 	sourceFile: ts.SourceFile,
@@ -701,16 +638,16 @@ const collectMaterializedStars = (
 };
 
 /**
- * The first CommonJS export assignment in a JS file with no module symbol
- * (no ES `import`/`export`; with one, TypeScript reads the assignments as
- * ordinary code) — its left side, a top-level `module.exports = …`,
- * `module.exports.x = …`, or `exports.x = …` (bracket access included) — or
- * `undefined`, always for TypeScript. Syntactic, like TypeScript's own
- * CommonJS detection, and narrower: assignments nested in blocks or functions
- * (a UMD wrapper) and `Object.defineProperty(exports, …)` aren't looked for.
- * A script whose own top-level declaration binds `exports` or `module`
- * (`const exports = {}`, `var module = {exports: {}}`) assigns to its own
- * object, so it has none.
+ * The left side of the first CommonJS export assignment in a JS file: `module.exports = …`,
+ * or a property of it or of `exports`, in dot or bracket form.
+ *
+ * It is for a file with no module symbol. With an ES `import` or `export`, TypeScript reads these
+ * assignments as ordinary code. So does this, when a top-level declaration of the file's own binds
+ * `exports` or `module`.
+ *
+ * Only top-level statements are looked at, so an assignment in a block or function, as in a UMD
+ * wrapper, isn't found. Nor are `Object.defineProperty(exports, …)`, `module['exports']`, and
+ * `exports = module.exports = …`.
  */
 const findCommonjsExport = (sourceFile: ts.SourceFile): ts.Expression | undefined => {
 	if (!isJavaScriptNode(sourceFile)) return undefined;
@@ -732,9 +669,9 @@ const findCommonjsExport = (sourceFile: ts.SourceFile): ts.Expression | undefine
 const COMMONJS_NAMES = new Set(['exports', 'module']);
 
 /**
- * Whether a top-level variable, function, or class declaration binds
- * `exports` or `module`, destructuring included. Import bindings never reach
- * here, since an `import` makes the file an ES module.
+ * Whether a top-level variable, function, or class of the file is named `exports` or `module`,
+ * destructured ones included. Imports aren't checked, since an `import` makes the file an ES
+ * module.
  */
 const bindsCommonjsName = (sourceFile: ts.SourceFile): boolean => {
 	const bindsName = (name: ts.BindingName): boolean =>
@@ -769,31 +706,16 @@ const isModuleExports = (node: ts.Expression): boolean =>
 	node.name.text === 'exports';
 
 /**
- * Analyze all exports from a TypeScript source file.
+ * Analyze everything a TypeScript file exports. The fields of the result say how each kind of
+ * re-export is recorded (see `ModuleExportsAnalysis`), and a renamed one is a declaration with
+ * `aliasOf`.
  *
- * Extracts the module-level comment via `extractModuleComment` (skipped for
- * svelte2tsx virtual files — see the inline note), star exports via
- * `extractStarExports`, and all exported declarations with complete metadata.
- * Handles re-exports by:
- * - Same-name re-exports: tracked in `reExports` for `alsoExportedFrom` building
- * - Renamed re-exports: included as new declarations with `aliasOf` metadata
- * - Import-then-export (`import {foo as bar} from './x'; export {bar}`): encoded as its
- *   export-from twin, since rename detection steps through import bindings (`nextExportHop`)
- * - Star exports (`export * from`): tracked in `starExports` for namespace-level info
- * - Direct external re-exports: tracked in `externalReExports`/`externalStarExports`
- *   (specifier as written; import-then-export and source-chained forms stay silent)
+ * An import that is exported again is read as a re-export, so
+ * `import {foo as bar} from './x'; export {bar}` gives what `export {foo as bar} from './x'` does.
+ * From a package it gives nothing.
  *
- * This is a mid-level function (above the individual `extract*` helpers, below `analyze`)
- * suitable for building documentation, API explorers, or analysis tools.
- * For standard SvelteKit library layouts, use `createSourceOptions(process.cwd())`.
- *
- * @param sourceFile - the TypeScript source file to analyze
- * @param ctx - the extraction pass's context (see `createExtractContext`); its
- *   `isExternalFile` must derive from the same `options` passed here, since this
- *   function derives its path-keyed twin (`createIsExternalPath`) from `options`
- *   and the two must agree
- * @param options - module source options for path extraction in re-exports
- * @returns module comment, declarations, re-exports (source + external), and star exports (source + external)
+ * @param ctx - built from the same `options` (see `createExtractContext`), since this makes its own
+ *   check for external paths from `options`, and the two must agree
  */
 export const analyzeExports = (
 	sourceFile: ts.SourceFile,
@@ -1038,8 +960,7 @@ export const analyzeExports = (
 						declarations.push({ declaration: decl, nodocs: !!localTsdoc?.nodocs });
 					} else {
 						// Same-name re-export — link via alsoExportedFrom on the canonical.
-						// Position 3 (content-conditional synthesis): when the local
-						// statement carries JSDoc or `@nodocs`, also synthesize a
+						// When the local statement carries JSDoc or `@nodocs`, also synthesize a
 						// `kind: 'namespace'` alias declaration so the local content
 						// has somewhere to live (mirrors non-namespace same-name semantics
 						// at the standard alias path). `@nodocs` suppresses both the
@@ -1166,8 +1087,7 @@ export const analyzeExports = (
 								const canonicalGated =
 									!isExternalPath(canonicalFile) && !ctx.isEmittedFile(canonicalFile);
 
-								// Position 3 (content-conditional synthesis): if the local export
-								// statement carries JSDoc or @nodocs, synthesize an alias declaration
+								// If the local export statement carries JSDoc or @nodocs, synthesize an alias declaration
 								// in the re-exporting module so the local content has a place to live.
 								// Without local content, fall through to the alsoExportedFrom link only.
 								if (localTsdoc || canonicalGated) {
@@ -1325,20 +1245,16 @@ export const analyzeExports = (
 };
 
 /**
- * Analyze a TypeScript symbol and extract rich metadata.
+ * Analyze one symbol into a declaration, with its docs and types.
  *
- * This is a high-level function that combines TSDoc parsing with TypeScript
- * type analysis to produce complete declaration metadata. Suitable for use
- * in documentation generators, IDE integrations, and other tooling.
+ * When a variable and a type share a name, the type is documented, with the variable's doc comment
+ * if it has none of its own, and a `@nodocs` on either one counts. A class or function is
+ * documented itself, and the type merged with it is ignored (`selectDeclarationNode`). A symbol
+ * with no declaration gives a `variable` with only a name.
  *
- * @param symbol - the TypeScript symbol to analyze
- * @param sourceFile - the source file containing the symbol
- * @param ctx - the extraction pass's context (checker, diagnostics, externality predicate, alias registry)
- * @param warnMisplacedCssprop - whether a `@cssprop` tag in the declaration's
- *   JSDoc warns `misplaced_tag` (it documents only a component): set by the
- *   declaring module's own pass, so an alias re-analyzing the canonical
- *   doesn't repeat the warning
- * @returns complete declaration metadata including docs, types, and parameters, plus nodocs flag
+ * @param sourceFile - the file with the symbol's declaration
+ * @param warnMisplacedCssprop - whether a `@cssprop` in its comment gives a `misplaced_tag`
+ *   warning. Only the declaring module's own pass sets it, so that a re-export doesn't warn again
  */
 export const analyzeDeclaration = (
 	symbol: ts.Symbol,
@@ -1436,14 +1352,13 @@ export const analyzeDeclaration = (
 };
 
 /**
- * Written right-hand-side node kinds that can produce an alias-lost type — the
- * positive syntactic co-gate for the `alias_lost` diagnostic. Indexed access
- * and conditionals are the `z.infer`-class losses, `TypeQuery` covers
- * `typeof DEFAULTS`, and `TypeReference` covers both `z.infer<typeof S>`
- * itself and `type A = B` over a lost `B`. Everything else — template
- * literals, `keyof` (`TypeOperator`), and exotic future forms — stays quiet:
- * those print origin-preserving text despite the semantic predicate matching,
- * and fail-quiet is right for a warning.
+ * The kinds of right-hand side that can lose an alias's name, which `warnAliasLost` requires.
+ *
+ * An indexed access or a conditional type loses it itself. A type query covers `typeof DEFAULTS`. A
+ * reference covers `z.infer<typeof S>`, and `type A = B` where `B` is lost.
+ *
+ * Any other kind stays quiet. `isAliasLostType` is also true of a template literal type or `keyof`,
+ * but those print as text that says where they came from.
  */
 const ALIAS_LOST_RHS_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
 	ts.SyntaxKind.IndexedAccessType,
@@ -1453,27 +1368,16 @@ const ALIAS_LOST_RHS_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
 ]);
 
 /**
- * Emit the `alias_lost` warning for a type-alias declaration whose name the
- * checker dropped, gated to fire only where the docs actually degrade and
- * nothing self-heals:
+ * Warn `alias_lost` for a type alias whose name the checker dropped, but only where the docs are
+ * worse for it and nothing recovers the name. It stays quiet when:
  *
- * - a registry must be in hand (`ctx.aliasRegistry` — without the pre-pass,
- *   recoverability is unknowable and direct extractor callers stay quiet)
- * - the written right-hand side is a loss-capable form (`ALIAS_LOST_RHS_KINDS`)
- * - the resolved type is alias-lost (`isAliasLostType`)
- * - the registry cannot recover it (`byType` covers ambiguity twins too — a
- *   lost alias identity-equal to a registered winner recovers at use sites
- *   under the winner's name, so warning on it would be noise)
- * - it isn't a literal-only union (`z.enum` outputs) or a brand-like
- *   intersection (`.brand()`) — both degrade readably and have no author-side
- *   fix worth demanding
+ * - there is no alias registry, since nothing then tells whether the name is recovered
+ * - the right-hand side isn't of a kind that loses names (`ALIAS_LOST_RHS_KINDS`)
+ * - the registry has the type, under this name or another alias's
+ * - the type is a union of literals (what `z.enum` gives) or a brand, which read well expanded
  *
- * The caller supplies the explicit `@nodocs` gate. One warning per alias
- * declaration per cycle — `registry.warnedAliasLost` dedupes, because
- * re-export synthesis (`synthesizeCrossFileAlias`, within-file renames)
- * re-analyzes canonical declarations and would otherwise warn once per
- * analyzing site. Two non-recoverable aliases over one lost type still warn
- * separately (each names its own declaration site).
+ * The caller skips `@nodocs` aliases. An alias warns once in an analysis (`warnedAliasLost`),
+ * though each re-export analyzes it again.
  */
 const warnAliasLost = (node: TypeAliasLike, name: string, ctx: ExtractContext): void => {
 	const registry = ctx.aliasRegistry;
@@ -1512,23 +1416,15 @@ const warnAliasLost = (node: TypeAliasLike, name: string, ctx: ExtractContext): 
 };
 
 /**
- * Extract and parse the module-level comment.
+ * The parsed module comment of a file: the first doc comment with a line that starts with
+ * `@module`, at the top of the file or before a top-level statement. One after the last statement
+ * isn't found.
  *
- * @internal Used by `analyzeTypescriptModule` and `analyzeSvelteModule`'s
- * script handling. Exposed via the `svelte-docinfo/typescript-exports.js`
- * subpath so the Svelte analyzer can reuse it without circular imports, but
- * **not part of the stable barrel export**.
+ * `toModuleDocFields` picks out the fields that `ModuleJson` has, and `warnModuleCommentTags` warns
+ * about the tags that it drops.
  *
- * The module comment is the first `/**` comment with a line starting with
- * `@module`; later ones are ignored. It parses through `parseModuleComment`,
- * so its tags read as a declaration's do and `@module` lines (with any
- * `@module custom-name` rename) are dropped. `toModuleDocFields` projects the
- * result onto `ModuleJson`, and `warnModuleCommentTags` reports the tags it
- * drops.
- *
- * @returns the parsed comment, or `undefined` if no `@module` comment is found
- *   or it holds nothing but `@module`
- * @see [TypeDoc `@module` documentation](https://typedoc.org/documents/Tags._module.html)
+ * @returns `undefined` when there is none, or it has nothing but `@module`
+ * @internal
  */
 export const extractModuleComment = (sourceFile: ts.SourceFile): TsdocParsedComment | undefined => {
 	const fullText = sourceFile.getFullText();
@@ -1564,30 +1460,13 @@ export const extractModuleComment = (sourceFile: ts.SourceFile): TsdocParsedComm
 };
 
 /**
- * Warn `misplaced_tag` for each tag a module comment carries that only
- * describes a declaration: `@param`, `@returns`, `@mutates`, `@throws`,
- * `@default`, `@nodocs`, and `@cssprop` (a component's). `toModuleDocFields`
- * drops them, so in a module comment they do nothing. `@nodocs` applies to
- * declarations and export statements; to omit a module, use exclude patterns.
+ * Warn `misplaced_tag` for each tag in a module comment that only describes a declaration, such as
+ * `@param` or `@nodocs`. `toModuleDocFields` drops those, so they do nothing. A tag that parsing
+ * already dropped, such as an unknown one or a bare `@returns`, gives no warning.
  *
- * Reads the parsed comment, so a tag counts when `parseComment` extracted it:
- * a bare `@returns` or `@throws` with no text is dropped without a warning, as
- * on an overload. Unknown tags drop silently, as on declarations.
- *
- * @param moduleDoc - the module comment as `extractModuleComment` (or a Svelte
- *   extractor) returns it
- * @param diagnosticFile - absolute source id, the form
- *   `normalizeDiagnosticPaths` rewrites to the project-root-relative
- *   `Diagnostic.file` contract. Not a module path — those are relative to
- *   `sourceRoot`, and normalization passes an already-relative path through
- *   untouched, so a module path here ships as a second base for the same file.
- * @mutates diagnostics - appends one `misplaced_tag` per misplaced tag name
- *
- * @internal Split by source, not by file type: `analyzeExports` covers TS
- * files only — it skips a svelte2tsx virtual, where hoisted instance-script
- * comments would read as module comments — so `analyzeSvelteModule` owns all
- * three Svelte sources (instance script, `<script module>`, HTML comment),
- * reading each from the original file.
+ * @param diagnosticFile - the file's absolute path. A `ModuleJson.path` would reach the output as
+ *   it is, though `Diagnostic.file` is relative to the project root
+ * @internal
  */
 export const warnModuleCommentTags = (
 	moduleDoc: TsdocParsedComment | undefined,
@@ -1611,7 +1490,7 @@ export const warnModuleCommentTags = (
 	}
 };
 
-/** The declaration-only tags a parsed module comment carries, in tag order. */
+/** The tags in a parsed module comment that only describe a declaration, each once. */
 const collectDeclarationOnlyTags = (
 	tsdoc: TsdocParsedComment
 ): Array<MisplacedTagDiagnostic['tagName']> => {
@@ -1627,25 +1506,19 @@ const collectDeclarationOnlyTags = (
 };
 
 /**
- * Extract star exports (`export * from './module'` / `'pkg'`) from a source file.
+ * Find what a file re-exports whole with `export * from`: project files as their `ModuleJson.path`,
+ * and packages as written. Each is listed once, in source order.
  *
- * Uses the type checker to resolve module specifiers. Project-local targets that
- * emit a module land in `starExports` as `sourceRoot`-relative paths; ones that
- * emit nothing are omitted, their bindings materialized by the caller
- * (`collectMaterializedStars`). External targets land in `externalStarExports`
- * as written. Each target appears once, at its first statement, so
- * `export *` plus `export type *` over one module is one entry. Unresolvable
- * specifiers (missing package, typo) are silently skipped.
+ * Left out are:
  *
- * A relative `.svelte` target the program has no virtual for is read by path
- * (`ExtractContext.svelteFileStatus`), never through what the checker
- * resolves it to: when it emits a module (the `partial` placeholder of a
- * failed transform) it is a `starExports` entry, which `resolveExportSurface`
- * reports as unresolved; otherwise (gated, never supplied, missing) it is
- * dropped. Such a star is never an `externalStarExports` entry.
+ * - a project file that emits no module, whose names the caller documents itself
+ *   (`collectMaterializedStars`)
+ * - a specifier that doesn't resolve
+ * - a statement with `@nodocs`
  *
- * Statement-level `@nodocs` suppresses the entry — the same rule as the other
- * re-export encodings (same-name edges and renamed aliases).
+ * A relative `.svelte` specifier with no virtual is read by its path, for the reason that
+ * `virtuallessSvelteReExport` gives. It is listed when the file emits a module, which is then the
+ * `partial` one of a failed transform.
  */
 const extractStarExports = (
 	sourceFile: ts.SourceFile,

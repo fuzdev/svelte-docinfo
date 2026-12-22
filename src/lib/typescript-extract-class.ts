@@ -1,16 +1,9 @@
 /**
- * Per-declaration extractor for TypeScript classes.
+ * Extracts a class: its heritage, type parameters, and members.
  *
- * `extractClassInfo` mutates a `DeclarationJsonBuild` with rich metadata
- * derived from the class declaration: heritage clauses, generic parameters,
- * properties, methods, constructors, and accessor pairs (getters/setters
- * merged by name). Called by `analyzeDeclaration` in `typescript-exports.ts`
- * once kind dispatch is settled.
- *
- * @see `typescript-extract-shared.ts` for shared helpers
+ * @see `typescript-extract-shared.ts` for the helpers the extractors share
  *
  * @internal
- *
  * @module
  */
 
@@ -50,21 +43,14 @@ import {
 } from './typescript-extract-shared.ts';
 
 /**
- * Extract class information with rich member metadata. Decorators aren't
- * modeled.
+ * Extract a class onto its declaration. Any other node is left alone. Decorators aren't modeled.
  *
- * A JS class reads as the checker reads it, so it documents like its
- * TypeScript twin: JSDoc modifier tags through `extractModifiers` and
- * `isPrivateMemberDeclaration`, `@extends`/`@implements` tags as heritage
- * (`classExtendsType`, `classImplementsTypes`), and `this.x = …` assignments
- * as members (`collectThisAssignedMembers`).
+ * A JS class documents like the TypeScript class that says the same. JSDoc modifier tags count
+ * (`extractModifiers`, `isPrivateMemberDeclaration`), and so do `@extends` and `@implements` tags
+ * (`classExtendsType`, `classImplementsTypes`). A `this.x = …` assignment declares a member
+ * (`collectThisAssignedMembers`).
  *
- * @internal Used by `analyzeDeclaration` — not part of the public barrel export.
- *
- * @param node - the declaration AST node
- * @param declaration - the declaration to populate
- * @param ctx - the extraction pass's context
- * @mutates declaration - adds extends, implements, genericParams, members
+ * @mutates ctx.diagnostics - adds a `class_member_failed` warning for a member the checker fails on
  */
 export const extractClassInfo = (
 	node: ts.Node,
@@ -390,77 +376,60 @@ export const extractClassInfo = (
 	}
 };
 
-/**
- * A JS class member that only `this.x = …` assignments declare.
- */
+/** A member of a JS class that only `this.x = …` assignments declare. */
 interface ThisAssignedMember {
 	symbol: ts.Symbol;
 	/**
-	 * The assignment that places the member (order, `reactivity`, a failure's
-	 * location): its first in the constructor, else its first.
+	 * The assignment that gives the member its place in the order, its `reactivity`, and the
+	 * location of a failure: the first in the constructor, else the first.
 	 */
 	primary: ts.BinaryExpression;
 	/**
-	 * The assignment whose JSDoc modifier tags the member carries: the
-	 * checker's own declaration of the property (its `valueDeclaration`, the
-	 * first assignment in source order), else the constructor's first
-	 * assignment, else the first.
+	 * The assignment whose JSDoc modifier tags the member carries. It is the checker's declaration
+	 * of the property (its `valueDeclaration`, the first assignment in source order), else the
+	 * first in the constructor, else the first.
 	 */
 	modified: ts.BinaryExpression;
-	/**
-	 * The `@type` the checker types the member by, the first one across the
-	 * symbol's assignments in source order, for `typeInfo` name recovery.
-	 */
+	/** The `@type` that the checker types the member by (`firstWrittenType`). */
 	writtenNode: ts.TypeNode | undefined;
-	/** The member's docs (`collectThisAssignedMembers`). */
 	tsdoc: TsdocParsedComment | undefined;
-	/** Assigned in a static method or block, so a member of the class itself. */
+	/**
+	 * Whether it's assigned in a static method, block, or field, and so is a member of the class
+	 * itself.
+	 */
 	isStatic: boolean;
 }
 
 /**
- * The members a JS class declares by assignment alone, the checker's
- * reading: each `this.x = …` (or `this['x'] = …`) in the constructor, a
- * method, an accessor, or an arrow within one declares a property, a static
- * one in a static method or block. They document like the field a
- * TypeScript twin writes (`x: T`): `kind: 'variable'`, typed by the checker
- * across every assignment (the first `@type` in source order, else a
- * constructor's assignments taking precedence), with that `@type` as the
- * written node for `typeInfo`. Modifiers (`@readonly`, `@protected`) are
- * the ones the checker enforces, from the JSDoc of the property's
- * declaration, its first assignment in source order, so a method written
- * above the constructor can supply them. Docs come from the first documented
- * assignment in the constructor (a static block, for a static), else the
- * first documented one anywhere.
- * Hover joins every assignment's prose instead; one block keeps `docComment`
- * a single author statement.
+ * The members that a JS class declares only by assignment, as the checker reads them. Each
+ * `this.x = …` or `this['x'] = …` counts, in the constructor, a method, an accessor, a static
+ * block, or a field's initializer, and in an arrow function inside one. The member documents like
+ * the field that a TypeScript class would write.
  *
- * A name the class also writes as a member is that member's alone, listed
- * once by the written member. The checker binds no assignment declaration over
- * a member written above it, but an assignment bound before the member (a
- * method, constructor, or static block written above a field) stays one of the
- * symbol's declarations, so a symbol with a written member of this class is
- * skipped.
- * A `@private` on the assignment that supplies the modifiers hides the
- * member, as the checker enforces it and as `private` hides a field
- * (`isPrivateMemberDeclaration`); `this.#x` needs a written `#x` field, so
- * it's already out. Expando assignments outside the class
- * (`A.prototype.x = …`, `A.x = …`) declare nothing here, nor does a
- * non-literal key (`this[k] = …`, the checker's `__computed`).
+ * What the member takes from its assignments:
  *
- * An inherited name (a property the base type declares, not the global
- * `Object`'s or `Function`'s) assigned without a written member stays the
- * base's (`this.name = …` in an `Error` subclass lists nothing), as in a
- * TypeScript twin that assigns it without redeclaring. To document it on the
- * subclass, write a field. This is the twin's reading, not the checker's,
- * which takes an undocumented constructor assignment of an inherited name as
- * the class's own property; one rule keeps the class and a type alias over
- * it agreeing.
+ * - **Type**: the checker's, from the first `@type` in source order, else from the assigned values,
+ *   where the constructor's take precedence.
+ * - **Modifiers** (`@readonly`, `@protected`): from the JSDoc of the first assignment in source
+ *   order, as the checker enforces them. That can be in a method above the constructor. A
+ *   `@private` there hides the member.
+ * - **Docs**: from the first documented assignment in the constructor, or for a static member in a
+ *   static block, else from the first documented one anywhere. An editor hover joins them all, but
+ *   `docComment` is one statement by the author.
  *
- * Order: those the constructor assigns first, each group in source order of
- * its primary assignment. `extractClassInfo` slots them in just ahead of the
- * constructor, where a TypeScript twin declares its fields (a class without
- * one lists them after its written fields and methods, before accessors).
+ * What isn't a member here:
+ *
+ * - A name that the class also writes as a member, which the written one lists.
+ * - A name that a base class declares, so `this.name = …` in an `Error` subclass lists nothing.
+ *   That is how a TypeScript class reads that assigns it without declaring it, though the checker
+ *   takes one that the constructor assigns as the class's own. To document it on the subclass,
+ *   write a field.
+ * - An assignment outside the class (`A.prototype.x = …`, `A.x = …`), or with a key that isn't a
+ *   literal (`this[k] = …`).
+ *
+ * Those that the constructor assigns come first, and each group is in source order.
+ * `extractClassInfo` lists them just before the constructor, where a TypeScript class would declare
+ * them, or after the fields and methods when there is no constructor.
  */
 const collectThisAssignedMembers = (
 	node: ts.ClassDeclaration,
@@ -546,9 +515,7 @@ const collectThisAssignedMembers = (
 		.map(({ inConstructor: _, ...member }) => member);
 };
 
-/**
- * Build the member a `this.x = …` assignment declares (`collectThisAssignedMembers`).
- */
+/** Build the member that a `this.x = …` assignment declares (`collectThisAssignedMembers`). */
 const buildThisAssignedMember = (
 	{ symbol, primary, modified, writtenNode, tsdoc, isStatic }: ThisAssignedMember,
 	node: ts.ClassDeclaration,
@@ -595,9 +562,8 @@ const buildThisAssignedMember = (
 };
 
 /**
- * The `@type` the checker types an assignment-declared symbol by: the first
- * annotated declaration's, in declaration (source) order, a later one only
- * checked against it.
+ * The first `@type`, in source order, on the assignments that declare a symbol. The checker takes
+ * the symbol's type from it and checks later ones against it.
  */
 const firstWrittenType = (decls: ReadonlyArray<ts.Declaration>): ts.TypeNode | undefined => {
 	for (const d of decls) {
@@ -624,7 +590,9 @@ const isThisAssignmentIn = (expr: ts.BinaryExpression, node: ts.ClassDeclaration
 	);
 };
 
-/** Whether `expr` sits in one of `node`'s static blocks (arrows included, as `this` is the class). */
+/**
+ * Whether `expr` sits in one of `node`'s static blocks (arrows included, as `this` is the class).
+ */
 const isInStaticBlockOf = (expr: ts.Node, node: ts.ClassDeclaration): boolean => {
 	for (let n = expr.parent; n !== node; n = n.parent) {
 		if (ts.isClassStaticBlockDeclaration(n)) return n.parent === node;
@@ -641,17 +609,15 @@ const isInConstructorOf = (expr: ts.Node, node: ts.ClassDeclaration): boolean =>
 };
 
 /**
- * A member's name qualified by its side of the class, so a static and an
- * instance member of one name key apart.
+ * A member's name with its side of the class, since a static and an instance member can share one.
  */
 const memberKey = (member: ts.ClassElement, name: string): string =>
 	(ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static ? 'static ' : '') + name;
 
 /**
- * A class's `extends` entry, the checker's reading: the clause's type, or in
- * JS the `@extends {Base<T>}` (`@augments`) tag's beside a clause, so
- * its type arguments show as a TypeScript `extends Base<T>` writes them. A
- * tag without a clause extends nothing, as for the checker.
+ * What a class extends: the type in its `extends` clause, or in JS the one in an
+ * `@extends {Base<T>}` tag beside a clause, since only the tag can write type arguments. A tag
+ * without a clause extends nothing, as for the checker.
  */
 const classExtendsType = (
 	node: ts.ClassDeclaration
@@ -663,8 +629,8 @@ const classExtendsType = (
 };
 
 /**
- * A class's `implements` entries: the clause's types, or in JS the
- * `@implements {A}` tags', which the checker reads there only.
+ * What a class implements: the types in its `implements` clause, and in JS those in its
+ * `@implements {A}` tags.
  */
 const classImplementsTypes = (
 	node: ts.ClassDeclaration

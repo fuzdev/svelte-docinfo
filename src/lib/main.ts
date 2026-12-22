@@ -1,9 +1,9 @@
 #!/usr/bin/env node
 /**
- * CLI entry point for svelte-docinfo.
+ * The `svelte-docinfo` executable: runs `runCli` and exits with its code. Importing this module
+ * runs it.
  *
- * This file is the bin script entry point. The actual CLI implementation
- * is in `cli.ts` which exports `runCli()` for testing.
+ * @see `cli.ts` for the flags and the exit codes
  *
  * @module
  */

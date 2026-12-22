@@ -1,27 +1,18 @@
 /**
- * Alias-registry pre-pass — builds the identity-keyed `AliasRegistry` the
- * `TypeJson` builder consults at nameless positions (see
- * `typescript-extract-type-json.ts` for the registry types, and its
- * `recoveredReference` for when a name is taken from it).
+ * Builds the `AliasRegistry`: the exported type aliases whose names TypeScript drops, such as
+ * `type Foo = z.infer<typeof S>`, each keyed by the type it stands for. The `TypeJson` builder
+ * looks up a type that has no name there, so that it documents as `Foo` and not as its structure.
  *
- * `buildAliasRegistry` walks the export tables of the emitted modules and
- * registers each exported, non-`@nodocs`, non-generic type alias whose alias
- * the checker dropped (`isAliasLostType`) and whose resolved type passes the
- * safety gate (`containsAnonymousComponent`), plus the brands that carry a
- * generic's alias in place of their own (`isRenamedBrand`). It runs before declaration
- * extraction — checker caches make the duplicate `getTypeAtLocation` cheap —
- * and the registry is query-scoped: built per analysis cycle, discarded
- * after, so sessions never pin stale-program type objects.
+ * It's built before any declaration is extracted, once for each analysis, and dropped after. The
+ * keys are the checker's type objects, which mean nothing to another program.
  *
- * Deliberately an exported, independently callable function rather than a
- * private step of `analyzeCore`: the fixture harnesses don't route through
- * `analyzeCore`, so they build and thread the registry themselves — without
- * that seam their committed baselines would silently lock the no-registry
- * path.
+ * `analyzeCore` does this itself. A direct caller of `analyzeModule` or `analyzeSvelteModule` that
+ * passes no registry recovers a name only where an annotation writes it.
  *
- * @internal Used by `analyzeCore` and the test harnesses — not part of the
- * public barrel export.
+ * @see `typescript-extract-type-json.ts` for the registry's types, and for when a name is taken
+ *   from it (`recoveredReference`)
  *
+ * @internal
  * @module
  */
 
@@ -48,55 +39,40 @@ import {
 	type AliasRegistryEntry
 } from './typescript-extract-type-json.ts';
 
-/**
- * One emitted module offered to the pre-pass: the program's source file (for a
- * Svelte module, the svelte2tsx *virtual* — `program.getSourceFile` returns
- * `undefined` for a raw `.svelte` id, so the caller resolves through
- * `virtualPath`) and its `ModuleJson.path`, which becomes
- * `AliasRegistryEntry.module` and ships verbatim on recovered reference
- * nodes — `analyzeCore` derives it with the same `extractPath` call that
- * mints `ModuleJson.path`, and `normalizeModulePathsInTypes` deliberately
- * skips the `module` key, so a caller passing anything else (an absolute
- * path, a virtual-suffixed one) would publish it unrewritten.
- */
+/** An emitted module whose aliases can register. */
 export interface AliasRegistrySource {
+	/** The program's file. For a Svelte module it's the svelte2tsx virtual. */
 	sourceFile: ts.SourceFile;
+	/**
+	 * The module's `ModuleJson.path`, exactly. It becomes the `module` of every reference recovered
+	 * to one of its aliases, and nothing rewrites it later, so any other path would reach the
+	 * output.
+	 */
 	modulePath: string;
 }
 
 /**
- * Depth bound for the safety-gate walk, alongside the seen-set. The walk
- * follows only union/intersection members and array/tuple/reference type
- * arguments, never properties, and stops at any aliased or anonymous
- * component, so a cyclic lost object type (what a getter-based recursive
- * schema infers) qualifies at its root without descending. The set is
- * defensive against revisiting a shared component; the bound stops a
- * deeply nested container from registering: past it the alias stays
- * unregistered and `alias_lost` reports it.
+ * How deep `containsAnonymousComponent` looks into nested unions, tuples, arrays, and type
+ * arguments. An alias whose anonymous part is deeper than this doesn't register, and `alias_lost`
+ * reports it.
  */
 const MAX_GATE_WALK_DEPTH = 10;
 
 /**
- * The safety gate: whether a type recursively contains at least one component
- * the checker cannot name — an anonymous object/function/mapped shape, keyed
- * on `namedSymbolName`'s `__`-prefix rule (never `ObjectFlags.Anonymous`: real
- * inferred schema outputs, zod's and valibot's, are `Mapped | Instantiated`,
- * not `Anonymous`).
+ * Whether a type is safe and worth registering: it is, or is composed of, an object, function, or
+ * mapped shape with no name.
  *
- * Two things ride on it:
+ * **Safe**, because the registry matches by identity. Each place that writes an object type makes a
+ * type object of its own, and so does a union or tuple that contains one, so a match has the same
+ * origin. A type made only of shared parts is itself shared: every `string | number` in the project
+ * is one object, and so is every `string[]`. Registering one would put the alias's name on all of
+ * them.
  *
- * - **Identity safety.** Object types are origin-unique — structurally
- *   identical but separately written types are distinct type objects — and a
- *   union/tuple/instantiation containing one inherits that uniqueness, so an
- *   identity match means genuinely the same origin. Interned compositions of
- *   interned parts (primitive unions — a schema-derived `string | number` is
- *   the *same object* as an unrelated site's; unlabeled primitive tuples;
- *   `string[]`) must never register, or the registry would relabel every
- *   unrelated occurrence in the project.
- * - **Worthwhileness.** A nameless-but-readable composition of named types
- *   (`User | null`) is identity-accurate to relabel but gratuitous — the
- *   expansion already prints names, so a nameable component stops the walk
- *   instead of qualifying.
+ * **Worth it**, because a composition of named types, such as `User | null`, already reads well. So
+ * the walk doesn't look inside a part with a name, except at its type arguments.
+ *
+ * "No name" is `namedSymbolName`'s rule, not `ObjectFlags.Anonymous`. The type that a schema
+ * library infers can be an instantiated mapped type, which doesn't have that flag.
  */
 const containsAnonymousComponent = (
 	type: ts.Type,
@@ -133,11 +109,12 @@ const containsAnonymousComponent = (
 	return false;
 };
 
-/** Whether a declaration node carries `@nodocs` — the one exclusion check for all three JSDoc positions the walk reads. */
 const hasNodocs = (node: ts.Node): boolean =>
 	parseComment(node, node.getSourceFile())?.nodocs === true;
 
-/** Whether `next` beats `incumbent` under the global-single-winner tie-break. */
+/**
+ * Whether `next` replaces `incumbent` as the one name for their type (see `buildAliasRegistry`).
+ */
 const winsTieBreak = (next: AliasRegistryEntry, incumbent: AliasRegistryEntry): boolean => {
 	const byName = compareStrings(next.name, incumbent.name);
 	if (byName !== 0) return byName < 0;
@@ -145,39 +122,26 @@ const winsTieBreak = (next: AliasRegistryEntry, incumbent: AliasRegistryEntry): 
 };
 
 /**
- * Build the alias registry for one analysis cycle.
+ * Build the alias registry for one analysis. It is valid only for types from `checker`.
  *
- * Registration walks each source's export table and registers an export when
- * it:
+ * An export of a source registers when it is:
  *
- * - survives the svelte2tsx filters on virtuals (`default` and generated
- *   `$$`/`__sveltets_` names skipped, and stray HTML-comment typedefs,
- *   `isStrayComponentTypedef`)
- * - is declared in the file (star-projected bindings skipped, mirroring
- *   `analyzeExports`'s locality rule)
- * - resolves — through local export clauses, `@nodocs`-free ones only — to a
- *   type alias (`isTypeAliasLike`: a `TypeAliasDeclaration` or a JSDoc
- *   `@typedef`/`@callback`) in the *same* file (a re-export of another module's
- *   alias registers from that module when it's emitted, and never when it's
- *   gated — gated aliases have no doc page for a reference to land on;
- *   merged value+type symbols select the type-space node via
- *   `selectDeclarationNode`)
- * - is non-generic (instantiations are per-argument type objects — the
- *   declared type of a generic alias never matches a use site)
- * - carries no `@nodocs` on either declaration of a merged pair
- * - is alias-lost (`isAliasLostType`) and passes the safety gate, or is a
- *   brand carrying its generic's alias (`isRenamedBrand`), which needs no gate
+ * - a type alias (`isTypeAliasLike`), including one whose name also has a value
+ * - declared in the same file. A re-exported alias registers from its own module, or not at all
+ *   when the output leaves that module out, since a reference would have nothing to link to.
+ * - not generic. A generic alias's own type is never the type at a use site, where its parameters
+ *   are filled in.
+ * - without `@nodocs`, on the alias, on the value it's merged with, and on a local
+ *   `export {…}` statement
+ * - lost: the checker dropped its name (`isAliasLostType`), and the type is safe to match by
+ *   identity (`containsAnonymousComponent`). A brand that prints under its generic's name
+ *   (`isRenamedBrand`) also registers, and needs neither.
  *
- * Ambiguity — two aliases over one lost type (`type A = z.infer<typeof S>`
- * beside `type B` of the same, `z.infer` vs `z.output`, cross-module,
- * `type A = B` over a lost `B`) resolves to a **global single winner** via
- * `compareStrings` on name then module, so one type documents under one name
- * everywhere (coherent cross-linking, deterministic regardless of iteration
- * order). The member-set side index is derived from the settled winners, so
- * the two indexes can't disagree.
+ * In a Svelte virtual, the names that svelte2tsx generates and typedefs from an HTML comment
+ * (`isStrayComponentTypedef`) are skipped.
  *
- * @param sources - the emitted modules (Svelte modules via their virtuals — see `AliasRegistrySource`)
- * @param checker - the program's type checker (registry entries are valid exactly as long as this checker's types are)
+ * When several aliases stand for one type, the first by name wins, then the first by module path
+ * (`compareStrings`). So the type has one name everywhere, whatever the order of `sources`.
  */
 export const buildAliasRegistry = (
 	sources: ReadonlyArray<AliasRegistrySource>,

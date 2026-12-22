@@ -569,7 +569,8 @@ export const parseCsspropTagText = (text: string): TsdocCssProperty | undefined 
  * These JSDoc nodes have docs of their own:
  *
  * - a `@typedef` or `@callback` tag: the alias's docs (`parseTypedefComment`)
- * - a `@callback`'s signature: its `@param` and `@returns` descriptions
+ * - a `@callback`'s signature: its `@param` and `@returns` descriptions, though the output drops
+ *   the `@returns` one
  * - an `@overload`'s signature: that overload's docs
  * - a `@property` or `@param` tag that declares a member: its description, as `text`
  *

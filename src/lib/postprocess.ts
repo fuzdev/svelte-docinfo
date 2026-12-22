@@ -1,22 +1,14 @@
 /**
- * Post-processing for analyzed library metadata.
+ * The passes over analyzed modules as a set: linking re-exports, filling component aliases, finding
+ * duplicate names, sorting, and resolving what a module exports.
  *
- * These functions transform analysis results after module-level analysis is complete:
+ * Every function is pure. One that changes a module or declaration returns a copy, and what it
+ * leaves alone is the same object as in the input.
  *
- * 1. **Validation** — `findDuplicates` checks the opt-in flat-namespace constraint
- * 2. **Transformation** — `mergeReExports` resolves re-export relationships,
- *    `resolveComponentAliases` fills component aliases from their canonicals,
- *    `computeDependents` builds bidirectional dependency graphs
- * 3. **Output** — `sortModules` prepares deterministic output (`compareStrings`
- *    is the one comparator for all output ordering)
- * 4. **Queries** — `resolveExportSurface` combines a module's declarations and
- *    re-export facts into its full export surface
+ * An analysis already runs the linking passes on its output. Call them for a list of modules that
+ * you put together or edit yourself.
  *
- * Every function here is pure — transformation passes return new arrays with
- * structural sharing (unchanged objects flow through `===`-equal) and never
- * mutate their input.
- *
- * @see `analyze-core.ts` for the phase-2 pipeline that runs these
+ * @see `analyze-core.ts` for where an analysis runs them
  *
  * @module
  */
@@ -25,11 +17,7 @@ import type { ComponentDeclarationJson, DeclarationJson, ModuleJson } from './ty
 import type { SourceFileInfo } from './source.ts';
 import { toPosixPath } from './paths.ts';
 
-/**
- * Posixify every entry in `arr`. Returns the same array reference when no
- * entry needed normalization, so identity-equality short-circuits in
- * `computeDependents`'s no-rewrite branch.
- */
+/** Convert every entry with `toPosixPath`. Returns `arr` itself when none changed. */
 const posixifyArray = (
 	arr: ReadonlyArray<string> | undefined
 ): ReadonlyArray<string> | undefined => {
@@ -46,10 +34,7 @@ const posixifyArray = (
 };
 
 /**
- * Map `fn` over a module's declarations with structural sharing: when `fn`
- * returns every declaration identity-unchanged, the module flows through
- * `===`-equal; otherwise a module copy carries the new declarations array.
- * The one owner of the copy-iff-changed rule for the phase-2 passes.
+ * Map `fn` over a module's declarations. Returns `mod` itself when `fn` returned each unchanged.
  */
 const mapModuleDeclarations = (
 	mod: ModuleJson,
@@ -64,20 +49,16 @@ const mapModuleDeclarations = (
 	return changed ? { ...mod, declarations } : mod;
 };
 
-/**
- * A duplicate declaration with its full metadata and module path.
- */
+/** One of the declarations that share a name. */
 export interface DuplicateDeclaration {
-	/** The full declaration metadata. */
 	declaration: DeclarationJson;
-	/** Module path where this declaration is defined. */
+	/** The `ModuleJson.path` of the module that the declaration is in. */
 	module: string;
 }
 
 /**
- * Build the `(module, name)` → declaration lookup used for `aliasOf`-chain
- * walking. Key format: `` `${modulePath}\n${name}` `` — `\n` can't appear in
- * either part.
+ * Every declaration by its module and name, for following `aliasOf`. A key is the module path, a
+ * newline, and the name, since a newline is in neither.
  */
 const buildDeclarationIndex = (modules: Array<ModuleJson>): Map<string, DeclarationJson> => {
 	const byIdentity: Map<string, DeclarationJson> = new Map();
@@ -90,14 +71,12 @@ const buildDeclarationIndex = (modules: Array<ModuleJson>): Map<string, Declarat
 };
 
 /**
- * Resolve a declaration to its canonical identity. A same-name re-export of
- * an intermediate rename produces an alias pointing at another alias, so a
- * single hop isn't enough — follow the chain through declarations present in
- * the index. The terminal is the declaration *object* when it's in the set
- * (object identity keeps two same-`(module, name)` declarations distinct in
- * pathological inputs), else the dangling `(module, name)` key (two aliases
- * of the same absent canonical still resolve to one identity). The visited
- * set guards malformed cyclic input.
+ * What a declaration is, once its `aliasOf` chain is followed. A chain can be longer than one step,
+ * when a module re-exports another's rename.
+ *
+ * It is the last declaration, compared as an object, so two declarations with the same module and
+ * name stay distinct. When the chain leaves `modules` it's the missing one's key, so two aliases of
+ * it still compare equal. A cycle, which only malformed input has, also ends in a key.
  */
 const resolveCanonicalIdentity = (
 	byIdentity: Map<string, DeclarationJson>,
@@ -118,24 +97,19 @@ const resolveCanonicalIdentity = (
 };
 
 /**
- * Find duplicate declaration names across modules.
+ * The names that more than one thing is declared under, across all modules, each with every
+ * declaration of that name.
  *
- * A duplicate is two *different things* sharing a name in the flat namespace.
- * Occurrences are compared by canonical identity — `aliasOf` chains are
- * resolved first, so an alias and its canonical (or two aliases of the same
- * canonical) are one thing, not a collision. Documenting a same-name re-export
- * (which synthesizes an alias) or re-exporting a component under its own name
- * (`export {default as Foo} from './Foo.svelte'`) therefore doesn't flag.
- * When a name does flag, all occurrences are reported, aliases included.
+ * An alias and what it re-exports are one thing, and so are two aliases of the same declaration, so
+ * neither makes a duplicate. But when a name is duplicated, its aliases are listed too. The name
+ * `'default'` is skipped, since every module can have its own.
  *
- * The analysis entry points run this only under the opt-in `onDuplicates`.
- *
- * @returns `Map` of declaration names to their `DuplicateDeclaration` occurrences (only includes duplicates)
+ * An analysis runs this only with `onDuplicates`.
  *
  * @example
  * ```ts
  * const duplicates = findDuplicates(modules);
- * duplicates.get('parse'); // [{declaration, module: 'a.ts'}, {declaration, module: 'b.ts'}]
+ * duplicates.get('parse'); // => [{declaration, module: 'a.ts'}, {declaration, module: 'b.ts'}]
  * ```
  */
 export const findDuplicates = (
@@ -183,16 +157,11 @@ export const findDuplicates = (
 };
 
 /**
- * Case-insensitive string comparator for deterministic output ordering.
+ * The comparator for every alphabetical order in the output. It ignores case, then orders strings
+ * that differ only in case by code unit, so only equal strings compare equal.
  *
- * Case-folded comparison first (so `Analyze` and `analyze` sort together
- * instead of all uppercase before all lowercase), then a code-unit tiebreak —
- * so equal-ignoring-case strings still compare unequal and the result is an
- * exact total order. Unlike `localeCompare` (host-locale/ICU-dependent, so
- * byte-identical input can serialize in different orders on different
- * machines), both passes use Unicode default mappings only and are
- * environment-independent. All output ordering goes through this comparator —
- * never bare `localeCompare` or default `Array.prototype.sort`.
+ * Use it, and not `localeCompare`, whose order depends on the machine's locale, or a bare `sort`,
+ * which puts every uppercase letter before every lowercase one.
  */
 export const compareStrings = (a: string, b: string): number => {
 	const af = a.toLowerCase();
@@ -202,54 +171,26 @@ export const compareStrings = (a: string, b: string): number => {
 	return a < b ? -1 : a > b ? 1 : 0;
 };
 
-/**
- * Sort modules alphabetically by path for deterministic output and cleaner diffs.
- *
- * Case-insensitive order (`compareStrings`) so the output is environment-independent.
- *
- * @param modules - the modules to sort
- * @returns a new sorted array (does not mutate input)
- */
+/** The modules sorted by path (`compareStrings`), as a new array. */
 export const sortModules = (modules: Array<ModuleJson>): Array<ModuleJson> => {
 	return modules.slice().sort((a, b) => compareStrings(a.path, b.path));
 };
 
 /**
- * Build `alsoExportedFrom` arrays from the modules' forward re-export edges.
+ * Fill each declaration's `alsoExportedFrom` from the modules' `reExports`, which hold the same
+ * edges from the other side. An edge to a module or declaration that isn't in `modules` is skipped.
  *
- * Each module carries its same-name re-export edges as `ModuleJson.reExports`
- * (collected in phase 1); this phase-2 pass inverts them onto the canonical
- * declarations so both directions of the same fact are queryable. Edges whose
- * canonical module or declaration is absent from `modules` are skipped — the
- * forward entry remains without a back-link.
+ * Entries already there are kept, and the result is sorted without repeats, so running this again
+ * changes nothing.
  *
- * Component-only fields on renamed component aliases (`props`,
- * `acceptsChildren`, etc.) are populated separately by `resolveComponentAliases`
- * — call it after this function. They split because they touch disjoint fields
- * and have different inputs.
- *
- * Pure: the input array and its objects are never mutated. Modules and
- * declarations that gain no back-link flow through `===`-equal (structural
- * sharing), so a re-run over already-merged output returns the same object
- * references. New re-exporters union with existing `alsoExportedFrom` entries
- * (deduped + sorted), keeping repeated merges idempotent by content.
- *
- * @param modules - the analyzed modules. Must be parsed `ModuleJson`s — wire
- *   JSON strips empty arrays, so run raw JSON through
- *   `AnalyzeResultJson.parse` first or `reExports` may be `undefined`
- * @returns a new array; declarations with new back-links are copies with
- *   `alsoExportedFrom` unioned, everything else is the input object
+ * @param modules - parsed modules. Pass serialized output through `parseAnalyzeResult` first, since
+ *   it leaves out empty arrays
  *
  * @example
  * ```ts
- * // helpers.ts exports: foo, bar
- * // index.ts does: export {foo, bar} from './helpers.js'
- * // (so index.ts's ModuleJson carries reExports:
- * //   [{name: 'foo', module: 'helpers.ts'}, {name: 'bar', module: 'helpers.ts'}])
- * //
+ * // index.ts has: export {foo} from './helpers.ts'
  * const merged = mergeReExports(modules);
- * // - helpers.ts foo declaration gets: alsoExportedFrom: ['index.ts']
- * // - helpers.ts bar declaration gets: alsoExportedFrom: ['index.ts']
+ * // the declaration of `foo` in helpers.ts now has alsoExportedFrom: ['index.ts']
  * ```
  */
 export const mergeReExports = (modules: Array<ModuleJson>): Array<ModuleJson> => {
@@ -293,34 +234,19 @@ export const mergeReExports = (modules: Array<ModuleJson>): Array<ModuleJson> =>
 };
 
 /**
- * Copy props/acceptsChildren/lang/etc. from canonical component declarations
- * onto synthesized component-aliased declarations.
+ * Fill each re-exported component's alias, such as `Foo` for
+ * `export {default as Foo} from './X.svelte'`, from the component it points at.
  *
- * Renamed Svelte component re-exports (`export {default as Foo} from './X.svelte'`)
- * are emitted as `kind: 'component'` placeholders by `analyzeExports`, with `aliasOf`
- * pointing at the canonical. The canonical's component-specific fields are only
- * available after `analyzeSvelteModule` synthesizes the canonical declaration, so
- * the copy happens here in phase 2 once all modules are analyzed.
+ * What describes the component itself (its props, generics, custom properties, and the like) is
+ * replaced. The doc fields are filled only where the alias has none, so a comment on the re-export
+ * statement wins. An alias whose component isn't found stays as it is.
  *
- * Call this *after* `mergeReExports` — both walk the same modules array but
- * read/write disjoint fields, so order between them only matters for clarity.
+ * An analysis needs this pass because a module can be analyzed before the component that it
+ * re-exports.
  *
- * Pure: the input array and its objects are never mutated. Aliases with a
- * resolvable canonical are replaced by filled copies (canonical field values
- * are shared by reference, not cloned); everything else flows through
- * `===`-equal.
- *
- * Doc-comment fields fill gaps only: local doc fields applied to the alias
- * before phase 2 (from JSDoc on the re-export statement) stick.
- *
- * @param modules - the analyzed modules (parsed `ModuleJson`s)
- * @param contextModules - canonical-lookup-only modules that never appear in
- *   output — gated component canonicals (the `internal/` convention) analyzed
- *   as fill context by `analyzeCore`. An alias whose `aliasOf.module` is
- *   gated fills from here; an emitted module with the same path (impossible
- *   by construction) would win the lookup
- * @returns a new array with component-only fields filled on aliased component
- *   declarations
+ * @param modules - parsed modules (see `mergeReExports`)
+ * @param contextModules - modules to look components up in that aren't returned, for components
+ *   that the output leaves out, such as those in `internal/`. `modules` wins when both have a path
  */
 export const resolveComponentAliases = (
 	modules: Array<ModuleJson>,
@@ -389,27 +315,19 @@ export const resolveComponentAliases = (
 };
 
 /**
- * Compute bidirectional dependencies from source files.
+ * Add `dependents` to each file: the ids of the files that have it in their `dependencies`, sorted
+ * (`compareStrings`). A file that nothing depends on gets no `dependents`, and a dependency that
+ * isn't in `files` is ignored.
  *
- * If file A has file B in its `dependencies`, file B gets file A in its
- * `dependents`. Dependents are derived solely from the forward `dependencies`
- * edges within `files` (`SourceFileInfo` carries no `dependents` field);
- * edges to files outside the set are ignored.
- *
- * Returns new `SourceFileInfo` objects when computed dependents exist or when
- * paths needed posixification; otherwise the original input objects flow
- * through `===`-equal (fast path for session callers, who already pass POSIX
- * paths and may have no inferable dependents for a given file).
- *
- * @param files - source files with optional dependency information
- * @returns new array with bidirectional dependencies computed
+ * Paths are compared, and returned, with forward slashes.
  *
  * @example
  * ```ts
- * // Input: Calculator.svelte has dependencies: [math.ts]
- * // Output: Calculator.svelte has dependencies: [math.ts]
- * //         math.ts has dependents: [Calculator.svelte]
- * const filesWithBidirectional = computeDependents(files);
+ * computeDependents([
+ *   {id: '/a.ts', content: '', dependencies: ['/b.ts']},
+ *   {id: '/b.ts', content: ''},
+ * ]);
+ * // => the second file now has dependents: ['/a.ts']
  * ```
  */
 export const computeDependents = (
@@ -472,60 +390,76 @@ export const computeDependents = (
 	});
 };
 
-/**
- * One name on a module's resolved export surface.
- */
+/** One name that a module exports (see `resolveExportSurface`). */
 export interface ExportSurfaceEntry {
 	/**
-	 * Exported name, in the docinfo model's terms — Svelte components appear
-	 * under their filename-derived name (the model's convention for default
-	 * exports of `.svelte` files), not `'default'`.
+	 * The exported name. The component of a Svelte file has its file's name, not `'default'`, as in
+	 * the rest of the output.
 	 */
 	name: string;
 	/**
-	 * How the name reaches this module's surface: an own declaration
-	 * (including synthesized aliases), a same-name re-export edge, a direct
-	 * external re-export, or projection through `export * from './x'`.
+	 * How the module comes to export the name:
+	 *
+	 * - `'declaration'`: it has a declaration of that name, which can be an alias (`aliasOf`)
+	 * - `'reExport'`: a same-name re-export (`ModuleJson.reExports`)
+	 * - `'external'`: a re-export straight from a package (`ModuleJson.externalReExports`)
+	 * - `'star'`: `export * from` another module, whichever way that one exports it
 	 */
 	via: 'declaration' | 'reExport' | 'external' | 'star';
-	/** Canonical module path, when known (`undefined` for external entries). */
+	/**
+	 * The `ModuleJson.path` of the module that `declaration` is in. For an alias that is the module
+	 * with the alias, and `declaration.aliasOf` leads on to the original. Absent for a name from a
+	 * package.
+	 */
 	module?: string;
-	/** The canonical declaration, when present in the analyzed set. */
+	/**
+	 * The declaration behind the name. Absent for a name from a package, and when `module` or its
+	 * declaration isn't in the output, as with a `@nodocs` one.
+	 */
 	declaration?: DeclarationJson;
-	/** Package specifier for external entries (as written in the statement). */
+	/** For a name from a package, the specifier as written. */
 	specifier?: string;
-	/** Name inside the external package when renamed. */
+	/** For a name from a package, its name there when the re-export renames it. */
 	originalName?: string;
-	/** Type-only re-export — the name is erased at runtime. */
+	/**
+	 * `true` for a type-only re-export, which exports nothing at runtime. Only one that
+	 * `ModuleJson.reExports` or `externalReExports` records can be marked. One recorded as a
+	 * declaration alone, such as `export type {A as B}`, isn't, and neither is what an
+	 * `export type *` brings in.
+	 */
 	typeOnly?: boolean;
-	/** For star-projected entries: the `starExports` target the name arrived through. */
+	/**
+	 * For a `'star'` entry, the entry of this module's `starExports` that the name comes through.
+	 * It differs from `module` when that one re-exports it in turn.
+	 */
 	starFrom?: string;
 }
 
-/**
- * A module's resolved export surface — see `resolveExportSurface`.
- */
+/** Everything a module exports (see `resolveExportSurface`). */
 export interface ExportSurface {
-	/** Surface entries, sorted by `name` (case-insensitive order, `compareStrings`). */
+	/**
+	 * One entry for each name, sorted by name (`compareStrings`). For two exports that share a name,
+	 * see `resolveExportSurface`.
+	 */
 	entries: Array<ExportSurfaceEntry>;
 	/**
-	 * Star targets (own or transitive) whose projected names are unknown, so
-	 * the surface is incomplete: ones absent from `modules` (a filtered list,
-	 * modules assembled by hand — a whole analysis result's `starExports` only
-	 * name modules it contains), and `partial` placeholders, such as a
-	 * component that failed to transform.
+	 * The modules reached through `export * from` whose exports aren't known, sorted. When there
+	 * are any, `entries` can be incomplete. Such a module is missing from `modules`, or is
+	 * `partial`, a Svelte file that couldn't be transformed.
+	 *
+	 * The full output of an analysis only has the second kind.
 	 */
 	unresolvedStarExports: Array<string>;
 	/**
-	 * External star specifiers reachable from this module (own or transitive)
-	 * — their projected names are unknowable without analyzing the package.
+	 * The packages reached through `export * from`, as written, sorted. `entries` has none of their
+	 * names, since packages aren't analyzed.
 	 */
 	externalStarExports: Array<string>;
 }
 
 interface InternalSurfaceEntry {
 	entry: ExportSurfaceEntry;
-	/** Canonical identity for ES ambiguity comparison across stars. */
+	/** What the name stands for, to tell whether two stars export the same thing. */
 	identity: DeclarationJson | string;
 }
 
@@ -536,41 +470,29 @@ interface InternalSurface {
 }
 
 /**
- * Resolve a module's full export surface from the analyzed model, applying
- * ES module semantics to star exports.
+ * Everything a module exports: its own declarations, its re-exports, and what its `export *`
+ * statements bring in from other modules, through any number of them.
  *
- * Combines the module's own `declarations` (including synthesized aliases),
- * `reExports` edges, `externalReExports`, and transitively-resolved
- * `starExports` into one deduped, name-sorted list. The ES rules applied to
- * star projection:
+ * Stars work as in JS:
  *
- * - explicit exports (declarations, edges, externals) shadow star-projected
- *   names
- * - a name projected by two stars that resolve to *different* canonicals is
- *   ambiguous and excluded (same canonical through a diamond is included
- *   once)
- * - `default` is never star-projected — including canonical Svelte component
- *   declarations, which represent their file's default export. (Caveat: a
- *   star-projected re-export edge whose canonical is a component is treated
- *   as a default-slot re-export and skipped; a `<script module>` const
- *   sharing the component's exact name would be skipped with it.)
+ * - A name that the module exports itself wins over one from a star.
+ * - A name that two stars bring in is left out when it stands for two different things, and listed
+ *   once when it's the same thing.
+ * - A default export isn't brought in, a Svelte file's component included.
+ * - When modules star-export each other in a cycle, the way back adds nothing.
  *
- * A Position-3 alias and its `reExports` edge are the same fact — the
- * declaration entry wins, inheriting the edge's `typeOnly`.
+ * What can't be known is reported in `unresolvedStarExports` and `externalStarExports`. Exports
+ * that the output doesn't record are missing with no trace. A `@nodocs` export is one, so a star's
+ * name that it shadows is listed. `ExternalReExportJson` names some others.
  *
- * Cyclic star graphs terminate by contributing nothing along the back-edge
- * (an approximation of ES fixpoint resolution — fine in practice). Surfaces
- * resolved inside a cycle are path-relative and not memoized, so sibling
- * star paths resolve independently rather than inheriting them. Star
- * targets missing from `modules` or `partial` (a placeholder whose bindings
- * are unknown) are reported in `unresolvedStarExports` rather than guessed
- * at; `externalStarExports` aggregates external star
- * specifiers reachable from the module, whose names are unknowable.
+ * A component can share its name here with another export, since it takes its file's name in place
+ * of `'default'`. Only one of them gets an entry: over a component, a `<script module>` export of
+ * its file, and of two re-exports, the first in `reExports`. So a star can list the name when the
+ * module it's from re-exports only the default.
  *
- * @param modules - the analyzed modules (parsed `ModuleJson`s — run wire
- *   JSON through `AnalyzeResultJson.parse` first)
- * @param path - the module to resolve, as a `ModuleJson.path` value
- * @returns the resolved surface, or `null` when `path` isn't in `modules`
+ * @param modules - parsed modules (see `mergeReExports`)
+ * @param path - the module's `ModuleJson.path`
+ * @returns `null` when `path` isn't in `modules`
  */
 export const resolveExportSurface = (
 	modules: Array<ModuleJson>,
@@ -611,7 +533,8 @@ export const resolveExportSurface = (
 		// 1. Own declarations — including synthesized aliases and `default`
 		const edgesByName = new Map(mod.reExports.map((e) => [e.name, e]));
 		for (const declaration of mod.declarations) {
-			// A Position-3 alias duplicates its edge; carry the edge's typeOnly
+			// An alias made for a documented same-name re-export duplicates its edge; carry the
+			// edge's `typeOnly`
 			const matchingEdge =
 				declaration.aliasOf &&
 				edgesByName.get(declaration.name)?.module === declaration.aliasOf.module

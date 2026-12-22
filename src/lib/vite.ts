@@ -1,51 +1,39 @@
 /**
- * Vite plugin for svelte-docinfo.
+ * The Vite plugin. It serves the analysis of a project's source files as the module
+ * `virtual:svelte-docinfo`, and in dev it analyzes again as they change.
  *
- * Drives a long-lived `AnalysisSession` against a debounce-batched watcher.
- * Every file change funnels into a `pendingChanges` Map and flushes via one
- * `setFiles` + one `query` per debounce window — multi-file editor saves
- * collapse to a single re-analysis instead of N serialized round-trips.
- *
- * A re-analysis that changes the output invalidates the virtual module and
- * reloads the page (the module is data its importers derive state from, so
- * there's no in-place HMR update); `setFiles`'s `changedIds` skip re-analysis
- * when nothing changed. The watcher gates on `isSource(file) || session.has(file)`.
- *
- * Only the files discovery selected are inputs that emit modules (`inputIds`).
- * Any other file's edit is passed with the context role, so it refreshes the
- * checker's view without becoming a module, and a file that appears becomes
- * an input only if a fresh discovery pass selects it. The aim is dev output
- * matching a cold build of the same tree.
- *
- * Dev server lifecycle (details in the comments on `server`, `adoptedServers`,
- * `invalidateAndReload`, and `buildEnd`):
- *
- * - Requires Vite 6+: dev uses only the per-environment server APIs (module
- *   graphs, the client hot channel, the client `pluginContainer` as resolver),
- *   so it runs clean under Vite's `future` removal flags, and
- *   `configureServer` throws without `server.environments`.
- * - Changed output is invalidated in every environment graph that loaded the
- *   virtual module, then the client gets a `full-reload`.
- * - One server at a time: `configureServer` only records a server, and its
- *   client environment's `buildStart` adopts it once it starts. A restart that
- *   reuses the plugin (inline plugins) and fails before its new server starts
- *   leaves the plugin on the old server, which Vite keeps running. Watcher
- *   events from a server never adopted are dropped.
- * - `buildEnd` disposes only the session its own environment's `buildStart`
- *   created, since a middleware-mode restart runs the new `buildStart` before
- *   the old `buildEnd`.
- *
- * Consumers import the analysis result:
+ * Import the result anywhere in the app:
  *
  * ```ts
  * import {modules, diagnostics} from 'virtual:svelte-docinfo';
  * ```
  *
- * For TypeScript support, add to your `app.d.ts`:
+ * For its types, add this to `app.d.ts`:
  *
  * ```ts
  * /// <reference types="svelte-docinfo/virtual-svelte-docinfo.js" />
  * ```
+ *
+ * In dev the plugin keeps one `AnalysisSession` and passes it the files that change, in batches
+ * (`hmrDebounceMs`). When the output differs, it invalidates the virtual module in every
+ * environment that loaded it, and reloads the page if the browser loaded it. The module is data
+ * that its importers compute values from, so there is no update in place.
+ *
+ * Dev output should match a fresh build of the same tree, so only the files that discovery selects
+ * become modules. An edit to any other file the session owns only refreshes what the checker sees.
+ * A file that appears runs discovery again.
+ *
+ * These rules cover the dev server's lifecycle:
+ *
+ * - Dev uses only the server APIs that Vite 6 added per environment, so it gives no warning under
+ *   Vite's `future` flags. `configureServer` throws when `server.environments` is missing.
+ * - The plugin serves one server at a time. `configureServer` only records a server. The
+ *   `buildStart` of its client environment adopts it, once the server starts.
+ * - When a restart reuses the plugin object and fails before the new server starts, the plugin
+ *   stays on the old server, which Vite keeps running. Watcher events from a server that was never
+ *   adopted are dropped.
+ * - `buildEnd` disposes only the session that its own environment's `buildStart` created. A
+ *   middleware-mode restart runs the new `buildStart` before the old `buildEnd`.
  *
  * @example
  * ```ts
@@ -92,83 +80,109 @@ const RESOLVED_VIRTUAL_ID = '\0virtual:svelte-docinfo';
 /** Stable resolver identity for Vite's plugin-container resolver in dev mode. */
 const VITE_DEV_IDENTITY = 'vite-plugin-container';
 
-/** Options for the `svelteDocinfo` Vite plugin. */
+/** An option that can't be used throws at startup, with a message that says why. */
 export interface VitePluginSvelteDocinfoOptions {
 	/**
-	 * Absolute path to project root directory.
-	 * Defaults to Vite's resolved `config.root`.
+	 * The project's root directory, which every other path and pattern here is relative to. A
+	 * relative one resolves against the working directory.
+	 *
+	 * In dev, Vite watches its own `root`, so an edit to a source file outside it can go unnoticed.
+	 *
+	 * @default Vite's `root`
 	 */
 	projectRoot?: string;
 	/**
-	 * Glob patterns to include, relative to `projectRoot`. Collapses
-	 * `discovery: 'auto'` to glob (combining with `'exports'` throws at
-	 * config-resolve time), and each pattern's static base widens
-	 * `sourceOptions.sourcePaths` so the matched files emit modules and the
-	 * watcher tracks them (see `createSourceOptionsWithInclude`).
+	 * Globs for the files to analyze, relative to `projectRoot`, or absolute inside it. Files they
+	 * match outside `sourceOptions.sourcePaths` are documented too, since the directory each
+	 * pattern starts from joins those paths. That can change the module paths, which are relative
+	 * to the directory the source paths share.
+	 *
+	 * Left out, `discovery` decides which files are found.
 	 */
 	include?: Array<string>;
 	/**
-	 * Glob patterns to exclude, applied at both discovery and analysis time —
-	 * supersedes `sourceOptions.exclude` whole (no merge; the callback form
-	 * still receives the built-in defaults). An array replaces the defaults, a
-	 * callback extends them — see `ExcludeOption`.
+	 * Globs for the files to leave out of the output, relative to `projectRoot`. An array replaces
+	 * the default, which leaves out tests and `internal/` directories, and a function extends it
+	 * (see `ExcludeOption`).
+	 *
+	 * When this is set, `sourceOptions.exclude` is ignored.
 	 */
 	exclude?: ExcludeOption;
 	/**
-	 * Whether to resolve import dependencies.
+	 * Whether to resolve imports. With `false`, `ModuleJson.dependencies` and `dependents` are
+	 * empty.
 	 *
-	 * When `false`, the session's resolver returns null for every specifier,
-	 * so module dependencies/dependents stay empty.
+	 * It also stops the search for files that discovery leaves out, such as those in `internal/`.
+	 * Types taken from a component there are then `any`, a re-export of one has no props, and in
+	 * dev an edit to such a file goes unnoticed. No diagnostic says so.
 	 *
-	 * @default true
+	 * @default `true`
 	 */
 	resolveDependencies?: boolean;
 	/**
-	 * Discovery strategy for source files.
+	 * How to find the source files: from package.json `exports`, by glob, or from `exports` with a
+	 * glob when that finds none (see `Discovery`).
 	 *
-	 * @default 'auto'
-	 * @see `Discovery`
+	 * @default `'auto'`
 	 */
 	discovery?: Discovery;
 	/**
-	 * Dist directory name relative to project root, used for exports-based discovery.
-	 * @default 'dist'
+	 * The build output's directory, which package.json `exports` paths are mapped back from. It's
+	 * relative to `projectRoot`, with no `./` or trailing slash. In another form it matches
+	 * nothing, and `'auto'` falls back to a glob. Discovery by glob doesn't use it.
+	 *
+	 * @default `'dist'`
 	 */
 	distDir?: string;
 	/**
-	 * Partial overrides for default source options (SvelteKit `src/lib` layout).
+	 * The source directories and the other source options, over `DEFAULT_SOURCE_OPTIONS`, which
+	 * documents `src/lib` (see `ModuleSourceOptions`).
 	 */
 	sourceOptions?: SourceOptionsOverrides;
-	/** Opt-in check that declaration names are unique across modules (see `OnDuplicates`). */
+	/**
+	 * Checks that declaration names are unique across modules (see `OnDuplicates`). Left out,
+	 * nothing is checked.
+	 *
+	 * `'throw'` fails a build, or the start of the dev server. A duplicate that an edit adds in dev
+	 * logs an error, and the virtual module keeps its last output.
+	 */
 	onDuplicates?: OnDuplicates;
 	/**
-	 * Path to the tsconfig, relative to the project root, or `false` to analyze
-	 * without one (see `LoadTsconfigOptions.tsconfig`).
-	 * @default 'tsconfig.json'
+	 * The path to the tsconfig, relative to `projectRoot`, and looked for in its parent directories
+	 * too, or `false` to analyze without one (see `LoadTsconfigOptions.tsconfig`).
+	 *
+	 * An edit to the tsconfig takes effect when the dev server restarts.
+	 *
+	 * @default `'tsconfig.json'`
 	 */
 	tsconfig?: string | false;
 	/** Compiler options merged over the tsconfig's (see `LoadTsconfigOptions.compilerOptions`). */
 	compilerOptions?: ts.CompilerOptions;
 	/**
 	 * Root files for the program in place of the tsconfig's (see `RootFileNames`).
+	 *
 	 * @default the tsconfig's roots
 	 */
 	rootFileNames?: RootFileNames;
 	/**
-	 * Dev re-analysis debounce delay in milliseconds. Coalesces rapid file changes.
-	 * @default 100
+	 * How long the dev server waits after a change before it analyzes again, in milliseconds, so
+	 * that files saved together are analyzed together. The wait starts at the first change, and
+	 * later ones don't extend it.
+	 *
+	 * @default `100`
 	 */
 	hmrDebounceMs?: number;
 }
 
 /**
- * Vite plugin: analyzes TypeScript and Svelte source files via a persistent
- * `AnalysisSession` and serves the result as `virtual:svelte-docinfo`.
+ * Creates the plugin that serves a project's analysis as `virtual:svelte-docinfo`.
  *
- * In dev mode, watches source files and re-analyzes on changes via `setFiles`
- * batches drained from a pending-changes Map, reloading the page when the
- * output changes.
- * In build mode, runs analysis once during `buildStart`.
+ * A build analyzes when it starts. The dev server analyzes when it starts, then again as
+ * source files change, and reloads the page when the output does. A page that gets the data only
+ * from the server isn't reloaded.
+ *
+ * A problem in a source file, such as a component that doesn't parse, doesn't fail the build or the
+ * dev server. It is reported in the virtual module's `diagnostics`.
  */
 const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => {
 	const {
@@ -188,43 +202,54 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	let modulesJson = '[]';
 	let diagnosticsJson = '[]';
 	let cachedModuleCode: string | null = null;
-	// The dev server the session serves: the resolver, invalidation, and reloads
-	// go through it. `configureServer` only records a server as `pendingServer`,
-	// and its client environment's `buildStart` adopts it, which runs only once
-	// that server starts (in middleware mode during creation, otherwise at
-	// `listen`) or on the first resolve through its client environment, whichever
-	// comes first. A restart that reuses this plugin builds the new server before
-	// closing the old one, and when creating it fails (a later plugin's
-	// `configureServer` throws), Vite logs the failure and keeps the old server
-	// running. Adopting at `configureServer` would invalidate the dead server's
-	// graphs and reload its clients while the live server served stale output,
-	// and resolving through the dead server's plugin container would start it,
-	// re-running this `buildStart` against it. In middleware mode the new server
-	// starts during its creation, so a failure after that (another plugin's client
-	// `buildStart` throws) still leaves the plugin on the failed server: nothing
-	// signals it.
+	/**
+	 * The dev server that the session serves: resolving imports, invalidating, and reloading go
+	 * through it. `null` in a build.
+	 *
+	 * `configureServer` only records a server as `pendingServer`. The `buildStart` of its client
+	 * environment adopts it here, which runs when the server starts (in middleware mode during
+	 * creation, otherwise at `listen`) or on the first resolve through that environment, whichever
+	 * comes first.
+	 *
+	 * Adopting in `configureServer` would break a restart that fails. A restart that reuses this
+	 * plugin builds the new server before it closes the old one. When a later plugin's
+	 * `configureServer` throws, Vite logs the failure and keeps the old server running. The plugin
+	 * would then invalidate the dead server's graphs and reload its clients, while the live one
+	 * served stale output. Resolving through the dead server's plugin container would also start
+	 * it, and run this `buildStart` again against it.
+	 *
+	 * One case is left: in middleware mode the new server starts during its creation, so a failure
+	 * after that (another plugin's client `buildStart` throws) leaves the plugin on the failed
+	 * server. Nothing signals it.
+	 */
 	let server: ViteDevServer | null = null;
 	let pendingServer: ViteDevServer | null = null;
-	// Every server ever adopted. Watcher events from a server never adopted (one
-	// whose creation failed, or one not yet started) are dropped; an adopted
-	// server's watcher keeps feeding the session until Vite closes it, so a
-	// middleware-mode restart, which adopts the new server before closing the
-	// old one, loses no event in between (the event sequence check and the
-	// session's content check make an event both watchers report harmless).
+	/**
+	 * Every server ever adopted. Watcher events from one that wasn't are dropped: its creation
+	 * failed, or it hasn't started yet.
+	 *
+	 * The watcher of an adopted server keeps feeding the session until Vite closes it, so a
+	 * middleware-mode restart, which adopts the new server before it closes the old one, loses no
+	 * event in between. An event that both watchers report is harmless, by the event sequence check
+	 * and the session's content check.
+	 */
 	const adoptedServers = new WeakSet<ViteDevServer>();
 	let session: AnalysisSession | null = null;
-	// the environment whose `buildStart` created `session`, so only its `buildEnd` disposes it
+	/** The environment whose `buildStart` created `session`. In dev, only its `buildEnd` disposes it. */
 	let sessionEnvironment: Environment | null = null;
 
-	// Discovery diagnostics survive across HMR cycles (the discovery pass runs
-	// at cold start, and again only when a file new to the session appears). Tracked here because the session has no concept of
-	// "discovery" — it ingests files the plugin hands to it.
+	/**
+	 * The diagnostics of the last discovery pass, which runs at the start and when a file appears.
+	 * They are kept here because the session doesn't know of discovery: it takes the files that the
+	 * plugin passes it.
+	 */
 	let discoveryDiagnostics: Array<Diagnostic> = [];
 
 	// Resolver wiring
-	// Dev resolver: the client environment's `pluginContainer.resolveId`, which
-	// is what the mixed `server.pluginContainer` delegates to without `ssr`.
-	// Stable identity across the dev session — cache hits work across HMR cycles.
+	/**
+	 * Resolves imports in dev, through the client environment's `pluginContainer`. That is what the
+	 * mixed `server.pluginContainer` delegates to without `ssr`.
+	 */
 	const viteDevResolver: ImportResolver = {
 		resolve: async (specifier, fromFile) => {
 			// Outside the `try`: `configureServer` rejects servers without
@@ -253,25 +278,26 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		if (hmrFlushPromise) await hmrFlushPromise;
 	};
 
-	// Pending-changes Map: path → newContent (string) or unlink marker (null).
-	// Drained by `flushBatch`; survives across multiple flush cycles when new
-	// events arrive mid-flight.
+	/**
+	 * The changes that no flush has taken yet, from path to new content, or to `null` for a deleted
+	 * file. `flushBatch` drains it, and an event that arrives while it runs waits for the next one.
+	 */
 	const pendingChanges = new Map<string, string | null>();
-	// Paths with an `add` event not yet acted on — the event that can change
-	// what discovery selects (see `flushBatch`). Recorded when the event fires,
-	// not when its read lands: a `change` arriving mid-read supersedes the
-	// add's content, and the file is no less new for it. A path leaves when a
-	// flush carries its content, or on its `unlink`.
+	/**
+	 * Paths with an `add` event not yet acted on, the event that can change what discovery selects
+	 * (see `flushBatch`). A path is recorded when the event fires, not when its read lands: a
+	 * `change` arriving during the read supersedes the content, and the file is no less new for it.
+	 * A path leaves when a flush carries its content, or on its `unlink`.
+	 */
 	const pendingAdds = new Set<string>();
 
-	// Per-path event sequence. Watcher events (change/add/unlink) bump the
-	// counter and stamp the path with the new value; async handlers (the
-	// `change` handler awaits readFile before enqueueing) capture the seq at
-	// dispatch and drop their result if a newer event has stamped the path
-	// in between. Without this, an `unlink` arriving during a `change`'s
-	// in-flight readFile gets clobbered when the read resolves with stale
-	// content for a now-deleted file.
 	let eventSeqCounter = 0;
+	/**
+	 * The number of the latest watcher event for each path. A handler that reads the file takes the
+	 * number first, and drops what it read if a newer event has come in since. Without this, an
+	 * `unlink` that arrives during a `change`'s read is lost when the read lands with the content
+	 * of a file that is gone.
+	 */
 	const eventSeqs = new Map<string, number>();
 	const stampEvent = (path: string): number => {
 		const seq = ++eventSeqCounter;
@@ -280,10 +306,11 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	};
 	const isLatestEvent = (path: string, seq: number): boolean => eventSeqs.get(path) === seq;
 
-	// No `import.meta.hot.accept()`: a self-accepting data module re-runs on
-	// update while its importers (e.g. a layout that builds a `Library` from
-	// `modules`) keep the old values, so a change reloads the page instead —
-	// see `invalidateAndReload`.
+	/**
+	 * The virtual module's code. It has no `import.meta.hot.accept()`: a data module that accepts
+	 * itself runs again on an update while its importers (such as a layout that builds a `Library`
+	 * from `modules`) keep the old values. The page reloads instead (`invalidateAndReload`).
+	 */
 	const buildModuleCode = (): string => {
 		if (cachedModuleCode !== null) return cachedModuleCode;
 		cachedModuleCode = [
@@ -294,6 +321,10 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		return cachedModuleCode;
 	};
 
+	/**
+	 * Publish a query's result, with the diagnostics of ingest and discovery added. Returns whether
+	 * the output changed.
+	 */
 	const updateOutputFromQuery = (
 		modules: ReadonlyArray<unknown>,
 		queryDiagnostics: ReadonlyArray<Diagnostic>
@@ -318,15 +349,13 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	};
 
 	/**
-	 * Invalidates the virtual module in every dev environment that loaded it,
-	 * then reloads the browser. Each environment has its own module graph: the
-	 * client one backs the browser, and a server one (SvelteKit's `ssr`, or one
-	 * a framework or adapter names itself) backs SSR, so every environment is
-	 * walked rather than a fixed pair. The module is plain data its importers
-	 * derive state from, so there's no HMR boundary to update in place: only a
-	 * full reload re-runs the importers. Only the client environment has
-	 * browsers to reload, and the reload is skipped when no browser has loaded
-	 * the module.
+	 * Invalidate the virtual module in every dev environment that loaded it, then reload the
+	 * browser.
+	 *
+	 * Each environment has its own module graph. The client's backs the browser, and a server's
+	 * (SvelteKit's `ssr`, or one that a framework or adapter names) backs SSR, so this walks them
+	 * all rather than a fixed pair. Only the client has browsers to reload, and the reload is
+	 * skipped when none has loaded the module.
 	 */
 	const invalidateAndReload = (): void => {
 		if (!server) return;
@@ -347,23 +376,26 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		log.error(`[svelte-docinfo] ${message}`);
 	};
 
-	// Source files re-analyze on change; so do owned context files (the
-	// session's context closure — e.g. `internal/` modules public files
-	// import), whose edits change public output through the checker even
-	// though they emit no module themselves. A context file created *after*
-	// its importer's last ingest becomes owned on that importer's next change
-	// (the dev resolver doesn't cache misses; see
-	// `AnalysisSessionOptions.contextClosure`); until then its events are
-	// dropped.
+	/**
+	 * Whether an edit to the file is analyzed: it's a source file, or one the session owns as
+	 * context, such as an `internal/` module that a public one imports. A context file emits no
+	 * module, but its types reach the output of those that do.
+	 *
+	 * A context file created after its importer was last ingested is owned from the importer's next
+	 * change, since the dev resolver doesn't cache misses (see
+	 * `AnalysisSessionOptions.contextClosure`). Until then its events are dropped.
+	 */
 	const isWatchedFile = (file: string): boolean =>
 		isSource(file, resolvedSourceOptions) || (session?.has(file) ?? false);
 
-	// The files discovery selected: the session's inputs, the only ones that
-	// emit a module. Everything else the session owns is context. Kept here
-	// because the session takes a file's role from each call
-	// (`SetFileOptions.context`), and dev output has to match what a cold
-	// build of the same tree would discover: an edit to a context file must
-	// not turn it into a module.
+	/**
+	 * The files that discovery selected: the session's inputs, and the only ones that emit a
+	 * module. Everything else it owns is context.
+	 *
+	 * The session takes a file's role from each call (`SetFileOptions.context`), so the plugin has
+	 * to remember it. Otherwise an edit to a context file would turn it into a module, which a cold
+	 * build of the same tree wouldn't have.
+	 */
 	let inputIds: Set<string> = new Set();
 
 	const discover = (): ReturnType<typeof discoverSourceFiles> =>
@@ -375,7 +407,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			log: logger ?? undefined
 		});
 
-	// Initial analysis (cold start in buildStart)
+	/** The first analysis, run by `buildStart`. */
 	const runInitialAnalysis = async (): Promise<void> => {
 		if (!session) return;
 		const { files, diagnostics } = await discover();
@@ -394,7 +426,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		updateOutputFromQuery(result.modules, result.diagnostics);
 	};
 
-	// HMR flush: drain pendingChanges via setFiles + query
+	/** Drain `pendingChanges` into the session, and publish the output if it changed. */
 	const flushBatch = async (): Promise<void> => {
 		if (initialPromise) await initialPromise;
 		// After `buildEnd` there's no session to flush into: drop what's pending
@@ -517,6 +549,10 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		if (updated) invalidateAndReload();
 	};
 
+	/**
+	 * Flush the pending changes after `hmrDebounceMs`, or join the flush already scheduled or
+	 * running. It never rejects: an error is logged, and the last output stays.
+	 */
 	const scheduleFlush = (): Promise<void> => {
 		if (hmrFlushPromise) return hmrFlushPromise;
 		hmrFlushPromise = (async () => {

@@ -1,16 +1,9 @@
 /**
- * Per-declaration extractors for TypeScript functions and variables.
+ * Extracts functions and variables.
  *
- * Both `extractFunctionInfo` and `extractVariableInfo` mutate a
- * `DeclarationJsonBuild` with rich metadata derived from the TypeScript
- * checker. Called by `analyzeDeclaration` in `typescript-exports.ts` once
- * kind dispatch is settled.
- *
- * @see `typescript-extract-shared.ts` for shared helpers (signatures,
- *   overloads, generics, reactivity)
+ * @see `typescript-extract-shared.ts` for the helpers the extractors share
  *
  * @internal
- *
  * @module
  */
 
@@ -30,18 +23,12 @@ import {
 } from './typescript-extract-shared.ts';
 
 /**
- * Extract function/method information including parameters
- * with descriptions and default values.
+ * Extract a function, or a variable that holds one, onto its declaration: its signatures and type
+ * parameters.
  *
- * @internal Used by `analyzeDeclaration` — not part of the public barrel export.
- *
- * @param node - the declaration AST node
- * @param symbol - the TypeScript symbol
- * @param declaration - the declaration to populate
- * @param tsdoc - parsed TSDoc comment (if available)
- * @param ctx - the extraction pass's context
- * @mutates declaration - adds typeSignature, returnType, returnDescription, parameters, genericParams, overloads (and `partial: true` on signature failure)
- * @mutates ctx.diagnostics - adds `signature_analysis_failed` diagnostic on checker error
+ * @param tsdoc - the function's parsed comment, for the descriptions of its parameters and return
+ * @mutates ctx.diagnostics - adds a `signature_analysis_failed` warning when the checker fails. The
+ *   declaration is then `partial`
  */
 export const extractFunctionInfo = (
 	node: ts.Node,
@@ -97,15 +84,10 @@ export const extractFunctionInfo = (
 };
 
 /**
- * Extract variable information.
+ * Extract a variable onto its declaration: its type, and the rune it's initialized with.
  *
- * @internal Used by `analyzeDeclaration` — not part of the public barrel export.
- *
- * @param node - the declaration AST node
- * @param symbol - the TypeScript symbol
- * @param declaration - the declaration to populate
- * @param ctx - the extraction pass's context
- * @mutates declaration - adds typeSignature, reactivity (when initialized with a Svelte rune)
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning when the checker fails. The
+ *   declaration is then `partial`
  */
 export const extractVariableInfo = (
 	node: ts.Node,

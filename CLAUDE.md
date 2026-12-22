@@ -746,9 +746,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   checker's own CommonJS reading documents `exports.x`, and `module.exports = {a, b}` when
   every property is shorthand, with no warning. Any other object literal, or a function,
   documents nothing. The warning sees only top-level `module.exports`/`exports.x`
-  assignments: `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD
-  wrappers, and assignments nested in a block emit an empty module silently. `.cjs`/`.cts`
-  files aren't analyzed by default.
+  assignments: `Object.defineProperty(exports, …)` (tsc's own CommonJS output),
+  `exports = module.exports = …`, UMD wrappers, and assignments nested in a block emit an
+  empty module silently. `.cjs`/`.cts` files aren't analyzed by default.
 - Glob discovery documents same-stem sources side by side (`a.ts` beside `a.tsx` or `a.js`)
   as separate modules, and `generateImport` gives both the one shipped specifier
   (`pkg/a.js`); exports discovery picks one per entry, in TypeScript's order.
@@ -768,8 +768,8 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   property set, `@private` ones included).
 - A merged interface documents one block, the first in declaration order
   (`selectDeclarationNode`): its members and `extends` only, own call and construct signatures
-  aside, which come from every block. Another block's members and computed heritage document
-  nothing, and a name another block declares drops from the documented block's heritage
+  and the overloads of a method it has aside, which come from every block. Another block's
+  members and computed heritage document nothing, and a name another block declares drops from the documented block's heritage
   contribution too.
 - A generic call or construct signature an interface's `extends` reaches at two instantiations
   lists once, for the first entry to reach its declaration: `extends Box<string>, Box<number> &

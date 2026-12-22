@@ -1,23 +1,18 @@
 /**
- * Minimal logger interface threaded through analysis functions.
+ * The logger that the analysis functions take, for progress messages.
  *
- * Separate from `diagnostics.ts` because logging and diagnostics are not the
- * same concern: diagnostics are structured, schema-validated records of
- * analysis-time failures; logs are unstructured progress/info messages the
- * caller chooses how to display.
+ * Logging is separate from `diagnostics.ts`. A diagnostic is a structured record of a problem and
+ * part of the result. A log message is text for the caller to show or drop.
  *
  * @module
  */
 
 /**
- * Minimal logger interface for analysis functions.
- *
- * Intentionally narrow so that both `@fuzdev/fuz_util`'s `Logger` class and
- * Vite's built-in logger satisfy it without adapters or casts.
+ * Receives messages about an analysis as it runs. `console` and Vite's logger fit as they are.
  *
  * @example
  * ```ts
- * // Stderr logger for CLI usage
+ * // everything to stderr
  * const log: AnalysisLog = {
  *   info: (msg) => console.error(msg),
  *   warn: (msg) => console.error(`warning: ${msg}`),

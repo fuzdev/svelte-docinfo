@@ -1,14 +1,14 @@
 /**
- * Types for incremental declaration construction during analysis.
+ * The shapes that declarations and modules have while they are being built.
  *
- * These types are used by the analysis layer (`typescript-extract-*.ts`,
- * `typescript-exports.ts`, `svelte.ts`, `tsdoc.ts`) to build declarations before
- * schema validation. Most consumers work with the validated types from `types.ts`,
- * but these are available for advanced use cases.
+ * The extractors create a plain object and set its fields one at a time, so these types are looser
+ * than the output's: every field but `kind` is optional, and nothing says which kinds have which
+ * fields. The schemas check that when `parseModuleJson` makes the final `ModuleJson`, and reject a
+ * field that the kind doesn't have.
  *
- * @see `types.ts` for consumer-facing schemas (`DeclarationJson`, `ModuleJson`)
- * @see `typescript-exports.ts` and `typescript-extract-*.ts` for TypeScript declaration analysis
- * @see `svelte.ts` for Svelte component analysis
+ * What a field means is documented on its namesake in the output.
+ *
+ * @see `types.ts` for the output's schemas
  *
  * @module
  */
@@ -31,17 +31,7 @@ import type {
 } from './types.ts';
 import type { TsdocParsedComment } from './tsdoc.ts';
 
-/**
- * Permissive type for constructing members incrementally before schema validation.
- *
- * Used by internal analysis functions in `typescript-extract-*.ts` that build members
- * by mutating a plain object. The discriminated union schema (`MemberJson`)
- * validates the final shape at the `parseModuleJson` boundary.
- *
- * Mirrors `DeclarationJsonBuild` for the same reason: construction sites
- * determine `kind` at runtime, so TypeScript can't narrow the union during
- * incremental field assignment.
- */
+/** A member being built, which becomes a `MemberJson`. */
 export interface MemberJsonBuild {
 	name?: string;
 	kind: MemberKind;
@@ -67,23 +57,13 @@ export interface MemberJsonBuild {
 	mutates?: Record<string, string>;
 	reactivity?: Reactivity;
 	partial?: boolean;
-	/** Whether the member has a `?` token in its declaration. Function and variable members only. */
 	optional?: boolean;
-	/** Whether a function member is a function-typed property, not a method. */
 	property?: boolean;
-	/** Default value documented via `@default`. Variable and function members only. */
 	defaultValue?: string;
-	/** Structured type. Variable members only; see `TypeJson`. */
 	typeInfo?: TypeJson;
 }
 
-/**
- * Permissive type for constructing declarations incrementally before schema validation.
- *
- * Used by internal analysis functions (`analyzeDeclaration`, `extractFunctionInfo`, etc.)
- * that build declarations by mutating a plain object. The discriminated union schema
- * validates the final shape at the `parseModuleJson` boundary.
- */
+/** A declaration being built, which becomes a `DeclarationJson`. */
 export interface DeclarationJsonBuild {
 	name?: string;
 	kind: DeclarationKind;
@@ -121,78 +101,48 @@ export interface DeclarationJsonBuild {
 	aliasOf?: { module: string; name: string };
 	reactivity?: Reactivity;
 	partial?: boolean;
-	/** Source module path for `kind: 'namespace'` declarations (`export * as ns from './x'`). */
 	module?: string;
-	/** Default value documented via `@default`. Variable declarations only. */
 	defaultValue?: string;
-	/** The exported name also carries a value meaning. Type/interface declarations only. */
 	mergedValue?: boolean;
-	/** Structured type. Variable and type-alias declarations only; see `TypeJson`. */
 	typeInfo?: TypeJson;
 }
 
-/**
- * Result of analyzing a single declaration.
- *
- * Produced by `analyzeDeclaration` (in `typescript-exports.ts`) and Svelte component analysis.
- * Used by `analyzeModule` to filter `@nodocs` declarations before output.
- *
- * Uses `DeclarationJsonBuild` (not `DeclarationJsonInput`) because declarations
- * are constructed incrementally — schema validation happens at the `parseModuleJson` boundary.
- */
+/** One analyzed export. */
 export interface DeclarationAnalysis {
-	/** The analyzed declaration metadata (pre-validation). */
 	declaration: DeclarationJsonBuild;
-	/** Whether the declaration is marked `@nodocs` (should be excluded from documentation). */
+	/** Whether the declaration is marked `@nodocs`, which leaves it out of the output. */
 	nodocs: boolean;
 }
 
-/**
- * Result of analyzing a module's exports.
- *
- * Produced by `analyzeExports` in `typescript-exports.ts`.
- */
+/** What a module's exports were analyzed as, before the output sorts and filters them. */
 export interface ModuleExportsAnalysis {
 	/**
-	 * The parsed module-level comment, projected onto `ModuleJson` by
-	 * `toModuleDocFields`. Always `undefined` for svelte2tsx virtual files —
-	 * `analyzeSvelteModule` extracts Svelte module comments from the original
-	 * source instead.
+	 * The parsed module comment, whose fields `toModuleDocFields` picks out for `ModuleJson`.
+	 * `analyzeExports` leaves it `undefined` for a svelte2tsx virtual file, since
+	 * `analyzeSvelteModule` reads it from the original source.
 	 */
 	moduleDoc?: TsdocParsedComment;
-	/** All exported declarations with `@nodocs` flags — consumer filters based on policy. */
+	/** The declarations, the `@nodocs` ones included. */
 	declarations: Array<DeclarationAnalysis>;
 	/**
-	 * Same-name re-exports. Published as `ModuleJson.reExports` and consumed
-	 * by `mergeReExports` in phase 2 to build `alsoExportedFrom` arrays on
-	 * canonical declarations. Unsorted here and may contain exact duplicates
-	 * (Svelte default-slot re-keying) — ordering and dedup are applied at
-	 * publication in `analyze-core.ts`.
+	 * The same-name re-exports, which become `ModuleJson.reExports`. They are unsorted, and two can
+	 * be the same: `export {default, X} from './X.svelte'` gives `X` twice, once for the component.
 	 */
 	reExports: Array<ReExportJsonInput>;
-	/** Star exports (`export * from './module'`) — module paths that are fully re-exported. */
+	/** The `ModuleJson.path` of each module re-exported whole. */
 	starExports: Array<string>;
-	/**
-	 * Direct re-exports from external packages. Published as
-	 * `ModuleJson.externalReExports`; unsorted here, sorted at publication.
-	 */
+	/** The re-exports straight from a package, unsorted. */
 	externalReExports: Array<ExternalReExportJsonInput>;
-	/** External star exports (`export * from 'pkg'`) — specifiers as written. */
+	/** The specifier of each package re-exported whole, as written. */
 	externalStarExports: Array<string>;
 }
 
-/**
- * Result of analyzing a module (TypeScript or Svelte).
- *
- * Produced by `analyzeTypescriptModule` and `analyzeSvelteModule`.
- * Both analyzers return this same structure for uniform handling
- * by `analyzeModule` in `analyze-core.ts`.
- */
+/** An analyzed module, the same for a TypeScript file and a Svelte one. */
 export interface ModuleAnalysis extends ModuleExportsAnalysis {
-	/** Module path relative to source root. */
+	/** The `ModuleJson.path`. */
 	path: string;
-	/** Dependencies (other source modules this module imports). Empty if none. */
+	/** The `ModuleJson.path` of each module that this one imports. */
 	dependencies: Array<string>;
-	/** Dependents (other source modules that import this module). Empty if none. */
+	/** The `ModuleJson.path` of each module that imports this one. */
 	dependents: Array<string>;
 }

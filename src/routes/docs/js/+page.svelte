@@ -146,11 +146,11 @@ export function double(n) {
 				gives the type arguments.
 			</li>
 			<li>
-				<Code lang="ts" inline content="this.x = …" /> in the constructor, a method, or an accessor
-				declares a member (static in a static method or block), typed by its first
-				<code>@type</code> and documented by its first documented assignment, preferring the
-				constructor's. These members list just before the constructor, where a TS class declares its
-				fields.
+				<Code lang="ts" inline content="this.x = …" /> in the constructor, a method, an accessor, or
+				a field's initializer declares a member (static in a static method, block, or field), typed
+				by its first <code>@type</code> and documented by its first documented assignment,
+				preferring the constructor's. These members list just before the constructor, where a TS
+				class declares its fields.
 			</li>
 			<li>
 				A name the base class declares stays the base's
@@ -195,7 +195,8 @@ export function double(n) {
 			<Code lang="ts" inline content="moduleDetection: 'force'" />, TypeScript reads CommonJS
 			exports itself, so named ones (<code>exports.x</code>,
 			<Code lang="ts" inline content={'module.exports = {a, b}'} />) document. Exports defined
-			through <code>Object.defineProperty</code> or a UMD wrapper document nothing, with no warning.
+			through <code>Object.defineProperty</code>, a UMD wrapper, or
+			<code>exports = module.exports = …</code> document nothing, with no warning.
 		</p>
 	</TomeSection>
 

@@ -1,21 +1,12 @@
 /**
- * Property extraction for TypeScript type aliases, and for the computed
- * heritage of interfaces.
+ * Extracts the members of a type that has no declaration listing them: a type alias's, and the ones
+ * an interface gets from a computed `extends` entry such as `Omit<Base, 'a'>`. Both read a type the
+ * same way.
  *
- * `extractTypeAliasProperties` walks the resolved type and emits members for
- * named properties, index signatures, call signatures, and construct
- * signatures. Handles object literals, intersections, mapped types
- * (Partial, Pick, Readonly, etc.), type references, and function types.
- * Called by `extractTypeInfo` in `typescript-extract-type.ts` for type
- * aliases. Interfaces walk their own `node.members` there, and take what a
- * computed `extends` entry contributes from `extractComputedHeritageMembers`,
- * which projects it the way this module projects an alias.
- *
- * @see `typescript-extract-shared.ts` for shared helpers
- * @see `typescript-extract-type.ts` for the dispatcher
+ * @see `typescript-extract-type.ts` for the rest of a type alias or interface
+ * @see `typescript-extract-shared.ts` for the helpers the extractors share
  *
  * @internal
- *
  * @module
  */
 
@@ -43,13 +34,11 @@ import {
 } from './typescript-extract-shared.ts';
 
 /**
- * Check whether a resolved type has properties worth extracting for documentation.
+ * Whether a type is an object type whose members describe it, such as an object literal, an
+ * intersection, a mapped type, a function type, or a generic interface of the project's own.
  *
- * Returns `true` for object-like types (object literals, intersections, mapped
- * types, project-local generic instantiations, function types). Returns `false`
- * for types where `getProperties()` would return prototype methods or ambiguous
- * results (unions, primitives, tuples, lib/external generic references like
- * `Array<T>`, `Promise<T>`).
+ * It isn't for a union or a primitive, and not for a tuple or a package's generic type, such as
+ * `Array<T>` or `Promise<T>`, whose members are its library methods.
  */
 const hasExtractableProperties = (type: ts.Type, isExternalFile: IsExternalFile): boolean => {
 	// Intersections: checker merges properties from all branches
@@ -81,26 +70,14 @@ const hasExtractableProperties = (type: ts.Type, isExternalFile: IsExternalFile)
 };
 
 /**
- * Get the index info for a type, dropping external contributions by
- * declaration origin.
+ * The index signature of a type for one key kind, unless a package declares it. A signature that a
+ * local interface inherits from a package's counts as the package's.
  *
- * The rule matches the per-property membership test: an index signature whose
- * declaration lives in an external file is dropped — at a bare root
- * (`type P = ExtIndexOnly`), through local inheritance (`LocalBase extends
- * ExtIndex`, whose inherited info preserves the external declaration), and in
- * intersections alike — while a declaration-less info is kept (fail-open: the
- * checker synthesizes those for mapped-type instantiations like
- * `Record<string, X>` and `Partial<Indexed>`, whose content flows from the
- * written site).
+ * One with no declaration is kept. The checker makes those for mapped types such as
+ * `Record<string, X>`, where the content is the project's.
  *
- * Intersections are tested per constituent rather than on the merged info —
- * merging two same-kind signatures loses the declaration, and the first local
- * constituent's own info is the one the author's branch contributes. Multiple
- * local constituents with same-kind signatures keep the first (conservative;
- * exceedingly rare in practice).
- *
- * The info carries the signature's `declaration` beside its type, so the
- * emitter can feed the written annotation to `typeInfo` name recovery.
+ * Of an intersection, the first member with such a signature gives it. The members are asked one by
+ * one, since the merged signature has no declaration to tell where it's from.
  */
 const extractLocalIndexInfo = (
 	nodeType: ts.Type,
@@ -119,17 +96,8 @@ const extractLocalIndexInfo = (
 };
 
 /**
- * Resolve, emit, and diagnose a local index signature for a type alias, or
- * for an interface's computed heritage entry.
- *
- * Wraps `extractLocalIndexInfo` with the boilerplate shared by string and
- * number kinds: push a `[key: string]` / `[key: number]` member when found,
- * flip `partial: true` and add a `type_extraction_failed` diagnostic on
- * checker errors. Pulled out of the call site to avoid copy-paste drift
- * between the two kinds.
- *
- * @mutates declaration - appends a member when an index sig is present
- * @mutates diagnostics - adds a `type_extraction_failed` diagnostic on checker error
+ * Emit a type's index signature for one key kind, named `[key: string]` or `[key: number]`, if it
+ * has one of the project's own (`extractLocalIndexInfo`).
  */
 const emitLocalIndexSignature = (
 	declaration: DeclarationJsonBuild,
@@ -172,16 +140,7 @@ const emitLocalIndexSignature = (
 	}
 };
 
-/**
- * Detect whether a property symbol is readonly.
- *
- * Two-layer detection:
- * 1. Check property declarations for `readonly` modifier (works for object literals,
- *    intersections, type references)
- * 2. For mapped types with a `readonly` token (e.g., `Readonly<T>`,
- *    `{ readonly [K in ...]: ... }`), all properties are readonly regardless
- *    of the original declaration
- */
+/** Whether a property is readonly, by one of its declarations or by the mapped type it's from. */
 const isReadonlyProperty = (prop: ts.Symbol, mappedReadonly: boolean): boolean => {
 	const decls = prop.getDeclarations();
 	if (decls) {
@@ -194,11 +153,7 @@ const isReadonlyProperty = (prop: ts.Symbol, mappedReadonly: boolean): boolean =
 	return mappedReadonly;
 };
 
-/**
- * Whether a mapped type carries a `readonly` token (`Readonly<T>`,
- * `{ readonly [K in …]: … }`), which makes every property it maps readonly
- * whatever the source declaration says.
- */
+/** Whether a mapped type has a `readonly` token, as `Readonly<T>` does. */
 const isReadonlyMappedType = (type: ts.Type): boolean => {
 	if (!(type.flags & ts.TypeFlags.Object)) return false;
 	if (!((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Mapped)) return false;
@@ -209,18 +164,11 @@ const isReadonlyMappedType = (type: ts.Type): boolean => {
 };
 
 /**
- * Project already-filtered property symbols of a structural type into
- * members: optionality and readonly from the symbol (and the owning mapped
- * type's `readonly` token), TSDoc from the property's first declaration, and
- * the kind, type, and docs through `populatePropertyMember`.
+ * Emit a member for each property of a type. A property keyed by a symbol is skipped, and one whose
+ * type the checker fails on is dropped.
  *
- * The one property projection the type-alias path and an interface's
- * computed heritage share, so a property reads the same through either.
- *
- * @param ownerType - the type the properties were read from, for its mapped `readonly`
- * @param location - the node properties are typed at, and the param-validation fallback
- * @mutates declaration - appends a member per property
- * @mutates ctx.diagnostics - via `populatePropertyMember`
+ * @param properties - `ownerType`'s, with the ones not to document already filtered out
+ * @param location - the node to read each property's type at
  */
 const emitPropertyMembers = (
 	properties: ReadonlyArray<ts.Symbol>,
@@ -289,13 +237,12 @@ const emitPropertyMembers = (
 };
 
 /**
- * Whether a heritage entry's type is a named interface or class, or an
- * instantiation of one (`Base<string>`), project-declared or not. Its members
- * belong to that declaration, which `extends` names; anything else an
- * interface can extend is computed: a mapped, conditional, or indexed-access
- * type, a utility-type instantiation (`Omit<Base, 'a'>`), an intersection, or
- * an object literal type behind an alias. An alias of an interface
- * (`type B = Base`) resolves to the interface's type, so it is named too.
+ * Whether an `extends` entry is a named interface or class, or an instantiation of one
+ * (`Base<string>`), so that its members are documented with that declaration. An alias of an
+ * interface (`type B = Base`) is named too, since the checker reads through it.
+ *
+ * Everything else an interface can extend is computed: a mapped or conditional type, a utility type
+ * (`Omit<Base, 'a'>`), an intersection, or an object type behind an alias.
  */
 const isNamedHeritageType = (type: ts.Type): boolean => {
 	if (!(type.flags & ts.TypeFlags.Object)) return false;
@@ -307,9 +254,8 @@ const isNamedHeritageType = (type: ts.Type): boolean => {
 };
 
 /**
- * The index-signature key kinds (`string`, `number`) an interface declares in
- * any of its blocks: TypeScript inherits an index signature only for a key
- * type the interface hasn't declared.
+ * The key kinds, `string` and `number`, that an interface declares index signatures for in any of
+ * its blocks. It doesn't inherit one for a kind that it declares.
  */
 const ownIndexKinds = (symbol: ts.Symbol | undefined): Set<ts.IndexKind> => {
 	const kinds: Set<ts.IndexKind> = new Set();
@@ -322,62 +268,41 @@ const ownIndexKinds = (symbol: ts.Symbol | undefined): Set<ts.IndexKind> => {
 	return kinds;
 };
 
-/**
- * The call and construct signature declarations an interface's computed
- * heritage contributes (`extractComputedHeritageMembers`).
- */
+/** The signatures that an interface's computed heritage adds, as their declarations. */
 export interface ContributedSignatures {
 	call: ReadonlySet<ts.Node>;
 	construct: ReadonlySet<ts.Node>;
 }
 
 /**
- * Emit the members an interface gets from its computed heritage.
+ * Emit the members that an interface gets from its computed `extends` entries, after its own.
  *
- * An interface's `members` are its own, plus what each `extends` entry that
- * isn't a named interface or class contributes (`isNamedHeritageType`). A
- * named base has its own declaration, which `extends` names, so its members
- * stay there. A computed type has none: `interface A extends
- * z.infer<typeof S> {}`, the author-side fix for `alias_lost`, or
- * `interface A extends Omit<Base, 'b'> {}`, would otherwise document no member
- * reachable anywhere. Each computed entry contributes what the same type
- * documents as a type alias's members (`extractTypeAliasProperties`): its
- * properties through the same projection (`emitPropertyMembers`), filtered by
- * the same external-origin and visibility rules (`filterDocumentedProperties`;
- * the labels for what that drops come from `applyHeritageExternalTypes`,
- * which walks the same entries), then its local `string` and `number` index
- * signatures. So a computed type over a named interface (`Partial<Base>`,
- * `Pick<Base, 'a'>`, `Base & {c: C}`) lists the base's properties it keeps,
- * as the alias would, and a project type alias in `extends`, an object type
- * with no declaration of its own, contributes too, even when it is
- * documented itself.
+ * A named base (`isNamedHeritageType`) keeps its members, which its own declaration lists. A
+ * computed entry has no declaration to list them. Without this,
+ * `interface A extends z.infer<typeof S> {}`, the fix for `alias_lost`, would document no member.
  *
- * Which entry a name comes from follows TypeScript's inheritance: a name the
- * interface declares wins, then the first heritage entry, named or computed,
- * that has the name. The declared names are read from every merged block
- * (`symbol.members`), though only `node`'s block is documented (its members
- * by `extractTypeInfo`, its `extends` here): a name another block declares
- * drops from the contribution and documents nowhere, which is right where it
- * overrides the heritage's type, and the other block's members going
- * undocumented is a limitation of the one-block reading, not of this rule.
- * A name a named base supplies first stays that base's; one an external bag
- * supplies first is dropped. An index signature
- * likewise comes from the first entry with that key type, unless the
- * interface declares one. Contributed members follow the own ones, entry by
- * entry in heritage order, each type's properties in the checker's order,
- * then their index signatures. They carry no `sourceLine`, like every member.
+ * A computed entry adds what the same type would list as a type alias
+ * (`extractTypeAliasProperties`), so `Partial<Base>` lists the properties of `Base`. That includes
+ * an object type behind an alias, even when the alias is documented itself.
  *
- * Call and construct signatures go by declaration the same way: the first
- * entry whose type has a signature declaration claims it, so one a named base
- * supplies first stays the base's even when a later computed entry reaches it
- * too (`extends Base, Base & {…}`), and each declaration is contributed once.
- * The caller emits them, since they join the own signatures as overloads of
- * one member (`extractTypeInfo`).
+ * When several sources have a name, TypeScript's inheritance decides:
  *
- * @param heritageTypes - the processed declaration's own `extends` entries
- * @returns the signature declarations the computed entries contribute, local ones only
- * @mutates declaration - appends the contributed members (and `partial: true` on extraction failure)
- * @mutates ctx.diagnostics - adds `type_extraction_failed` on checker errors
+ * - One that the interface declares wins, in any of its blocks. Only one block is documented, so a
+ *   name that another block declares is listed nowhere.
+ * - Then the first `extends` entry that has it, named or computed. When that is a named base or a
+ *   package's type, the name isn't listed here.
+ *
+ * Index signatures follow the same rule by key kind, and call and construct signatures by their
+ * declaration.
+ *
+ * Properties come entry by entry, and the index signatures of all entries after them. Call and
+ * construct signatures are returned and not emitted, since they join the interface's own as
+ * overloads of one member.
+ *
+ * @param heritageTypes - the `extends` entries of `node`, the block that is documented
+ * @returns the call and construct signatures to add, without a package's
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for an entry the checker fails
+ *   on. The declaration is then `partial`
  */
 export const extractComputedHeritageMembers = (
 	node: ts.InterfaceDeclaration,
@@ -461,22 +386,12 @@ export const extractComputedHeritageMembers = (
 };
 
 /**
- * Extract properties from a type alias via the TypeScript checker API.
+ * Extract a type alias's members: its properties, then its index, call, and construct signatures.
+ * A type whose members don't describe it has none (`hasExtractableProperties`). What a package
+ * declares is left out, and named in `externalTypes`.
  *
- * Handles object literals, intersections, mapped types (Partial, Pick, Readonly, etc.),
- * type references, and function types. Extracts:
- * - Named properties (with readonly/optional detection, TSDoc from declarations)
- * - Index signatures (string/number)
- * - Call signatures (`(call)`)
- * - Construct signatures (`(construct)`)
- *
- * A JSDoc typedef reads the same way: a `@typedef {object}` builds its
- * properties from `@property` tags (each tag's description is the member's
- * `docComment`, and a bracketed `[x]` or `{T=}` makes it optional), and a
- * `@callback` is a function type, so it gets a `(call)` member whose
- * parameters and return carry the callback's `@param`/`@returns` text.
- *
- * @mutates declaration - adds members
+ * A JSDoc typedef reads the same way. The `@property` tags of a `@typedef {object}` are its
+ * properties, and a `@callback` has a `(call)` member that carries its `@param` text.
  */
 export const extractTypeAliasProperties = (
 	node: TypeAliasLike,

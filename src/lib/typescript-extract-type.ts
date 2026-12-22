@@ -1,23 +1,11 @@
 /**
- * Per-declaration extractors for TypeScript type aliases, interfaces, and enums.
+ * Extracts type aliases, interfaces, and enums.
  *
- * `extractTypeInfo` handles type aliases and interfaces (including index/method/
- * call/construct signatures, intersection filtering, and the members an
- * interface's computed heritage contributes). `extractEnumInfo`
- * handles regular and const enums. Both mutate a `DeclarationJsonBuild` with
- * rich metadata derived from the TypeScript checker. Called by
- * `analyzeDeclaration` in `typescript-exports.ts` once kind dispatch is
- * settled.
- *
- * Type-alias property walking (named properties, index/call/construct
- * signatures) lives in `typescript-extract-type-properties.ts` to keep this
- * module focused on top-level dispatch.
- *
- * @see `typescript-extract-shared.ts` for shared helpers
- * @see `typescript-extract-type-properties.ts` for type-alias property walking
+ * @see `typescript-extract-type-properties.ts` for a type alias's members, and the ones an
+ *   interface gets from a computed `extends` entry
+ * @see `typescript-extract-shared.ts` for the helpers the extractors share
  *
  * @internal
- *
  * @module
  */
 
@@ -51,15 +39,13 @@ import {
 } from './typescript-extract-type-properties.ts';
 
 /**
- * Extract type/interface information with rich property metadata.
+ * Extract a type alias or an interface onto its declaration.
  *
- * @internal Used by `analyzeDeclaration` — not part of the public barrel export.
+ * Of an interface with several blocks, `node` is the one that's documented. Call and construct
+ * signatures come from all of them, and so do the overloads of a method that `node` has.
  *
- * @param node - the declaration AST node
- * @param declaration - the declaration to populate
- * @param ctx - the extraction pass's context
- * @mutates declaration - adds typeSignature, genericParams, extends, externalTypes, members (and `partial: true` on extraction failure)
- * @mutates ctx.diagnostics - adds `type_extraction_failed` / `signature_analysis_failed` diagnostics on checker errors
+ * @mutates ctx.diagnostics - adds a warning for the type or a member that the checker fails on. The
+ *   declaration or the member is then `partial`
  */
 export const extractTypeInfo = (
 	node: ts.Node,
@@ -369,20 +355,14 @@ export const extractTypeInfo = (
 };
 
 /**
- * Extract enum member information from an enum declaration.
+ * Extract an enum onto its declaration, each member as a `'variable'`. A member's value isn't
+ * recorded.
  *
- * Iterates `node.members` to extract each enum member's name, initializer value,
- * type, and JSDoc. Members are represented as `MemberJson` with kind `'variable'`.
+ * In JS a const with an `@enum {T}` tag is an enum too (`isJSDocEnumSymbol`), and `node` is then
+ * its variable declaration. Its `typeSignature` is `T`, since that is what the name means as a
+ * type: `@param {A} a` takes any `T`.
  *
- * A JS `@enum {T}` const (`isJSDocEnumSymbol`) arrives as its variable
- * declaration. Its `typeSignature` is the tag's type, `T`, the type the name
- * means in an annotation (`@param {A} a` takes any `T`), and its members are
- * the value's properties in declaration order, each with its own JSDoc and
- * checker type.
- *
- * @internal Used by `analyzeDeclaration` — not part of the public barrel export.
- *
- * @mutates declaration - adds members and typeSignature
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for what the checker fails on
  */
 export const extractEnumInfo = (
 	node: ts.Node,
@@ -432,7 +412,7 @@ export const extractEnumInfo = (
 		const memberTsdoc = parseComment(member, node.getSourceFile());
 		applyToDeclaration(memberDeclaration, memberTsdoc, true);
 
-		// Extract type and value via the checker
+		// Extract the type via the checker
 		try {
 			const memberSymbol = checker.getSymbolAtLocation(member.name);
 			if (memberSymbol) {
@@ -458,14 +438,14 @@ export const extractEnumInfo = (
 };
 
 /**
- * Members of a JS `@enum` const: the value's properties, read like a type
- * alias's (`extractTypeAliasProperties`) but each kept `kind: 'variable'`, as
- * a TypeScript enum's are. Properties declared only in external files (a
- * string or array initializer's library members) are skipped, and with them
- * the members of an external-typed or external-spread initializer.
+ * Extract the members of a JS `@enum` const: the properties of its value, each a `'variable'` even
+ * when it holds a function, as a TypeScript enum's members are.
  *
- * @mutates declaration - adds members (and `partial: true` on extraction failure)
- * @mutates ctx.diagnostics - adds `type_extraction_failed` on checker errors
+ * A property declared only in a package isn't one. That leaves out the library's own members when
+ * the value is a string or an array.
+ *
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning when the checker fails. The
+ *   declaration is then `partial`
  */
 const extractJSDocEnumMembers = (
 	node: ts.Node,

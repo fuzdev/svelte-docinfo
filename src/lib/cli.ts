@@ -1,7 +1,8 @@
 /**
- * CLI for svelte-docinfo.
+ * The command line: reads the flags, runs `analyzeFromFiles`, and writes the result as JSON.
  *
- * Static analysis for TypeScript and Svelte source code.
+ * The JSON goes to stdout or a file, and log messages go to stderr. Empty arrays and `false` flags
+ * are left out of it (`compactReplacer`), and `parseAnalyzeResult` restores them.
  *
  * @example
  * ```bash
@@ -32,11 +33,10 @@ import { toErrorMessage } from './error.ts';
 import type { AnalysisLog } from './log.ts';
 import { compactReplacer } from './declaration-helpers.ts';
 
-/** Collect repeatable option values into an array. */
+/** Gathers the values of a repeatable flag, as commander's argument parser for it. */
 const collect = (value: string, previous: Array<string> | undefined): Array<string> =>
 	previous ? [...previous, value] : [value];
 
-/** Allowed values for `--on-duplicates`. */
 const ON_DUPLICATES_VALUES = [
 	'diagnostic',
 	'warn',
@@ -45,99 +45,99 @@ const ON_DUPLICATES_VALUES = [
 const isOnDuplicatesFlag = (value: string): value is OnDuplicates =>
 	(ON_DUPLICATES_VALUES as ReadonlyArray<string>).includes(value);
 
-/** Allowed values for `--discovery`. */
 const DISCOVERY_VALUES = ['auto', 'exports', 'glob'] as const satisfies ReadonlyArray<Discovery>;
 const isDiscoveryFlag = (value: string): value is Discovery =>
 	(DISCOVERY_VALUES as ReadonlyArray<string>).includes(value);
 
 /**
- * CLI options parsed from command line arguments.
+ * The parsed command-line flags. A field is `undefined` when its flag wasn't given, except for the
+ * booleans.
  */
 export interface CliOptions {
 	/**
-	 * File patterns to include (undefined = use exports discovery or defaults).
+	 * `--include`, repeatable: globs for the files to analyze, relative to the project root, or
+	 * absolute inside it. The directory each pattern starts from is added to the source
+	 * directories. That can change the module paths, which are relative to the directory the source
+	 * paths share.
 	 *
-	 * Relative to the project root; an absolute pattern inside it relativizes,
-	 * an out-of-root one throws.
+	 * Without it, `discovery` decides which files are found.
 	 */
 	include?: Array<string>;
 	/**
-	 * File patterns to exclude (undefined = use defaults — test/spec files and
-	 * `internal/` directories).
-	 *
-	 * When provided, **fully replaces** the defaults (the API's callback form
-	 * has no CLI equivalent) — see `ExcludeOption`.
+	 * `--exclude`, repeatable: globs for the files to leave out of the output, relative to the
+	 * project root. They replace the default, which leaves out tests and `internal/` directories,
+	 * and no flag extends it (see `ModuleSourceOptions.exclude`).
 	 */
 	exclude?: Array<string>;
-	/** Output file path (undefined = stdout). */
+	/**
+	 * `--output`: the file to write, relative to the working directory and not to the project root.
+	 * Without it, or with `-`, the JSON goes to stdout.
+	 */
 	output?: string;
 	/**
-	 * Whether to resolve dependencies. Mapped from the `--no-resolve-dependencies`
-	 * flag (commander populates `true` by default; `false` when the flag is passed).
-	 * Optional here so external callers can omit it; treated as `true` when undefined.
+	 * Whether to resolve imports, `true` unless `--no-resolve-dependencies` is given. For what
+	 * `false` leaves out, see `AnalyzeFromFilesOptions.resolveDependencies`.
 	 */
 	resolveDependencies?: boolean;
-	/**
-	 * Discovery strategy (undefined = 'auto').
-	 *
-	 * Mapped from `--discovery <auto|exports|glob>`.
-	 */
+	/** `--discovery`: how to find the source files (see `Discovery`). Without it, `'auto'`. */
 	discovery?: Discovery;
-	/** Dist directory name for exports-based discovery (undefined = 'dist'). */
+	/**
+	 * `--dist-dir`: the build output's directory, which package.json `exports` paths are mapped
+	 * back from. It's relative to the project root, with no `./` or trailing slash. In another
+	 * form it matches nothing, and `'auto'` falls back to a glob. Without it, `dist`.
+	 */
 	distDir?: string;
 	/**
-	 * Source directories, relative to project root or absolute inside it
-	 * (undefined = ['src/lib']); an out-of-root entry throws.
-	 *
-	 * Repeatable. Drives the implicit include glob in the glob-discovery
-	 * fallback (via `deriveIncludePatterns` inside `discoverSourceFiles`) so
-	 * custom source directories survive without needing an explicit `--include`.
+	 * `--source-dir`, repeatable: the directories whose files are documented, relative to the
+	 * project root, or absolute inside it. Without it, `src/lib`.
 	 */
 	sourceDir?: Array<string>;
 	/**
-	 * Source root for module path extraction, relative to project root or
-	 * absolute inside it (undefined = single sourceDir or longest common prefix).
+	 * `--source-root`: the directory that module paths in the output are relative to, itself
+	 * relative to the project root, or absolute inside it. With `.`, module paths are relative to
+	 * the project root.
 	 *
-	 * Module paths in output are stripped of `<projectRoot>/<sourceRoot>/`.
-	 * Pass `.` (or `""`) to keep module paths project-relative — useful when
-	 * `sourceDir` entries share no common prefix. The `.` form is normalized
-	 * to `""` inside `normalizeSourceOptions`.
+	 * Without it, it's the source directory, or the longest directory path that several share (see
+	 * `ModuleSourceOptions.sourceRoot`).
 	 */
 	sourceRoot?: string;
 	/**
-	 * Opt-in check that declaration names are unique across modules (see
-	 * `OnDuplicates`). Undefined skips the check.
+	 * `--on-duplicates`: checks that declaration names are unique across modules (see
+	 * `OnDuplicates`). Without it, nothing is checked.
 	 */
 	onDuplicates?: OnDuplicates;
 	/**
-	 * Path to the tsconfig, relative to the project root (undefined =
-	 * `tsconfig.json`), or `false` to analyze without one.
-	 *
-	 * Mapped from `--tsconfig <path>` and `--no-tsconfig`.
+	 * `--tsconfig`: the path to the tsconfig, relative to the project root, or `false` for
+	 * `--no-tsconfig`, which analyzes without one. Without either, `tsconfig.json`. One that isn't
+	 * in the project root is looked for in its parent directories.
 	 */
 	tsconfig?: string | false;
 	/**
-	 * Glob patterns to filter the emitted `modules` array against `ModuleJson.path`
-	 * (undefined = emit all analyzed modules).
+	 * `--only`, repeatable: globs for the modules to write, matched against the whole of
+	 * `ModuleJson.path`, so `*.svelte` matches only top-level ones. When none match, `{}` is
+	 * written, with exit code `0`. Without it, every module is written.
 	 *
-	 * Repeatable. Output-only filter: full-project analysis still runs so re-exports,
-	 * dependents, and `alsoExportedFrom` stay correct against the complete owned set.
-	 * Diagnostics aren't filtered — they may reference modules dropped from output.
+	 * It filters the output alone. The whole project is still analyzed, so a module that is written
+	 * has the same content. Diagnostics aren't filtered, so they can name a module that was left
+	 * out, and an error in one still sets the exit code.
 	 */
 	only?: Array<string>;
-	/** Whether to suppress info messages to stderr. Treated as `false` when undefined. */
+	/** `--quiet`: leaves info messages out of stderr. Warnings and errors still print. */
 	quiet?: boolean;
-	/** Whether to pretty-print JSON output. Treated as `false` when undefined. */
+	/** `--pretty`: indents the JSON. */
 	pretty?: boolean;
 }
 
 /**
- * Run the CLI with the given arguments.
+ * Run the command line. It writes to stdout and stderr, or the `--output` file, and leaves exiting
+ * to the caller.
  *
- * @param argv - command line arguments (defaults to `process.argv`)
- * @returns exit code: 0 for success (including `--help` and `--version`), 1 if errors in
- *   diagnostics, 2 for CLI errors (an unknown flag, a missing or invalid option value) or any
- *   thrown analysis error (including an `--on-duplicates throw` collision)
+ * With `DEBUG` set in the environment, an error prints its stack too.
+ *
+ * @param argv - in the form of `process.argv`, whose first two entries are skipped
+ * @returns the exit code: `0` for success, `--help` and `--version` included, `1` when the
+ *   diagnostics have an error (the output is still written), and `2` when the command line is
+ *   refused, or when the analysis or writing the file throws
  */
 export const runCli = async (argv: Array<string> = process.argv): Promise<number> => {
 	// Track exit code from action (commander actions don't return values)
