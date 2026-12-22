@@ -377,7 +377,8 @@ const ThrowsJsonEntries = {
 	type: s.optional(s.string),
 	/**
 	 * Structured `type`, for a braced one only. Absent when `type` is the whole story (see
-	 * `TypeJson`), and always in a component's HTML `@component` comment.
+	 * `TypeJson`). In a component's HTML `@component` comment it can be absent for other types too,
+	 * and a type that the component imports or declares isn't resolved.
 	 */
 	typeInfo: s.optional(TypeJson),
 	/** The tag's description; empty for a bare `@throws {A}`. */

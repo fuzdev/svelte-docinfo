@@ -381,8 +381,8 @@ const {hooks, local, reads} = groupCssCustomProperties(declaration.cssCustomProp
 				<tr>
 					<td><code>css_parse_failed</code></td>
 					<td>
-						Svelte's parser rejects the component: malformed CSS, two top-level styles, or markup
-						its loose parsing can't absorb
+						Svelte's parser rejects the component: malformed CSS, or markup its loose parsing can't
+						absorb
 					</td>
 				</tr>
 			</tbody>

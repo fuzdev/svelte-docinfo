@@ -35,10 +35,8 @@
 			<code>@returns</code>, <code>@cssprop</code> / <code>@cssproperty</code>).
 		</p>
 		<p>
-			Inline tags like <code>{`{@link}`}</code> are kept in the extracted text for the consumer to
-			render. TypeScript reprints <code>{`{@link A|b}`}</code> as <code>{`{@link A |b}`}</code>;
-			<code>@see</code> keeps its source text exactly. Please open an issue if a tag you need is
-			missing or off-spec.
+			Inline tags like <code>{`{@link}`}</code> are kept in the extracted text as written, for the
+			consumer to render. Please open an issue if a tag you need is missing or off-spec.
 		</p>
 
 		<TomeSection>
@@ -211,7 +209,8 @@ export function double(n: number | bigint): number | bigint {
 				<code>prop</code>, <code>obj.a.b</code> → <code>a.b</code>). The property path isn't checked
 				against the parameter's type. Destructured parameters
 				(<Code lang="ts" inline content={'fn({a, b}: T)'} />, which TypeScript names
-				<code>__0</code>) can't be matched by name, so they aren't covered.
+				<code>__0</code>) take the <code>@param</code> at their position, whatever its name, and
+				carry that name in <code>docName</code>.
 			</p>
 			<p>
 				A key whose name (or dotted root) matches no parameter drops its description and emits

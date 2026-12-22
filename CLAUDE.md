@@ -740,10 +740,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
 - CommonJS isn't modeled. Where TypeScript doesn't bind a JS file as a module (no ES syntax under
   `bundler`/`esnext`), its `module.exports`/`exports.x` exports document nothing and
   `commonjs_unsupported` warns; under `node16`/`nodenext` or `moduleDetection: 'force'` the
-  checker's own CommonJS reading documents its named exports (`exports.x`,
-  `module.exports = {a, b}`), with no warning; a `module.exports =` of a non-object (a
-  function, a literal) documents nothing, and alongside a later `module.exports.c = …` the
-  literal's members drop. The warning sees only top-level `module.exports`/`exports.x`
+  checker's own CommonJS reading documents `exports.x`, and `module.exports = {a, b}` when
+  every property is shorthand, with no warning. Any other object literal, or a function,
+  documents nothing. The warning sees only top-level `module.exports`/`exports.x`
   assignments: `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD
   wrappers, and assignments nested in a block emit an empty module silently. `.cjs`/`.cts`
   files aren't analyzed by default.
@@ -778,8 +777,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
 - Standalone `namespace Foo {}` documents as a bare `kind: 'variable'` (`export * as ns` is
   supported). Decorators aren't modeled.
 - `@nodocs` on members and component props is ignored with no warning.
-- An HTML `@component` comment's braced `@throws {T}` has no `typeInfo` (its text has no
-  type node to read).
+- An HTML `@component` comment's braced `@throws {T}` resolves only global types, so `{Foo[]}`
+  has no `typeInfo` for a project's `Foo`. A mid-line `@` in the comment drops every
+  `typeInfo` in it.
 - `@cssprop` drops silently on a prop's or member's JSDoc and on a non-primary overload.
   A tag TS reads mid-line reports the component's line (`findCsspropTagLine` matches
   line-leading tags only), and a line-leading mention earlier in the instance script (a

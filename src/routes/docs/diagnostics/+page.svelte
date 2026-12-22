@@ -346,10 +346,10 @@
 						<td>
 							<strong>Trigger:</strong> Svelte's parser rejects a component that has a
 							<Code lang="svelte" inline content={'<' + 'style>'} />, or a <code>var()</code> in its
-							markup: malformed CSS, two top-level styles, or markup its loose parsing can't absorb
-							(any template error under a Svelte before 5.13). <strong>Consequence:</strong> the
-							component emits without <code>cssCustomProperties</code> beyond its
-							<code>@cssprop</code> tags; <code>line</code>/<code>column</code> are the parser's.
+							markup: malformed CSS, or markup its loose parsing can't absorb (any template error
+							under a Svelte before 5.13). <strong>Consequence:</strong> the component emits without
+							<code>cssCustomProperties</code> beyond its <code>@cssprop</code> tags;
+							<code>line</code>/<code>column</code> are the parser's.
 						</td>
 					</tr>
 					<tr>
@@ -367,9 +367,9 @@
 					<tr>
 						<td><code>duplicate_declaration</code></td>
 						<td>
-							<strong>Trigger:</strong> a declaration name appears in more than one module, and the
-							opt-in <code>onDuplicates</code> check is on (for packages with a flat export
-							namespace). <code>declarationName</code> and <code>modules</code> name the conflict;
+							<strong>Trigger:</strong> different declarations have the same name, and the opt-in
+							<code>onDuplicates</code> check is on (for packages with a flat export namespace).
+							<code>declarationName</code> and <code>modules</code> name the conflict;
 							<code>modules</code> holds <code>ModuleJson.path</code> values, unlike
 							<code>file</code>. <strong>Consequence:</strong> none beyond the diagnostic, unless
 							<code>onDuplicates</code> is <Code lang="ts" inline content="'warn'" /> (logs) or
@@ -405,8 +405,8 @@
 							<strong>Trigger:</strong> the import resolver threw on <code>specifier</code> (as
 							opposed to returning <code>null</code> for an external). <strong>Consequence:</strong>
 							the dependency edge is deferred and retried when a later <code>setFile</code> /
-							<code>setFiles</code> adds files or the importer changes; the diagnostic clears once
-							it resolves. <strong>Ingest-time.</strong>
+							<code>setFiles</code> with the same resolver adds files, or the importer changes; the
+							diagnostic clears once it resolves. <strong>Ingest-time.</strong>
 						</td>
 					</tr>
 				</tbody>
@@ -420,7 +420,7 @@
 
 for (const d of byKind(diagnostics, 'misplaced_tag')) {
   // d.tagName, d.functionName, d.file, d.line are typed
-  console.warn(\`\${d.functionName}: move @\${d.tagName} to the primary overload\`);
+  console.warn(\`@\${d.tagName} in \${d.file}: \${d.message}\`);
 }`}
 			/>
 		</TomeSection>

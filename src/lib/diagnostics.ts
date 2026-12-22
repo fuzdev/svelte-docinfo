@@ -1,66 +1,29 @@
 /**
- * Diagnostic collection for source analysis.
+ * The problems an analysis finds, as data: `Diagnostic`, a union on `kind`, and helpers to read an
+ * array of them.
  *
- * Structured error/warning collection during TypeScript and Svelte analysis.
+ * Analysis doesn't stop at a file or a declaration that it can't read. It adds a diagnostic and
+ * goes on, so the output can be incomplete when nothing was thrown. The doc comment of each kind
+ * says what its output lacks.
  *
- * ## Error Handling Contract
- *
- * The pipeline accumulates failures into the `diagnostics` array and keeps
- * going — analysis continues, declarations/members reach the output with
- * `partial: true` when extraction failed mid-flight, and the caller decides
- * how to react. Producers include type resolution failures, individual
- * member/prop extraction failures, svelte2tsx transform failures, source-map
- * construction failures, import lex / resolver failures, and duplicate
- * declarations.
- *
- * A few conditions still throw from the public entry points. These are
- * configuration and environment errors, not per-file failures: invalid or
- * contradictory options (see the `@throws` on `createSourceOptions` and
- * `discoverSourceFiles`), a missing or unloadable `tsconfig.json` (including
- * an unresolved `extends`, see `loadTsconfig`), Svelte <5, and failed
- * strict `'exports'` discovery. `onDuplicates: 'throw'` also throws, by
- * request. Wrap the top-level call to handle these.
- *
- * ## Usage Pattern
+ * The entry points do throw when there is nothing sound to analyze: for invalid options
+ * (`createSourceOptions`), a tsconfig that can't be loaded (`loadTsconfig`), a failed discovery
+ * (`discoverSourceFiles`), or a Svelte older than 5. They also throw for duplicate names when asked
+ * to, with `onDuplicates: 'throw'`.
  *
  * ```ts
  * const {modules, diagnostics} = await analyze({sourceFiles, sourceOptions});
  *
- * if (hasErrors(diagnostics)) {
- *   for (const err of errorsOf(diagnostics)) {
- *     console.error(formatDiagnostic(err));
- *   }
+ * for (const error of errorsOf(diagnostics)) {
+ *   console.error(formatDiagnostic(error));
  * }
- * for (const warning of warningsOf(diagnostics)) {
- *   console.warn(formatDiagnostic(warning));
+ * for (const {tagName, message} of byKind(diagnostics, 'misplaced_tag')) {
+ *   console.warn(tagName, message);
  * }
  * ```
  *
- * ## Schema-Validated Plain Data
- *
- * `AnalyzeResultJson.diagnostics` is `Array<Diagnostic>` — no wrapper object,
- * no methods, no private fields. Round-trip-safe through `JSON.stringify` /
- * `parseDiagnostics` and symmetric with `AnalyzeResultJson.modules` (also
- * schema-validated). The full envelope is itself a fuz_schema schema
- * (`AnalyzeResultJson` in `analyze-core.ts`) with both fields defaulting to
- * `[]`, so the whole `{modules, diagnostics}` shape round-trips through
- * `JSON.stringify(result, compactReplacer)` / `parseAnalyzeResult` even when
- * one or both arrays are empty (the wire form becomes `{}` and parsing
- * restores the defaults). Use the free helpers `hasErrors`, `errorsOf`,
- * `byKind` for queries; mutate the array with native `Array.push`.
- *
- * ## File Path Contract
- *
- * `Diagnostic.file` is always project-root-relative — no leading slash,
- * no `./` prefix. `analyze` / `analyzeFromFiles` and the session
- * (`setFile`/`setFiles` at ingest, `query` at analysis) normalize paths from
- * all sources (extraction, discovery, dependency resolution) before
- * returning. Consumers that need an absolute path can rejoin with
- * `projectRoot` — a file outside the root takes the `../` form, so the rejoin
- * holds for it too.
- *
- * It names a *file*, not a module: `ModuleJson.path` is relative to
- * `sourceRoot`, so `file` is not a lookup key into `modules`.
+ * The array is plain data, so it can be stored or sent as JSON. `parseAnalyzeResult` reads back a
+ * whole result, and `parseDiagnostics` an array on its own.
  *
  * @module
  */
@@ -72,10 +35,12 @@ import { parseWithSummary } from './schema.ts';
 // Severity
 
 /**
- * Diagnostic severity levels.
+ * How bad a diagnostic is. A kind always has the same severity (`DiagnosticKind`).
  *
- * - `'error'` — analysis failed, declaration may be incomplete or missing data
- * - `'warning'` — partial success, something seems off but analysis continued
+ * - `'error'`: a whole file is missing its declarations, because it couldn't be read or transformed
+ * - `'warning'`: anything else, from a tag in the wrong place to a skipped module
+ *
+ * The CLI exits with 1 when there is an error, and with 0 when there are only warnings.
  */
 export const DiagnosticSeverity = s.literals(['error', 'warning']);
 export type DiagnosticSeverity = s.Infer<typeof DiagnosticSeverity>;
@@ -118,14 +83,7 @@ export type DiagnosticKind = s.Infer<typeof DiagnosticKind>;
 
 // Variants
 
-/**
- * Base diagnostic fields shared by every variant.
- *
- * `line` / `column` are 1-based and `.optional()` — absent when the diagnostic
- * has no precise source location (e.g., a module-level skip with no specific
- * AST node). Mirrors the rest of the schema's "absent = missing key" rule;
- * use `??` at the call site if you need a placeholder.
- */
+/** The fields of every variant. Their docs are on `BaseDiagnosticEntries`. */
 const baseDiagnosticFields = {
 	file: s.string,
 	line: s.optional(s.pipe(s.number, s.safe_integer, s.min_value(1))),
@@ -134,48 +92,43 @@ const baseDiagnosticFields = {
 	severity: DiagnosticSeverity
 };
 
-// the base fields' type, written out as an object type so the emitted
-// declarations name it once instead of copying the fields, docs included,
-// into every variant (an alias of `typeof` would print structurally, and an
-// interface isn't assignable to `s.SchemaEntries`). The field docs live here,
-// where the variants' output types read them
+/**
+ * The type of the base fields, with their docs, which the variants' output types take from here.
+ *
+ * It's written out as an object type so that the emitted declarations name it once instead of
+ * copying the fields into every variant. An alias of `typeof baseDiagnosticFields` would print its
+ * structure, and an interface isn't assignable to `s.SchemaEntries`.
+ */
 type BaseDiagnosticEntries = {
 	/**
-	 * File path relative to project root (no leading slash, no `./` prefix).
+	 * File path relative to project root, with no leading `/` or `./`. One outside the root starts
+	 * with `../`, so joining it to the root gives the absolute path in either case.
 	 *
-	 * Normalized at every public API boundary — `session.setFile`/`setFiles`
-	 * (ingest-time), `session.query` (query-time, via `analyzeCore`), and the
-	 * one-shot wrappers `analyze` / `analyzeFromFiles`. Producers inside the
-	 * pipeline may write absolute or virtual paths (e.g.,
-	 * `Foo.svelte.__svelte2tsx__.ts`); normalization rewrites them to
-	 * project-relative form before they reach consumers.
+	 * It names a file and not a module: `ModuleJson.path` is relative to `sourceRoot`, so `file`
+	 * isn't a key into `modules`.
 	 *
-	 * The exception is **discovery** — `discoverSourceFiles` /
-	 * `discoverFromExports` return their diagnostics unnormalized, since they
-	 * run before any session exists. Their `file` is already
-	 * project-root-relative, but `message` can embed an absolute path (an fs
-	 * error names the file it failed on), so a consumer wiring discovery up
-	 * itself owns the `normalizeDiagnosticPaths` call — `analyzeFromFiles` and
-	 * the Vite plugin both make it before merging.
+	 * `discoverSourceFiles` and `discoverFromExports` return diagnostics whose `message` can still
+	 * hold an absolute path. A caller that runs discovery itself passes them through
+	 * `normalizeDiagnosticPaths`.
 	 *
-	 * **The absolute form is the one to write.** Normalization deliberately
-	 * leaves an already-relative path alone (relativizing it would resolve
-	 * against `cwd`), so a producer writing a `ModuleJson.path` — relative to
-	 * `sourceRoot`, a different base — passes through untouched and publishes
-	 * the same file under a second name. Absolute is what the pass can
-	 * actually correct.
+	 * Code that adds a diagnostic during analysis writes the absolute path, which is made relative
+	 * at the end. A path that is already relative is left alone, so a `ModuleJson.path` written
+	 * here would come out as the path of another file.
 	 */
 	file: (typeof baseDiagnosticFields)['file'];
-	/** Line number (1-based), absent if location unavailable. */
+	/**
+	 * The 1-based line, absent when no location is known. For a Svelte component it's a line of the
+	 * `.svelte` file.
+	 */
 	line: (typeof baseDiagnosticFields)['line'];
-	/** Column number (1-based), absent if location unavailable. */
+	/** The 1-based column. It can be absent when `line` is present. */
 	column: (typeof baseDiagnosticFields)['column'];
-	/** Human-readable description of the issue. */
+	/** What went wrong, for a person to read. It can hold line breaks. */
 	message: (typeof baseDiagnosticFields)['message'];
 	severity: (typeof baseDiagnosticFields)['severity'];
 };
 
-// the variant's entries with the base fields spread after `kind`
+/** A variant's entries, with the base fields after `kind`. */
 const diagnosticEntries = <T extends { kind: s.Schema } & s.SchemaEntries>({
 	kind,
 	...entries
@@ -184,7 +137,10 @@ const diagnosticEntries = <T extends { kind: s.Schema } & s.SchemaEntries>({
 // named through an interface for declaration emit, as in `types.ts`
 const TypeExtractionDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('type_extraction_failed'),
-	/** Name of the symbol whose type couldn't be extracted. */
+	/**
+	 * Name of the symbol whose type couldn't be extracted: a declaration, a member, or an index
+	 * signature (`[key: string]`).
+	 */
 	symbolName: s.string
 });
 /** @nodocs */
@@ -195,7 +151,9 @@ export interface TypeExtractionDiagnosticSchema extends s.Schema<
 	typeof TypeExtractionDiagnosticEntries
 > {}
 /**
- * Type extraction failed (e.g., complex or recursive types).
+ * Reading a type threw an unexpected error, whose text is in `message`. The declaration or member
+ * that has the type stays in the output with `partial: true`, without the fields that weren't read
+ * yet.
  */
 export const TypeExtractionDiagnostic: TypeExtractionDiagnosticSchema = s.object(
 	TypeExtractionDiagnosticEntries
@@ -210,7 +168,7 @@ export interface TypeExtractionDiagnosticInput extends s.SchemaObjectInput<
 
 const SignatureAnalysisDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('signature_analysis_failed'),
-	/** Name of the function or method. */
+	/** Name of the function or method, or of the type that has the signature. */
 	functionName: s.string
 });
 /** @nodocs */
@@ -221,7 +179,9 @@ export interface SignatureAnalysisDiagnosticSchema extends s.Schema<
 	typeof SignatureAnalysisDiagnosticEntries
 > {}
 /**
- * Function/method signature analysis failed.
+ * Reading a call or construct signature threw an unexpected error, whose text is in `message`. The
+ * function, method, or type that has the signature stays in the output with `partial: true`,
+ * without the fields that weren't read yet.
  */
 export const SignatureAnalysisDiagnostic: SignatureAnalysisDiagnosticSchema = s.object(
 	SignatureAnalysisDiagnosticEntries
@@ -236,9 +196,8 @@ export interface SignatureAnalysisDiagnosticInput extends s.SchemaObjectInput<
 
 const ClassMemberDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('class_member_failed'),
-	/** Name of the class. */
+	/** Name of the class, `<anonymous>` when it has none. */
 	className: s.string,
-	/** Name of the member that failed. */
 	memberName: s.string
 });
 /** @nodocs */
@@ -249,7 +208,8 @@ export interface ClassMemberDiagnosticSchema extends s.Schema<
 	typeof ClassMemberDiagnosticEntries
 > {}
 /**
- * Class member analysis failed.
+ * Reading a class member threw an unexpected error, whose text is in `message`. The member stays in
+ * the output with `partial: true`, without the fields that weren't read yet.
  */
 export const ClassMemberDiagnostic: ClassMemberDiagnosticSchema = s.object(
 	ClassMemberDiagnosticEntries
@@ -264,9 +224,8 @@ export interface ClassMemberDiagnosticInput extends s.SchemaObjectInput<
 
 const SveltePropDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('svelte_prop_failed'),
-	/** Name of the component. */
 	componentName: s.string,
-	/** Name of the prop. */
+	/** Name of the prop, or of the props type when `$props()` couldn't be resolved. */
 	propName: s.string
 });
 /** @nodocs */
@@ -277,18 +236,20 @@ export interface SveltePropDiagnosticSchema extends s.Schema<
 	typeof SveltePropDiagnosticEntries
 > {}
 /**
- * Svelte prop type resolution failed.
+ * Some or all of a component's props couldn't be read. A type name that doesn't exist isn't
+ * reported: TypeScript reads it as `any`. `message` says which of these happened:
  *
- * Also emitted once per `export let` prop of a legacy component whose
- * svelte2tsx output has no recognized props type: those props aren't
- * extracted, and each failure carries its export's line.
+ * - TypeScript threw on one prop's type. The prop stays, usually with the type `any`.
+ * - TypeScript threw on the type of `$props()`, written as a plain name. The component documents no
+ *   props.
+ * - A legacy component's props type couldn't be found in what svelte2tsx generated. It documents no
+ *   props, and there is one diagnostic for each `export let`, at its line. A space in a closing
+ *   `</script >` causes this.
+ * - TypeScript threw on the type of `children`, so `acceptsChildren` can be `false` when it
+ *   shouldn't be.
  *
- * `file` is the original `.svelte` path, so `line`/`column` are present only
- * when the prop's declaration lives in the component's own virtual *and* maps
- * back to the original source — an imported props type or a node svelte2tsx
- * synthesized leaves the position absent rather than publishing a virtual
- * line, the rule `remapVirtualDiagnosticPositions` applies to extractor
- * diagnostics.
+ * Nothing is marked `partial`. In the first case the position is absent when the prop is declared
+ * outside the component, as in an imported props type.
  */
 export const SveltePropDiagnostic: SveltePropDiagnosticSchema = s.object(
 	SveltePropDiagnosticEntries
@@ -303,7 +264,6 @@ export interface SveltePropDiagnosticInput extends s.SchemaObjectInput<
 
 const ModuleSkippedDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('module_skipped'),
-	/** Reason the module was skipped. */
 	reason: s.literals(['not_in_program', 'no_analyzer', 'requires_program'])
 });
 /** @nodocs */
@@ -314,18 +274,16 @@ export interface ModuleSkippedDiagnosticSchema extends s.Schema<
 	typeof ModuleSkippedDiagnosticEntries
 > {}
 /**
- * Module was skipped during the analysis pass.
+ * A source file was left out of the analysis. It has no entry in `modules`, and no other module
+ * lists it in its `dependencies` or `dependents`.
  *
- * Always `warning` severity — the rest of the analysis still runs and the
- * module's absence in `modules` reflects the skip. Reasons:
+ * - `not_in_program`: TypeScript's program doesn't have the file. A custom `getAnalyzerType` that
+ *   calls a `.vue` file TypeScript leads here, since TypeScript doesn't load that extension.
+ * - `no_analyzer`: `getAnalyzerType` gave the file no analyzer.
+ * - `requires_program`: a Svelte file was passed to `analyzeModule` or `analyzeCore` without its
+ *   transformed code. Use `analyze` or a session, which transform it.
  *
- * - `not_in_program` — the file wasn't in the `ts.Program` (race between
- *   session ingest and `query`, or virtual file missing for a `.svelte`)
- * - `no_analyzer` — file extension didn't match any analyzer
- * - `requires_program` — Svelte file reached the non-Svelte dispatcher (caller
- *   should use the session API instead of `analyzeModule` directly)
- *
- * Discovery-time file-read failures are a separate kind: `module_unreadable`.
+ * A file that discovery couldn't read is a `module_unreadable` instead.
  */
 export const ModuleSkippedDiagnostic: ModuleSkippedDiagnosticSchema = s.object(
 	ModuleSkippedDiagnosticEntries
@@ -349,12 +307,11 @@ export interface ModuleUnreadableDiagnosticSchema extends s.Schema<
 	typeof ModuleUnreadableDiagnosticEntries
 > {}
 /**
- * File discovered via package.json `exports` exists but couldn't be read.
+ * A file that the `exports` of `package.json` lead to exists but couldn't be read, for lack of
+ * permission for example. It has no entry in `modules`.
  *
- * Always `error` severity — discovery-time, emitted by `discoverFromExports`
- * when `readFile` fails (permission denied, FS error). Distinct from
- * `module_skipped` so severity is a stable per-kind property and downstream
- * consumers can route discovery failures separately from analysis-pass skips.
+ * Only discovery from `exports` reports this (`discoverFromExports`). Discovery by globs throws
+ * instead.
  */
 export const ModuleUnreadableDiagnostic: ModuleUnreadableDiagnosticSchema = s.object(
 	ModuleUnreadableDiagnosticEntries
@@ -376,10 +333,8 @@ export interface ImportParseDiagnosticSchema extends s.Schema<
 	typeof ImportParseDiagnosticEntries
 > {}
 /**
- * Import scanning threw during dependency resolution.
- *
- * Not expected in practice: the parse in `lexImports` tolerates malformed
- * source rather than rejecting it, so this guards an unexpected throw.
+ * Scanning a file for its imports threw. The module is still analyzed, but has no `dependencies`.
+ * This isn't expected in practice, since the scan tolerates malformed source.
  */
 export const ImportParseDiagnostic: ImportParseDiagnosticSchema = s.object(
 	ImportParseDiagnosticEntries
@@ -394,7 +349,7 @@ export interface ImportParseDiagnosticInput extends s.SchemaObjectInput<
 
 const DuplicateCommentDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('duplicate_comment'),
-	/** Which comment type is duplicated. */
+	/** Which comment has more than one source. */
 	commentType: s.literals(['module_comment', 'doc_comment'])
 });
 /** @nodocs */
@@ -405,8 +360,15 @@ export interface DuplicateCommentDiagnosticSchema extends s.Schema<
 	typeof DuplicateCommentDiagnosticEntries
 > {}
 /**
- * Duplicate comment sources detected (e.g., both HTML and JSDoc `@module`,
- * or both HTML `@component` and JSDoc for component `docComment`).
+ * A Svelte component has the same kind of comment in more than one place. Only one is used, and the
+ * prose and tags of the others are ignored. Move what they say into that one, which `message`
+ * names, and delete them.
+ *
+ * - `doc_comment`: the JSDoc in the script is used over the HTML `@component` comment
+ * - `module_comment`: the `@module` comment in the `<script>` is used first, then the one in the
+ *   `<script module>`, then the HTML one. One that holds only misplaced tags gives way to the next.
+ *
+ * There is no line or column.
  */
 export const DuplicateCommentDiagnostic: DuplicateCommentDiagnosticSchema = s.object(
 	DuplicateCommentDiagnosticEntries
@@ -430,15 +392,15 @@ export interface ComponentCommentMismatchDiagnosticSchema extends s.Schema<
 	typeof ComponentCommentMismatchDiagnosticEntries
 > {}
 /**
- * svelte2tsx, and so editor hover, documents a component with a different
- * HTML comment than the analyzer does.
+ * svelte2tsx, and so an editor's hover, documents a component with a different HTML comment than
+ * the output does.
  *
- * The analyzer reads the first HTML comment with a line starting
- * `@component`; svelte2tsx takes the last one containing `@component`
- * anywhere, so a second component comment or a mid-prose mention (a
- * backticked `@component` in a module comment) takes its slot. `line` is the
- * comment svelte2tsx picks; reword its `@component` to agree. Not emitted
- * when in-script JSDoc supplies the component's doc.
+ * The output takes the first comment with a line that starts with `@component`, or none. svelte2tsx
+ * takes the last one that has `@component` anywhere, so a mention in another comment's prose is
+ * enough to win. `line` is the comment that svelte2tsx picks: reword its `@component` to make the
+ * two agree.
+ *
+ * This isn't reported when JSDoc in the script documents the component.
  */
 export const ComponentCommentMismatchDiagnostic: ComponentCommentMismatchDiagnosticSchema =
 	s.object(ComponentCommentMismatchDiagnosticEntries);
@@ -472,9 +434,8 @@ const MisplacedTagDiagnosticEntries = diagnosticEntries({
 		'cssprop'
 	]),
 	/**
-	 * Name of the enclosing symbol: the function or method whose overload
-	 * carries the misplaced tag, or the declaration carrying a `@cssprop`.
-	 * Absent for module-comment misplacements (no enclosing symbol).
+	 * Name of the function or method that has the overload, or of the declaration that has the
+	 * `@cssprop`. Absent for a tag in a module comment.
 	 */
 	functionName: s.optional(s.string)
 });
@@ -486,31 +447,18 @@ export interface MisplacedTagDiagnosticSchema extends s.Schema<
 	typeof MisplacedTagDiagnosticEntries
 > {}
 /**
- * A JSDoc tag found somewhere it has no effect.
+ * A tag has no effect where it's written, so the output drops it.
  *
- * Two contexts emit this:
- *
- * - **Non-primary overload signature** — symbol-scope tags (`@example`,
- *   `@deprecated`, `@internal`, `@since`, `@see`, `@throws`, `@mutates`,
- *   `@default`, `@nodocs`) describe the function as a whole, not individual
- *   signatures.
- *   The primary signature's JSDoc feeds the parent declaration's symbol-level
- *   extraction; tags on non-primary overload signatures are silently dropped
- *   from output. This diagnostic surfaces them so authors can move them to
- *   the primary signature. `@default` and `@nodocs` are included even though
- *   overloads never carry a `defaultValue` or per-overload exclusion: their
- *   presence on a non-primary signature is always a misplacement.
- * - **Module comment** — tags that only describe a declaration (`@param`,
- *   `@returns`, `@mutates`, `@throws`, `@default`, `@nodocs`, `@cssprop`)
- *   have no module-level meaning, so a `@module` comment's are dropped, one
- *   warning per tag name per comment. `@nodocs` applies to declarations and
- *   export statements; to omit a module from analysis, use `exclude` patterns
- *   instead. `@param` and `@returns` occur only here.
- * - **Non-component declaration** — `@cssprop` (or `@cssproperty`, reported
- *   as `'cssprop'`) documents a Svelte component's CSS custom properties, so
- *   on any other exported declaration (a function, a `<script module>` export)
- *   it's dropped, one warning per declaration. Members, props, and
- *   parameters drop it silently.
+ * - **On an overload after the first**: a tag that describes the function as a whole (`@example`,
+ *   `@deprecated`, `@internal`, `@since`, `@see`, `@throws`, `@mutates`, `@default`, `@nodocs`).
+ *   Move it to the first overload's comment. There is one diagnostic per tag name, at the overload.
+ * - **In a module comment**: a tag that only describes a declaration (`@param`, `@returns`,
+ *   `@throws`, `@mutates`, `@default`, `@nodocs`, `@cssprop`). There is one diagnostic per tag
+ *   name, with no line or column. To leave a module out of the output, use the `exclude` patterns
+ *   and not `@nodocs`.
+ * - **On an exported declaration that isn't a component**: `@cssprop`, with one diagnostic per
+ *   declaration. On a member, a prop, or an overload after the first, `@cssprop` is dropped with no
+ *   warning.
  */
 export const MisplacedTagDiagnostic: MisplacedTagDiagnosticSchema = s.object(
 	MisplacedTagDiagnosticEntries
@@ -525,7 +473,6 @@ export interface MisplacedTagDiagnosticInput extends s.SchemaObjectInput<
 
 const ImplementationDocHiddenDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('implementation_doc_hidden'),
-	/** Name of the overloaded function, method, or constructor. */
 	functionName: s.string
 });
 /** @nodocs */
@@ -536,19 +483,14 @@ export interface ImplementationDocHiddenDiagnosticSchema extends s.Schema<
 	typeof ImplementationDocHiddenDiagnosticEntries
 > {}
 /**
- * An overloaded function, method, or constructor documents its
- * implementation, whose JSDoc is hidden.
+ * The implementation of an overloaded function, method, or constructor has a doc comment, which is
+ * dropped from the output, tags included. Move what it says to the first overload's comment.
  *
- * Only overload signatures are public, so TypeScript's hover ignores the
- * implementation's JSDoc, and so does the output: its prose and tags drop,
- * an implementation `@nodocs` hides nothing, and the symbol's docs come from
- * its first overload. Fires for a TS implementation (the bodied declaration
- * after its overloads) and for a JS implementation's JSDoc blocks that host
- * no `@overload` tag, when they carry doc content; a block of types alone
- * (`@param {string} a`) doesn't fire. `line`/`column` point at the
- * implementation. Move the docs to the first overload.
+ * Only the overloads are public, so TypeScript's hover hides the comment too. In JS the
+ * implementation's comment is a JSDoc block of the function with no `@overload` tag. A comment of
+ * types alone (`@param {string} a`) isn't reported.
  *
- * Always `warning`, query-time category (recomputed each `query()`).
+ * The position is the implementation's.
  */
 export const ImplementationDocHiddenDiagnostic: ImplementationDocHiddenDiagnosticSchema = s.object(
 	ImplementationDocHiddenDiagnosticEntries
@@ -563,9 +505,8 @@ export interface ImplementationDocHiddenDiagnosticInput extends s.SchemaObjectIn
 
 const UnknownParamDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('unknown_param'),
-	/** The `@param` key that didn't match a real parameter. */
+	/** The name in the tag, whole when it is dotted (`opts.a`). */
 	paramName: s.string,
-	/** Name of the function or method. */
 	functionName: s.string
 });
 /** @nodocs */
@@ -576,10 +517,11 @@ export interface UnknownParamDiagnosticSchema extends s.Schema<
 	typeof UnknownParamDiagnosticEntries
 > {}
 /**
- * `@param` tag references a name that doesn't match any actual parameter.
+ * A `@param` tag matches no parameter of its function, so its text is nowhere in the output.
+ * Usually the name is a typo, or the parameter was renamed.
  *
- * Usually a typo (`@param argz` for parameter `args`) or stale doc after a
- * rename. The description is dropped; analysis continues.
+ * A dotted name is checked up to its first dot: `opts.a` matches a parameter `opts` that has no
+ * `a`. The position is the function's, not the tag's.
  */
 export const UnknownParamDiagnostic: UnknownParamDiagnosticSchema = s.object(
 	UnknownParamDiagnosticEntries
@@ -596,7 +538,6 @@ const UnknownCsspropDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('unknown_cssprop'),
 	/** The custom property the `@cssprop` tag names, `--` included. */
 	propertyName: s.string,
-	/** Name of the component. */
 	componentName: s.string
 });
 /** @nodocs */
@@ -607,18 +548,14 @@ export interface UnknownCsspropDiagnosticSchema extends s.Schema<
 	typeof UnknownCsspropDiagnosticEntries
 > {}
 /**
- * A component's `@cssprop` tag names a custom property the component never
- * reads through `var()`: not in its `<style>` (nested fallbacks included),
- * nor in the static text of its markup's `style` attributes, `style:`
- * directives, or child components' `style` and `--a` attributes.
+ * A component's `@cssprop` tag names a custom property that the component never reads with `var()`.
+ * Usually the name is a typo, or the style has changed. A property that is there for child
+ * components to read is reported too.
  *
- * Usually a typo or a stale tag; it may also be a property the component
- * leaves for its children to read. The entry stays in
- * `ComponentDeclarationJson.cssCustomProperties`, `documented: true`, at the
- * tag's line, which `line` also points at. Not emitted when the style wasn't
- * read (`css_parse_failed`, `css_lang_unsupported`).
- *
- * Always `warning`, query-time category.
+ * The entry stays in `ComponentDeclarationJson.cssCustomProperties`, whose doc comment says which
+ * reads count. `line` is the tag's, or the component's for a tag that doesn't start its line.
+ * Nothing is reported when the styles couldn't be read (`css_parse_failed`,
+ * `css_lang_unsupported`).
  */
 export const UnknownCsspropDiagnostic: UnknownCsspropDiagnosticSchema = s.object(
 	UnknownCsspropDiagnosticEntries
@@ -646,16 +583,12 @@ export interface MalformedTagDiagnosticSchema extends s.Schema<
 	typeof MalformedTagDiagnosticEntries
 > {}
 /**
- * A JSDoc tag whose text doesn't parse as the tag's form, so it documents
- * nothing.
+ * A tag's text isn't in the form that the tag takes, so the tag is dropped.
  *
- * Today only `@cssprop` (`@cssproperty`): its text names no custom property
- * (`@cssprop card_width - …`, a name without `--`; `@cssprop --a: …`; an
- * unclosed `{…}` or `[…]`; an empty tag). Emitted on a Svelte component's
- * doc comment, at the tag's line; on any other declaration the tag warns
- * `misplaced_tag` instead, whether or not it parses. The tag is dropped.
- *
- * Always `warning`, query-time category.
+ * Only the `@cssprop` tags of a component's doc comment are checked. The text has to name a custom
+ * property, with its `--`: `@cssprop {<color>} [--a=red] - Description 1`, where the braces, the
+ * brackets, and the default are optional (`parseCsspropTagText`). `line` is the tag's, or the
+ * component's for a tag that doesn't start its line.
  */
 export const MalformedTagDiagnostic: MalformedTagDiagnosticSchema = s.object(
 	MalformedTagDiagnosticEntries
@@ -674,7 +607,7 @@ const DuplicateTagDiagnosticEntries = diagnosticEntries({
 	tagName: s.literals(['cssprop']),
 	/** Name of the declaration whose doc comment carries the tags. */
 	declarationName: s.string,
-	/** The repeated key: the custom property's name for `@cssprop`, `--` included. */
+	/** What is repeated: for `@cssprop`, the property's name, `--` included. */
 	key: s.string
 });
 /** @nodocs */
@@ -685,15 +618,10 @@ export interface DuplicateTagDiagnosticSchema extends s.Schema<
 	typeof DuplicateTagDiagnosticEntries
 > {}
 /**
- * A JSDoc tag repeats a key an earlier tag of the same name in the comment
- * already set, so it documents nothing.
+ * A tag repeats an earlier one in the same comment, so it's dropped and the first one is kept.
  *
- * Today only `@cssprop` (`@cssproperty`): a second tag naming the same
- * custom property. Emitted on a Svelte component's doc comment, at the
- * later tag's line; the first tag wins. On any other declaration the tags
- * warn `misplaced_tag` instead.
- *
- * Always `warning`, query-time category.
+ * Only the `@cssprop` tags of a component's doc comment are checked, by the property they name.
+ * `line` is the later tag's, or the component's for a tag that doesn't start its line.
  */
 export const DuplicateTagDiagnostic: DuplicateTagDiagnosticSchema = s.object(
 	DuplicateTagDiagnosticEntries
@@ -710,7 +638,6 @@ const CsspropDefaultMismatchDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('cssprop_default_mismatch'),
 	/** The custom property the `@cssprop` tag names, `--` included. */
 	propertyName: s.string,
-	/** Name of the component. */
 	componentName: s.string,
 	/** The tag's bracketed default, verbatim. */
 	default: s.string,
@@ -725,19 +652,13 @@ export interface CsspropDefaultMismatchDiagnosticSchema extends s.Schema<
 	typeof CsspropDefaultMismatchDiagnosticEntries
 > {}
 /**
- * A component's `@cssprop` tag documents a default (`[--a=1px]`) that
- * differs from the fallback its style gives the property
- * (`ComponentCssPropertyJson.fallback`: the first `var()` read's fallback,
- * or an `@property` rule's `initial-value`), compared as text with
- * whitespace runs collapsed.
+ * A component's `@cssprop` tag documents a default (`[--a=1px]`) that isn't what the style falls
+ * back to (`ComponentCssPropertyJson.fallback`). Usually the style changed after the tag was
+ * written.
  *
- * Usually a stale tag after the style changed, or a documented value
- * written in a form the style doesn't use (`red` against `#f00`): nothing
- * evaluates CSS, so an equivalent spelling warns too. The entry keeps both,
- * `default` and `fallback`, and `line` is the read's (the entry's
- * `sourceLine`). Not emitted when the style wasn't read.
- *
- * Always `warning`, query-time category.
+ * The two are compared as text, with a run of whitespace as one space, so `red` against `#f00` is
+ * reported too. The entry keeps both. `line` is the entry's `sourceLine`. A property with no
+ * fallback isn't checked.
  */
 export const CsspropDefaultMismatchDiagnostic: CsspropDefaultMismatchDiagnosticSchema = s.object(
 	CsspropDefaultMismatchDiagnosticEntries
@@ -752,15 +673,11 @@ export interface CsspropDefaultMismatchDiagnosticInput extends s.SchemaObjectInp
 
 const DuplicateDeclarationDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('duplicate_declaration'),
-	/** The duplicated declaration name. */
 	declarationName: s.string,
 	/**
-	 * Module paths where the name was defined (>= 2).
-	 *
-	 * `ModuleJson.path` values — relative to `sourceRoot`, so a different base
-	 * than the record's `file` (project-root-relative, like every diagnostic).
-	 * The two disagree textually whenever `sourceRoot` is non-empty; each names
-	 * what it says it names, a module vs. a file.
+	 * The `ModuleJson.path` of each declaration with the name, so relative to `sourceRoot` and not
+	 * to the project root as `file` is. A module that declares the name twice is listed twice, as
+	 * when a component exports its own name from `<script module>`.
 	 */
 	modules: s.pipe(s.array(s.string), s.min_length(2))
 });
@@ -772,13 +689,12 @@ export interface DuplicateDeclarationDiagnosticSchema extends s.Schema<
 	typeof DuplicateDeclarationDiagnosticEntries
 > {}
 /**
- * A declaration `name` appears in more than one module.
+ * Different declarations in the output have the same name. This is reported only when
+ * `onDuplicates` is set, for a package whose exports have to be unique across its modules
+ * (`OnDuplicates`).
  *
- * Opt-in: emitted only when `onDuplicates` is set, for packages that keep a
- * flat export namespace (see `OnDuplicates`). Emitted at `warning` severity
- * so the analysis result remains usable; `onDuplicates: 'throw'` makes it
- * fatal. The default slot (`name === 'default'`) is excluded — every module
- * owns its own.
+ * Rename one of them, or leave it out with `@nodocs`. A re-export isn't a duplicate of what it
+ * re-exports, and `default` exports aren't compared. `file` and `line` are the first declaration's.
  */
 export const DuplicateDeclarationDiagnostic: DuplicateDeclarationDiagnosticSchema = s.object(
 	DuplicateDeclarationDiagnosticEntries
@@ -802,18 +718,12 @@ export interface SourceMapFailedDiagnosticSchema extends s.Schema<
 	typeof SourceMapFailedDiagnosticEntries
 > {}
 /**
- * Source map parsing failed for a Svelte virtual file.
+ * The source map of the code that svelte2tsx generated for a component couldn't be parsed. The
+ * component is still analyzed, but positions in the generated code can't be turned into positions
+ * in the `.svelte` file.
  *
- * Analysis continues without position mapping: query-time diagnostics drop
- * `line`/`column` rather than point into svelte2tsx-generated TS — those
- * emitted against the virtual via `remapVirtualDiagnosticPositions`,
- * `svelte_prop_failed` at its own emission site — while declaration
- * `sourceLine`s fall back to virtual positions. Rare; usually signals a
- * malformed or incompatible svelte2tsx output.
- *
- * Emitted at ingest time by `transformSvelteSource` (in `svelte.ts`); flows
- * through `setFile`/`setFiles` ingest diagnostics rather than the analysis
- * pass.
+ * A diagnostic with such a position loses its `line` and `column`. The `sourceLine` of a
+ * `<script module>` export stays a line of the generated code, and the component's own is 1.
  */
 export const SourceMapFailedDiagnostic: SourceMapFailedDiagnosticSchema = s.object(
 	SourceMapFailedDiagnosticEntries
@@ -835,13 +745,9 @@ export interface TransformFailedDiagnosticSchema extends s.Schema<
 	typeof TransformFailedDiagnosticEntries
 > {}
 /**
- * svelte2tsx transform threw for a `.svelte` file.
- *
- * Unrecoverable at ingest — the file's owned-entry stays in the session
- * (`virtual: undefined`, `unfilteredDeps: []`, `transformFailed: true`) so
- * `query()` can synthesize a placeholder `ModuleJson` (`partial: true`,
- * empty `declarations`). The originating error message lives in `message`;
- * this diagnostic is the authoritative cause-of-failure signal.
+ * svelte2tsx couldn't transform a `.svelte` file, usually because of a syntax error in the markup,
+ * which `message` describes. A syntax error in a script isn't reported. The module is in the output
+ * as a placeholder with `partial: true` and no declarations.
  */
 export const TransformFailedDiagnostic: TransformFailedDiagnosticSchema = s.object(
 	TransformFailedDiagnosticEntries
@@ -867,17 +773,13 @@ export interface ResolverFailedDiagnosticSchema extends s.Schema<
 	typeof ResolverFailedDiagnosticEntries
 > {}
 /**
- * Import resolver threw while resolving a specifier.
+ * The import resolver threw for a specifier, so the module lacks that dependency. This points to a
+ * bug in the resolver, which should return `null` for a specifier it can't resolve. That isn't
+ * reported.
  *
- * Distinguishes a buggy resolver from a legitimately unresolvable specifier:
- * resolvers that return `null` for unknown specifiers stay silent (the normal
- * "external package" case); resolvers that *throw* surface here so consumers
- * can fix the resolver. Recoverable — the session treats the throw as `null`
- * and continues, so analysis still runs but with a missing dependency edge.
- * Durable on the entry until a later `setFiles` that adds paths resolves the
- * specifier, which retires the diagnostic and adds the edge.
- *
- * Emitted at ingest time by the session's resolve phase.
+ * In a session, a later `setFiles` that adds files tries the specifier again, if it uses the same
+ * resolver. A bare function passed to each call is a new one each time. If the specifier resolves
+ * then, the dependency is added and this diagnostic goes away.
  */
 export const ResolverFailedDiagnostic: ResolverFailedDiagnosticSchema = s.object(
 	ResolverFailedDiagnosticEntries
@@ -892,7 +794,6 @@ export interface ResolverFailedDiagnosticInput extends s.SchemaObjectInput<
 
 const AliasLostDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('alias_lost'),
-	/** Name of the alias whose right-hand side resolves to a nameless type. */
 	aliasName: s.string
 });
 /** @nodocs */
@@ -903,22 +804,16 @@ export interface AliasLostDiagnosticSchema extends s.Schema<
 	typeof AliasLostDiagnosticEntries
 > {}
 /**
- * An exported type alias loses its name at use sites.
+ * TypeScript drops the name of an exported type alias, so a place whose type is inferred documents
+ * the expanded type and not the alias.
  *
- * The alias's right-hand side (an indexed access or conditional —
- * `z.infer<typeof S>`, valibot's `InferOutput`) resolves to a pre-existing
- * interned type that TypeScript never retroactively stamps an alias symbol
- * on, so unannotated positions document the expansion instead of the name.
- * Fires only where nothing self-heals: a loss the alias registry recovers
- * (`typeInfo` emits `{kind: 'reference', name}` at use sites) is suppressed,
- * as are literal-only unions (`z.enum` outputs) and brand-like intersections
- * (`.brand()`) — readable degradations with no author-side fix worth
- * demanding. `@nodocs` on the declaration suppresses. The author-side escape
- * for a flagged alias is a nominal symbol, e.g.
- * `interface Foo extends z.infer<typeof S> {}` where applicable, whose
- * `members` are the inferred properties (the interface's computed heritage).
+ * This happens to an alias of an indexed access, a conditional type (`z.infer<typeof S>` is one),
+ * or a `typeof`. It isn't reported for a union of literals, a brand, or an alias whose name
+ * `typeInfo` recovers, as it does for most object types.
  *
- * Always `warning`, query-time category (recomputed each `query()`).
+ * To keep the name, write it at the place (`const a: Foo`), whose `typeInfo` then refers to it. An
+ * alias of an object or tuple type can be an interface instead:
+ * `interface Foo extends z.infer<typeof S> {}`. A `@nodocs` on the alias silences the warning.
  */
 export const AliasLostDiagnostic: AliasLostDiagnosticSchema = s.object(AliasLostDiagnosticEntries);
 export interface AliasLostDiagnostic extends s.SchemaObjectOutput<
@@ -940,21 +835,17 @@ export interface CommonjsUnsupportedDiagnosticSchema extends s.Schema<
 	typeof CommonjsUnsupportedDiagnosticEntries
 > {}
 /**
- * A JS module exports through CommonJS (`module.exports = …`,
- * `exports.x = …`), which isn't modeled.
+ * A JS file exports with CommonJS (`module.exports = …`, `exports.a = …`), which isn't supported.
+ * The module is in the output with no declarations. Export with ES syntax to document it. The
+ * position is the first such assignment.
  *
- * The module still emits, with no declarations; `line`/`column` point at the
- * first export assignment. Fires only when the checker gives the file no
- * module symbol (no ES syntax under `bundler`/`esnext`) and a top-level
- * statement assigns to `module.exports` or `exports`. A file with ES syntax is
- * an ES module, its assignments ordinary code; under `node16`/`nodenext` or
- * `moduleDetection: 'force'` the checker binds the CommonJS exports itself,
- * and its named exports (`exports.x`, `module.exports = {a, b}`) document,
- * with no warning; a `module.exports =` of a non-object documents nothing. A script with no exports
- * either way (`require` calls alone), or one whose own top-level declaration
- * binds `exports` or `module`, doesn't fire.
+ * Some CommonJS files give no warning:
  *
- * Always `warning`, query-time category (recomputed each `query()`).
+ * - Under `node16`, `nodenext`, or `moduleDetection: 'force'`, TypeScript reads CommonJS exports
+ *   itself. `exports.a = …` is documented then, and `module.exports = {a: 1}` or a function isn't.
+ * - Otherwise, exports made another way, such as in a block or with
+ *   `Object.defineProperty(exports, …)`, are documented nowhere.
+ * - In a file that also has ES syntax, only the ES exports are documented.
  */
 export const CommonjsUnsupportedDiagnostic: CommonjsUnsupportedDiagnosticSchema = s.object(
 	CommonjsUnsupportedDiagnosticEntries
@@ -976,18 +867,10 @@ export interface CssParseFailedDiagnosticSchema extends s.Schema<
 	typeof CssParseFailedDiagnosticEntries
 > {}
 /**
- * Svelte's parser rejected a component that has a `<style>` or a `var()` in
- * its markup, so none of its custom properties
- * (`ComponentDeclarationJson.cssCustomProperties`) are read, the markup's
- * included.
- *
- * Usually malformed CSS or two top-level styles; also any template error
- * under a Svelte that predates loose parsing (5.13). The component still
- * emits, its `cssCustomProperties` holding only its `@cssprop` tags.
- * `line`/`column` are the parser's, in the original `.svelte` source.
- *
- * Always `warning`, query-time category (reported each `query()` from the reading cached at
- * transform).
+ * Svelte's parser rejected a component, usually for malformed CSS, so the custom properties that
+ * its styles read aren't known. `ComponentDeclarationJson.cssCustomProperties` has only the ones
+ * documented with `@cssprop`. The rest of the component is documented as usual. The position is the
+ * one in the parser's error, when it has one.
  */
 export const CssParseFailedDiagnostic: CssParseFailedDiagnosticSchema = s.object(
 	CssParseFailedDiagnosticEntries
@@ -1013,14 +896,10 @@ export interface CssLangUnsupportedDiagnosticSchema extends s.Schema<
 	typeof CssLangUnsupportedDiagnosticEntries
 > {}
 /**
- * A component's `<style>` names a preprocessor language (`lang="scss"`,
- * `type="text/postcss"`), which isn't read, and neither are the markup's
- * reads: its `ComponentDeclarationJson.cssCustomProperties` hold only its
- * `@cssprop` tags. Only `lang="css"` and `type="text/css"` read as CSS.
- * `line`/`column` point at the style tag.
- *
- * Always `warning`, query-time category (reported each `query()` from the reading cached at
- * transform).
+ * A component's `<style>` is in a preprocessor language (`lang="scss"`, `type="text/postcss"`), so
+ * the custom properties that the component reads aren't known, in its markup either.
+ * `ComponentDeclarationJson.cssCustomProperties` has only the ones documented with `@cssprop`. The
+ * position is the style tag's.
  */
 export const CssLangUnsupportedDiagnostic: CssLangUnsupportedDiagnosticSchema = s.object(
 	CssLangUnsupportedDiagnosticEntries
@@ -1034,10 +913,19 @@ export interface CssLangUnsupportedDiagnosticInput extends s.SchemaObjectInput<
 > {}
 
 /**
- * Discriminated union of all diagnostic variants. Ingest-time kinds:
- * `transform_failed`, `source_map_failed`, `import_parse_failed`, and
- * `resolver_failed`; discovery-time: `module_unreadable`; every other kind is
- * query-time.
+ * One problem that an analysis found. Each `kind` is a variant with its own fields, and its doc
+ * comment says what the problem means for the output.
+ *
+ * In a session, the kind also decides how long a diagnostic lasts:
+ *
+ * - `transform_failed`, `source_map_failed`, `import_parse_failed`, and `resolver_failed` come from
+ *   `setFile` and `setFiles`. They stay with the file until it changes or is deleted, and `query`
+ *   doesn't return them. `AnalysisSession.allIngestDiagnostics` does. A `resolver_failed` also goes
+ *   when its specifier resolves later.
+ * - `module_unreadable` comes from discovery, which a session doesn't run.
+ * - Every other kind comes from `query`, which finds them anew each time.
+ *
+ * `analyze` and `analyzeFromFiles` return all of them in one array.
  */
 export const Diagnostic = s.tagged_union('kind', [
 	TypeExtractionDiagnostic,
@@ -1095,57 +983,31 @@ export type Diagnostic =
 const DiagnosticArray = s.array(Diagnostic);
 
 /**
- * Validate an array of diagnostics.
+ * Validate an array of diagnostics that was stored or sent on its own. For a whole analysis result,
+ * use `parseAnalyzeResult`.
  *
- * The stable way to validate diagnostics stored or sent on their own,
- * independent of the schema library behind `Diagnostic`. For a whole
- * analysis result use `parseAnalyzeResult`.
- *
- * The result is `value` itself when it matches: no diagnostic has a default
- * to fill in, so nothing is copied.
- *
- * @param value - an array of diagnostics, typically from `JSON.parse`
- * @returns the validated diagnostics
- * @throws Error when `value` doesn't match the schema; the message lists the
- *   reported issues, one per line, as `path: message` (`0.severity: expected …, received "warn"`),
- *   the value that failed in place of its type when it's a string, number, or
- *   boolean (an unknown key's never), the dot path omitted for an issue at the root, and
- *   ends with a line saying there may be more when it holds a hundred. The class is the
- *   schema library's (fuz_schema's `SchemaError`, the structured list on `issues`), so
- *   catch it as a plain `Error` unless you depend on fuz_schema
+ * @param value - a parsed array, not its JSON text
+ * @returns `value` itself, since a diagnostic has no defaults to fill in
+ * @throws Error when `value` doesn't match the schema, its message a `path: message` line for each
+ *   issue, up to a hundred. The class is fuz_schema's `SchemaError`, which has them on `issues`
  */
 export const parseDiagnostics = (value: unknown): Array<Diagnostic> =>
 	parseWithSummary(DiagnosticArray, value);
 
 // Helpers
 
-/**
- * Check if any error-severity diagnostics were collected.
- */
 export const hasErrors = (diagnostics: Array<Diagnostic>): boolean =>
 	diagnostics.some((d) => d.severity === 'error');
 
-/**
- * Check if any warning-severity diagnostics were collected.
- */
 export const hasWarnings = (diagnostics: Array<Diagnostic>): boolean =>
 	diagnostics.some((d) => d.severity === 'warning');
 
-/**
- * Get all error-severity diagnostics.
- */
 export const errorsOf = (diagnostics: Array<Diagnostic>): Array<Diagnostic> =>
 	diagnostics.filter((d) => d.severity === 'error');
 
-/**
- * Get all warning-severity diagnostics.
- */
 export const warningsOf = (diagnostics: Array<Diagnostic>): Array<Diagnostic> =>
 	diagnostics.filter((d) => d.severity === 'warning');
 
-/**
- * Get diagnostics of a specific kind, narrowed to the matching variant.
- */
 export const byKind = <K extends DiagnosticKind>(
 	diagnostics: Array<Diagnostic>,
 	kind: K
@@ -1153,20 +1015,8 @@ export const byKind = <K extends DiagnosticKind>(
 	diagnostics.filter((d) => d.kind === kind) as Array<Extract<Diagnostic, { kind: K }>>;
 
 /**
- * Format a diagnostic for display.
- *
- * Assumes `diagnostic.file` is project-root-relative (the contract enforced
- * by `analyze` / `analyzeFromFiles`). The displayed path is prefixed with `./`.
- *
- * @param diagnostic - the diagnostic to format
- * @returns formatted string like `'./file.ts:10:5: error: message'`
- *
- * @example
- * ```ts
- * for (const d of errorsOf(diagnostics)) {
- *   console.error(formatDiagnostic(d));
- * }
- * ```
+ * A diagnostic as text to print, like `./src/lib/a.ts:10:5: error: message`. The column, or the
+ * whole position, is left out when the diagnostic has none.
  */
 export const formatDiagnostic = (diagnostic: Diagnostic): string => {
 	const { file, line, column, severity, message } = diagnostic;
