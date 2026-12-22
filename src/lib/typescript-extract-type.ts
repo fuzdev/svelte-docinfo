@@ -75,7 +75,7 @@ export const extractTypeInfo = (
 		// terminal by the `TypeJson` absence contract, and its variant has no field.
 		// The right-hand side is the written node: an alias *over* an alias-lost
 		// name recovers it (`type B = Inferred` references `Inferred`).
-		// `ownAliasName` doubles as the registry self-skip — see `resolveTypeInfo`.
+		// `ownAliasName` also skips a registry hit at the root (`ResolveTypeInfoOptions.ownAliasName`).
 		// A JSDoc typedef or callback is a type alias too (`isTypeAliasLike`)
 		if (isTypeAliasLike(node)) {
 			const typeInfo = resolveTypeInfo(nodeType, checker, ctx.aliasRegistry, false, {

@@ -109,15 +109,18 @@ const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
  * **Written types**: where the source annotates a type, the tree follows the annotation, and the
  * flat string is what the checker computes from it. So `x: Uuid` is a reference to `Uuid` where the
  * flat string prints what `Uuid` stands for, and `x: A['a']` is `other` with the text `A['a']`
- * where the flat string prints that property's type. Elsewhere the tree is the checker's reading.
+ * where the flat string prints that property's type, unless that is a single name such as `string`,
+ * when there is no tree. Elsewhere the tree is the checker's reading.
  *
- * **Alias names**: a union or intersection written through an alias has its members and an `alias`,
- * unless the alias has type arguments (`U<string>`), which makes it a `reference`. An aliased
- * object type is a `reference` to the alias. An aliased function type is a `function` with the
- * alias as its `text`, or a `reference` as a written type argument or property type. TypeScript forgets some aliases, such as one over a
- * conditional or indexed access type (`type Foo = z.infer<typeof Foo>`). The tree gets such a name
- * back from the annotation, or where there is none from the analyzed modules' exported aliases. It
- * is then a `reference` to that name, without the members. A name imported under another is given as exported.
+ * **Alias names**: a union or intersection written through an alias has its members and an `alias`.
+ * An annotation that gives the alias type arguments (`U<string>`) is a `reference` instead. An
+ * aliased object type is a `reference` to the alias. An aliased function type is a `function` with
+ * the alias as its `text`, or a `reference` as a written type argument or property type, or
+ * wherever an annotation gives it type arguments (`HandlerG<string>`). TypeScript forgets some
+ * aliases, such as one over a conditional or indexed access type
+ * (`type Foo = z.infer<typeof Foo>`). The tree gets such a name back from the annotation, or where there is none from the
+ * analyzed modules' exported aliases. It is then a `reference` to that name, without the members. A
+ * name imported under another is given as exported.
  *
  * **Member order**: a union's members are in the order written, in the alias's definition or else
  * the annotation, with `null` and `undefined` last. Where the union isn't written out (an inferred
@@ -129,7 +132,8 @@ const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
  * `Snippet<[a: string, b?: number]>` prints `b?: number | undefined`, and the tree's `b` is
  * `number`. A union left with one member is that member.
  *
- * A long `text` is elided by the checker (`... 50 more ...`), and a flat string is elided much
+ * A `text` over 1000 characters is elided by the checker (`... 50 more ...`) and cut at 320, so it
+ * can end mid-token in `...`. One taken from the source is whole. A flat string is elided much
  * sooner.
  *
  * A flat string can also print `$$ComponentProps`, the name svelte2tsx generates for a props type
@@ -366,8 +370,8 @@ export interface ParameterJsonInput extends s.SchemaObjectInput<typeof Parameter
 const ThrowsJsonEntries = {
 	/**
 	 * The thrown type: the text in the tag's braces, else its first word when that is capitalized
-	 * or backticked and followed by a space and more text (`@throws TypeError if …`). Absent otherwise, with all of
-	 * the tag's text in `description`.
+	 * or backticked and followed by a space and more text (`@throws TypeError if …`). Absent
+	 * otherwise, with all of the tag's text in `description`.
 	 */
 	type: s.optional(s.string),
 	/**
@@ -1061,8 +1065,8 @@ const TypeDeclarationJsonEntries = {
 	typeInfo: s.optional(TypeJson),
 	/**
 	 * The members of an object type: properties and methods first, then index signatures, then call
-	 * and construct signatures. Empty for a union, an array or a tuple. A property keyed by a symbol isn't listed, nor is an index signature over symbols or a template
-	 * literal type.
+	 * and construct signatures. Empty for a union, an array or a tuple. A property keyed by a
+	 * symbol isn't listed, nor is an index signature over symbols or a template literal type.
 	 */
 	members: s.with_default_fn(s.array(MemberJson), () => []),
 	/**
@@ -1158,7 +1162,8 @@ const ComponentDeclarationJsonEntries = {
 	 * them.
 	 *
 	 * Entries are written as in `TypeDeclarationJson.externalTypes`, and a utility type over a mix
-	 * of project and package types is missing here too. The component's own type parameters stay in them (`HTMLAttributes<T>`).
+	 * of project and package types is missing here too. The component's own type parameters stay in
+	 * them (`HTMLAttributes<T>`).
 	 */
 	externalTypes: s.with_default_fn(s.array(s.string), () => []),
 	/**
@@ -1172,8 +1177,8 @@ const ComponentDeclarationJsonEntries = {
 	props: s.with_default_fn(s.array(ComponentPropJson), () => []),
 	/**
 	 * Whether the component accepts children: it has a snippet-typed `children` prop, even one from
-	 * a package type that `props` leaves out, uses `children` in its template, or is a legacy component with a default slot. A runes component's
-	 * `<slot />` doesn't set it.
+	 * a package type that `props` leaves out, uses `children` in its template, or is a legacy
+	 * component with a default slot. A runes component's `<slot />` doesn't set it.
 	 */
 	acceptsChildren: s.with_default(s.boolean, false),
 	/**

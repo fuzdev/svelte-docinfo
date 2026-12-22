@@ -1,8 +1,8 @@
 /**
  * Alias-registry pre-pass — builds the identity-keyed `AliasRegistry` the
  * `TypeJson` builder consults at nameless positions (see
- * `typescript-extract-type-json.ts` for the registry types and the consult
- * policy).
+ * `typescript-extract-type-json.ts` for the registry types, and its
+ * `recoveredReference` for when a name is taken from it).
  *
  * `buildAliasRegistry` walks the export tables of the emitted modules and
  * registers each exported, non-`@nodocs`, non-generic type alias whose alias

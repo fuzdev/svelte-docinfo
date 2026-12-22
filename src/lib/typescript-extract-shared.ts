@@ -1,14 +1,10 @@
 /**
- * Shared utilities for the per-declaration extractors in `typescript-extract-*.ts`.
- *
- * Holds helpers used across function, type, and class extraction: signature
- * parameter extraction, overload detection, generic parsing, modifier
- * extraction, location reporting, intersection-property filtering, and runes
- * detection.
+ * What the extractors of declarations share: the context of a pass, the choice of the declaration
+ * and kind that document a symbol, the reading of signatures and properties, and the filtering of
+ * external and private members.
  *
  * @see `typescript-extract-function.ts`, `typescript-extract-type.ts`,
- *   `typescript-extract-class.ts` for the per-declaration extractors that
- *   build on these helpers
+ *   `typescript-extract-class.ts` for the extractors that build on it
  *
  * @internal
  *
@@ -71,35 +67,27 @@ import { createIsExternalFile, type IsExternalFile } from './typescript-program.
 import { isSource, type ModuleSourceOptions } from './source-config.ts';
 
 /**
- * The pass-scoped, cross-cutting state one extraction run threads through the
- * extractor seams — `analyzeDeclaration` down to the `resolveTypeInfo` call
- * sites. Constructed once per module walk (`analyzeExports`,
- * `analyzeSvelteModule`) or per direct call (tests, fixture harnesses).
+ * What one pass over a module hands to the extractors. A field belongs here when it is constant for
+ * the pass and several extractors read it. What varies by declaration (its nodes, symbol, and
+ * parsed TSDoc) is passed beside it.
  *
- * Membership is deliberately tight: only state that is constant for the pass
- * and consumed across extractor boundaries belongs here. Per-declaration
- * inputs (nodes, symbols, parsed TSDoc, written annotations, names) stay
- * positional parameters.
+ * `createExtractContext` builds it.
  */
 export interface ExtractContext {
 	checker: ts.TypeChecker;
 	/** Accumulator for non-fatal issues — mutated via `Array.push` throughout the pass. */
 	diagnostics: Array<Diagnostic>;
-	/** Predicate for external source files (node_modules, out-of-tree declarations). */
+	/** Whether a file is external to the project, as `createIsExternalFile` defines it. */
 	isExternalFile: IsExternalFile;
 	/**
-	 * Identity-keyed registry of the analyzed set's exported alias-lost type
-	 * aliases (`buildAliasRegistry` in `typescript-alias-registry.ts`), or
-	 * `undefined` when no pre-pass ran — registry recovery is then disabled
-	 * while written-name recovery keeps working. A required field so every
-	 * construction site decides explicitly.
+	 * The analyzed modules' exported aliases that TypeScript forgets, by type identity
+	 * (`buildAliasRegistry`). When `undefined`, such a name is recovered only from a written
+	 * annotation.
 	 */
 	aliasRegistry: AliasRegistry | undefined;
 	/**
-	 * The program's `exactOptionalPropertyTypes` compiler option — read it off
-	 * `program.getCompilerOptions()`. Consumed by `optionalWidened`, which
-	 * documents the strip-gating policy. A required field so every
-	 * construction site decides explicitly, like `aliasRegistry`.
+	 * The `exactOptionalPropertyTypes` option of the program, not of its tsconfig, so that a
+	 * session's override counts. `optionalWidened` says what it decides.
 	 */
 	exactOptionalPropertyTypes: boolean;
 	/** Whether a file emits a module this pass (see `IsEmittedFile`). */
@@ -109,19 +97,17 @@ export interface ExtractContext {
 }
 
 /**
- * What an extraction pass can see of a `.svelte` file at an absolute POSIX
- * path, which decides how a relative `.svelte` re-export reads:
+ * What a pass can see of the `.svelte` file at an absolute POSIX path, which decides how a relative
+ * re-export of it reads:
  *
- * - `'virtual'` — the program has its svelte2tsx virtual, so ordinary
- *   resolution applies
- * - `'virtualless'` — the file exists (owned content or disk) but the program
- *   has no virtual for it: its transform failed, or it was never supplied
- * - `'missing'` — no virtual and no file, as for a mistyped specifier
+ * - `'virtual'`: the program has its svelte2tsx virtual, so it resolves like any module
+ * - `'virtualless'`: the file exists, in memory or on disk, and has no virtual, because its
+ *   transform failed or it was never supplied
+ * - `'missing'`: there is neither, as for a mistyped specifier
  *
- * Without a virtual, a `.svelte` specifier would otherwise resolve to nothing,
- * or to the `svelte` package's ambient `declare module '*.svelte'` once some
- * file in the program imports `svelte` — so the reading would turn on
- * unrelated files. The re-export arms ask this by path instead.
+ * It is asked by path because resolution can't tell. Without a virtual, the specifier resolves to
+ * nothing, or to the `svelte` package's ambient `*.svelte` module when some file in the program
+ * imports `svelte`.
  */
 export type SvelteFileStatus = 'virtual' | 'virtualless' | 'missing';
 
@@ -129,44 +115,29 @@ export type SvelteFileStatus = 'virtual' | 'virtualless' | 'missing';
 export type FileExists = (file: string) => boolean;
 
 /**
- * Whether the file at an absolute POSIX path emits a module in this analysis
- * pass — the question the re-export encodings turn on: a re-export of an
- * emitted canonical links to it, while one whose canonical emits nothing is
- * documented where it's re-exported.
+ * Whether the file at an absolute POSIX path emits a module in this pass. A re-export of something
+ * from such a file links to its module. From any other project file, it is documented where it is
+ * re-exported, since a link would point at a module the output lacks. A re-export from a package is
+ * left out. A star re-export follows the same rule (`collectMaterializedStars` in
+ * `typescript-exports.ts`).
  *
- * Not the same as `isSource`. A file can pass `isSource` and still emit
- * nothing because it isn't one of the analyzed inputs: under exports
- * discovery, a source file outside `package.json` `exports`; in a session, a
- * file ingested only as checker context, or one never handed over at all.
- * Linking a re-export to such a file would point at a module the output
- * doesn't contain and leave the name documented nowhere, so it is documented
- * in the re-exporting module instead, exactly as for a gated `internal/`
- * file. `analyzeCore` answers from the set it was handed; a caller analyzing
- * one module with no set to consult falls back to `isSource`.
- *
- * Stars follow the same rule: `export * from` a file that emits nothing is
- * read as the named re-exports it stands for (`collectMaterializedStars` in
- * `typescript-exports.ts`), and only a star over an emitted module is a
- * `starExports` entry.
+ * This isn't `isSource`. A file can pass that and emit nothing because it isn't one of the analyzed
+ * inputs, such as a source file that `package.json` `exports` leaves out.
  */
 export type IsEmittedFile = (file: string) => boolean;
 
 /**
- * The module dispatchers' `ExtractContext` construction — `analyzeModule` and
- * `analyzeSvelteModule` are where the program is in hand, and both want the
- * same answers from it. One owner so the derived fields can't drift or be
- * forgotten by a third dispatcher: `isExternalFile` comes from the very
- * `options` the pass will be handed (`analyzeExports` derives its own
- * `isExternalPath` from that object, and the two axes must agree), and
- * `exactOptionalPropertyTypes` is read off the *merged* compiler options
- * rather than the raw tsconfig, so a session-level override reaches the strip
- * gate (`optionalWidened`). `svelteFileStatus` reads virtuals off the program
- * and existence off `fileExists`, which defaults to the disk; `analyzeCore`
- * passes one that also sees owned in-memory content.
+ * Build the `ExtractContext` of a pass over one module.
  *
- * Direct callers outside the dispatchers (tests, fixture harnesses, subpath
- * consumers) build the object literal themselves and decide every field
- * explicitly — see `mockExtractContext` in `src/test/test-helpers.ts`.
+ * Give it the same `options` as the rest of the pass, since `analyzeExports` derives its own check
+ * for external paths from them, and the two must agree.
+ *
+ * Under `exactOptionalPropertyTypes` it also registers the checker with the printer of `TypeJson`
+ * text (`registerExactOptionalChecker`), which a context built by hand doesn't do.
+ *
+ * @param isEmittedFile - defaults to `isSource`, for a caller that has no set of inputs to answer
+ *   from
+ * @param fileExists - defaults to the disk, which misses a file that is only in memory
  */
 export const createExtractContext = (
 	program: ts.Program,
@@ -197,37 +168,21 @@ export const createExtractContext = (
 };
 
 /**
- * Whether the checker widened this optional *property* position with
- * `undefined` — i.e. whether the optional-widening strip applies. Under
- * `exactOptionalPropertyTypes` the checker doesn't widen optional properties
- * at all, so every `undefined` in the type is author-written and stripping
- * would corrupt it: `x?: T | undefined` trimmed to `T`, `x?: T | null |
- * undefined` to `T | null`, and a null-free multi-member union rebuilt through
- * `getNonNullableType` (`x?: E | F` printed as `NonNullable<E> | NonNullable<F>`).
+ * Whether the checker added an `undefined` to an optional property's type, which the output then
+ * strips. Under `exactOptionalPropertyTypes` it adds none. An `undefined` there is the author's
+ * own, and `x?: T | undefined` is a different type from `x?: T`.
  *
- * Property sites only — component props, type-alias and interface properties,
- * class properties. Optional *parameters* and optional *tuple elements* widen
- * under both modes (probed on TS 5.9), so their call sites pass `optional`
- * unconditionally and never route through this gate.
- * `populatePropertyMember`'s callability query also bypasses it — an optional
- * callable strips in both modes (see `getNonOptionalType`).
+ * This is for the types of properties only. Optional parameters and tuple elements get an
+ * `undefined` under either setting, so for those the strip takes `optional` itself.
  */
 export const optionalWidened = (ctx: ExtractContext, optional: boolean): boolean =>
 	optional && !ctx.exactOptionalPropertyTypes;
 
 /**
- * Whether any of the symbol's declarations lives in `fileName`
- * (virtual-suffix-normalized).
- *
- * Merged symbols (module augmentation, declaration merging) can have
- * declarations in several files — a symbol counts as declared in the file
- * when at least one declaration is, so checking a single declaration node
- * would drop locally-declared exports depending on bind order. Symbols
- * without declarations are treated as declared in the file (permissive).
- *
- * @internal Shared by the export walk (`analyzeExports`) and the
- * alias-registry pre-pass (`buildAliasRegistry`) — both must skip
- * star-projected bindings the same way.
+ * Whether any of a symbol's declarations is in `fileName`, a path without the virtual suffix. A
+ * merged symbol can have declarations in several files, in an order that depends on binding, so
+ * checking only one could miss the local one. A symbol with no declarations counts as declared
+ * here.
  */
 export const isDeclaredInFile = (symbol: ts.Symbol, fileName: string): boolean => {
 	const decls = symbol.declarations;
@@ -236,18 +191,13 @@ export const isDeclaredInFile = (symbol: ts.Symbol, fileName: string): boolean =
 };
 
 /**
- * The local export statement and binding node for an alias export symbol —
- * `{node, statement}` where `node` is the `ExportSpecifier` (or, for
- * `export * as ns`, the `NamespaceExport`) and `statement` its
- * `ExportDeclaration`, or both are the `ExportAssignment` of an
- * `export default x`.
+ * The export in `sourceFile` that an export symbol comes from: its `ExportSpecifier`, or the
+ * `NamespaceExport` of `export * as ns`, and the `ExportDeclaration` around it. For
+ * `export default x`, both are the `ExportAssignment`.
  *
- * Returns `undefined` when the statement isn't in `sourceFile`: merged
- * symbols can put a foreign declaration first, and parsing JSDoc or
- * positions there would attribute another module's content here.
- *
- * @internal Shared by the export walk (`analyzeExports`) and the
- * alias-registry pre-pass (`buildAliasRegistry`).
+ * It is `undefined` for a symbol that its own declaration exports (`export const a`). It is also
+ * `undefined` when the symbol's first declaration is in another file, as a merged symbol's can be,
+ * since the JSDoc and position there are that file's.
  */
 export const getLocalExportStatement = (
 	exportSymbol: ts.Symbol,
@@ -276,33 +226,17 @@ export const getLocalExportStatement = (
 };
 
 /**
- * Infer declaration kind from symbol and node.
+ * The kind a symbol documents as. A variable initialized with an arrow function or function
+ * expression is a `'function'`. In JS, a `@typedef` or `@callback` is a `'type'` and an `@enum`
+ * const an `'enum'`. A standalone `namespace A {}` falls through to `'variable'`.
  *
- * Maps TypeScript constructs to `DeclarationKind`:
- * - Classes → `'class'`
- * - Functions (declarations, expressions, arrows) → `'function'`
- * - Interfaces → `'interface'`
- * - Type aliases → `'type'`, JSDoc `@typedef` / `@callback` included
- * - Enums (regular and const) → `'enum'`, and a JS `@enum` const
- *   (`@enum {string}` on `export const A = {a: 'a'}`): the checker binds
- *   the tag as a type alias over the value's name, but like a TypeScript
- *   enum the name is a runtime object of members and a type, so it
- *   documents as one
- * - Variables → `'variable'` (unless function-valued → `'function'`)
+ * For a symbol that merges several meanings the order of the flag checks decides.
+ * `selectDeclarationNode` repeats that order, so the two change together.
  *
- * Note: namespace re-exports (`export * as ns from './x'`) have no inline
- * declaration form in TypeScript and are caught upstream in `analyzeExports`
- * via `classifyNamespaceReExport`. They never reach this function. A direct
- * call here on a `ValueModule` symbol would fall through to `'variable'` and
- * leak `typeof import("/abs/path")` into the output — keep the namespace
- * dispatch in `analyzeExports`.
- *
- * Standalone `namespace Foo {}` declarations aren't modeled: they fall through
- * to `'variable'` and document as `typeof Foo` (or `any` for a type-only
- * namespace) with no members.
+ * A namespace re-export (`export * as ns from './x'`) has to be caught before this
+ * (`classifyNamespaceReExport` in `typescript-exports.ts`). Here it would be a `'variable'`.
  */
 export const inferDeclarationKind = (symbol: ts.Symbol, node: ts.Node): DeclarationKind => {
-	// Check symbol flags
 	if (symbol.flags & ts.SymbolFlags.Class) return 'class';
 	if (symbol.flags & ts.SymbolFlags.Function) return 'function';
 	if (symbol.flags & ts.SymbolFlags.Interface) return 'interface';
@@ -311,7 +245,6 @@ export const inferDeclarationKind = (symbol: ts.Symbol, node: ts.Node): Declarat
 	if (symbol.flags & ts.SymbolFlags.Enum) return 'enum';
 	if (symbol.flags & ts.SymbolFlags.ConstEnum) return 'enum';
 
-	// Check node kind
 	if (ts.isFunctionDeclaration(node) || ts.isArrowFunction(node) || ts.isFunctionExpression(node))
 		return 'function';
 	if (ts.isClassDeclaration(node)) return 'class';
@@ -324,33 +257,22 @@ export const inferDeclarationKind = (symbol: ts.Symbol, node: ts.Node): Declarat
 };
 
 /**
- * Whether a symbol is a JS `@enum` const: the tag declares a type alias
- * merged with the value (`inferDeclarationKind` documents it as an enum, from
- * the value declaration).
+ * Whether a symbol is a JS `@enum` const. The checker reads the tag as a type alias merged with the
+ * const.
  */
 export const isJSDocEnumSymbol = (symbol: ts.Symbol): boolean =>
 	!!(symbol.flags & ts.SymbolFlags.TypeAlias) && !!symbol.declarations?.some(ts.isJSDocEnumTag);
 
 /**
- * Select the declaration node that carries a symbol's documented meaning.
+ * The declaration that documents a symbol, of the kind `inferDeclarationKind` gives.
  *
- * Mirrors `inferDeclarationKind`'s flag priority. A symbol can merge value and
- * type meanings — `const Foo = ...` + `type Foo = ...` (the schema/type
- * pattern) or `const Foo` + `interface Foo` share one symbol with combined
- * flags — and there `valueDeclaration` points at the value while the flags
- * resolve a type-space kind, so value-first selection would document the
- * value's type under the type's kind. When the flags resolve type-space
- * (`interface`, `type`, `enum`), the first matching type-space declaration is
- * selected instead; value-space kinds (and unmerged symbols) keep the
- * `valueDeclaration`-first selection. The merged value meaning goes
- * undocumented under the one-declaration-per-export-name model — the type is
- * what consumers look up. A class+interface merge resolves value-space
- * (`class`), so it documents the class with no doc fallback and no
- * `mergedValue` marker — a class already implies value+type.
+ * When a name is both a type and a value, like a schema and its type (`const Foo` beside
+ * `type Foo`, or beside a JS `@typedef`), it is the type's, since the type is what a reader looks
+ * up. The value's own type then isn't in the output. A class or a function is the exception: it is
+ * documented itself, and the type merged with it isn't.
  *
- * JS merges the same way: `const Foo = …` beside `@typedef {…} Foo` selects
- * the typedef tag, as `type Foo` would be. A JS `@enum` const selects its
- * value declaration, which holds the members (`isJSDocEnumSymbol`).
+ * Of several merged `interface` blocks it is the first. For a JS `@enum` it is the const, which
+ * holds the members.
  */
 export const selectDeclarationNode = (symbol: ts.Symbol): ts.Declaration | undefined => {
 	// Class/Function flags win in inferDeclarationKind, so only a flag set
@@ -371,15 +293,13 @@ export const selectDeclarationNode = (symbol: ts.Symbol): ts.Declaration | undef
 };
 
 /**
- * Whether a JSDoc `@typedef`/`@callback` tag sits in svelte2tsx's copy of the
- * HTML `@component` comment. svelte2tsx emits that copy directly on the
- * generated component statement (`const <Name>__SvelteComponent_ = …`, or
- * `$$Component` when svelte2tsx gets no filename), so a typedef line in the
- * HTML comment declares a virtual-only type the author never wrote in a
- * script. The test is structural (the tag's comment hosted by
- * that statement) and needs no source map. If svelte2tsx moves the copy, it
- * fails open: the typedef documents again, with a `sourceLine` past the end of
- * the original source.
+ * Whether a `@typedef` or `@callback` tag comes from a component's HTML `@component` comment.
+ * svelte2tsx copies that comment as JSDoc onto the component const it generates
+ * (`<Name>__SvelteComponent_`, or `$$Component` when it gets no filename), where the tag declares a
+ * type that no script wrote.
+ *
+ * The tag is recognized by that place alone. If svelte2tsx moves the copy, these typedefs are
+ * documented again.
  */
 const isStrayComponentTypedefTag = (node: ts.Node): boolean => {
 	if (!ts.isJSDocTypedefTag(node) && !ts.isJSDocCallbackTag(node)) return false;
@@ -395,11 +315,8 @@ const isStrayComponentTypedefTag = (node: ts.Node): boolean => {
 };
 
 /**
- * Whether a Svelte virtual's export is declared only by stray component-comment
- * typedefs (`isStrayComponentTypedefTag`). It documents nothing:
- * `analyzeSvelteModule` drops it with its `alias_lost` warnings and
- * `buildAliasRegistry` never registers it. A merged symbol (a `<script module>`
- * declaration of the same name) isn't stray.
+ * Whether an export of a Svelte virtual is declared only by typedefs in the component's HTML
+ * comment, so that it documents nothing. A name that a `<script module>` declares too isn't stray.
  */
 export const isStrayComponentTypedef = (symbol: ts.Symbol): boolean =>
 	!!symbol.declarations?.length && symbol.declarations.every(isStrayComponentTypedefTag);
@@ -408,49 +325,17 @@ export const isStrayComponentTypedef = (symbol: ts.Symbol): boolean =>
 const UNDEFINED_UNION_SUFFIX = ' | undefined';
 
 /**
- * Type signature of a declaration — for an optional one, with the implicit
- * `| undefined` widening removed. The single chokepoint pairing `optional` with the
- * strip, so a call site can't apply one without the other. The target selection
- * itself lives in `optionalWideningTarget` (in `typescript-extract-type-json.ts`),
- * shared with the `TypeJson` builder so the flat string and the tree can't drift.
+ * A type as the checker prints it, without the `undefined` that an optional position adds.
+ * `optionalWideningTarget` decides what is stripped, here and in the `TypeJson` tree.
  *
- * The checker widens every optional property and parameter to include `undefined`,
- * which is redundant with `optional: true` in the output. Removing it with
- * `checker.getNonNullableType` drops `null` too, so `x?: string | null` printed as
- * `"string"` and `x?: null` as `"never"` — both silently wrong. Filtering `undefined`
- * out of `type.types` and rejoining the members is no better: it loses the alias name,
- * the printer's member order, and the parens that keep function members legal.
+ * A union with a `null` is printed whole and `| undefined` cut from the end of the text, where
+ * TypeScript always puts it. The alternatives lose something: `getNonNullableType` drops the `null`
+ * too, and joining the printed members drops the alias and the parentheses around a function.
  *
- * So `null`-bearing unions are trimmed on the printed union instead, where TypeScript
- * always emits a top-level `undefined` last — truncated unions
- * (`'a' | ... 11 more ... | undefined`) included. Every other union keeps taking
- * `getNonNullableType`, which prints an optional function type without the union parens
- * the trim would leave behind (`() => void`, not `(() => void)`).
+ * Only the top level is stripped, so an `undefined` the checker adds inside, as to a nested
+ * `{ c?: boolean }`, stays.
  *
- * Applies to the structured fields only. A callable's `typeSignature` comes from
- * `checker.signatureToString`, which has no flag to omit the widening, so it renders
- * optional parameters as the checker does — `(a?: number | undefined): void`. The strip
- * is top-level only, so an optional property nested in a printed object type keeps its
- * widening too (`b: {c?: boolean}` → `"{ c?: boolean | undefined; }"`).
- *
- * The result is the checker's canonical rendering, not what an editor shows on hover:
- * the language service prints from the declaration node, so for an alias-lost
- * `type Foo = z.infer<typeof S>` (any alias over an indexed access or conditional) hover
- * reads `Foo` while this carries the expanded, possibly truncated, structure.
- *
- * A non-union optional is printed as written, since there's no widening member to
- * remove: `x?: undefined` stays `"undefined"` (stripping would leave `never`, the same
- * silent-wrong shape as the `null` cases above), and `x?: unknown` stays `"unknown"`
- * (`getNonNullableType` would answer `{}`). See `optionalWideningTarget` for the full
- * case split.
- *
- * Under `exactOptionalPropertyTypes` the checker doesn't widen optional
- * properties at all, so property sites gate the strip off via `optionalWidened`
- * (passing `false` here) — every `undefined` there is author-written
- * (`x?: T | undefined` is a distinct type from `x?: T` in that mode) and
- * stripping would trim it. Parameter and tuple-element sites pass `optional`
- * unconditionally: the flag governs properties only, and both keep widening
- * under it.
+ * @param optional - for a property, what `optionalWidened` returns
  */
 export const getTypeSignature = (
 	type: ts.Type,
@@ -466,41 +351,15 @@ export const getTypeSignature = (
 };
 
 /**
- * The type of an optional declaration with the widening `undefined` member removed —
- * the counterpart to `getTypeSignature`'s optional strip for structural queries,
- * taking the position's optionality the same way (`false` is identity).
+ * The type to ask for call signatures at an optional position. A union with `undefined` has none,
+ * so `fn?: () => void` reads as a function only without it.
  *
- * A union with `undefined` reports no call signatures of its own, so under
- * `strictNullChecks` an optional method (`fn?(a: string): number`) or function-typed
- * property resolves to `((a: string) => number) | undefined` and reads as non-callable,
- * silently costing it `typeSignature`, `parameters`, and `returnType`. Analogous to
- * `getNonNullableType`, but leaves `null` in place: `fn?: (() => void) | null` really
- * isn't callable, and reporting it as a function would hide the `null`.
+ * Pass whether the position is optional, not what `optionalWidened` returns. A written
+ * `fn?: (() => void) | undefined` is callable too, since `optional` in the output already covers
+ * the `undefined`.
  *
- * A `null`-free union goes through `getNonNullableType`, which rebuilds the union
- * rather than picking a member — so a union of callables
- * (`fn?: (() => void) | (() => number)`) keeps its combined call signature. A
- * `null`-bearing union is returned unchanged: `null` poisons callability regardless,
- * so there's nothing to recover by stripping `undefined` from it.
- *
- * The selection itself is `optionalWideningTarget`'s — the same owner
- * `getTypeSignature` and the `TypeJson` builder select through, so the
- * structural queries can't drift from the printed and structured outputs.
- *
- * Every callability query routes through this with the member's own
- * optionality, in both widening modes — the property site
- * (`populatePropertyMember`) and the method sites (interface and class) alike.
- * At an optional position an `undefined` member — widened or written — is the
- * same runtime observation as absence, already carried by `optional: true`, so
- * under `exactOptionalPropertyTypes` a written `fn?: (() => void) | undefined`
- * classifies callable like `fn?: () => void` (that spelling is often forced
- * there — assigning a possibly-`undefined` handler to the property requires
- * it). Two cases stay non-callable and land as `kind: 'variable'` with the
- * union kept: `| null` (a real value, per the paragraph above) and a
- * *required* property's written `undefined` (nothing else carries it; `false`
- * here is identity). The printed and structured outputs still gate their
- * strips on `optionalWidened`, where a written `undefined` is content; on
- * method sites the gate is moot, since method syntax can't write `| undefined`.
+ * A union with a `null` comes back whole, so `fn?: (() => void) | null` isn't callable. Neither is
+ * a required `fn: (() => void) | undefined`.
  */
 export const getNonOptionalType = (
 	type: ts.Type,
@@ -509,15 +368,14 @@ export const getNonOptionalType = (
 ): ts.Type => optionalWideningTarget(type, checker, optional).target;
 
 /**
- * Extract parameters from a TypeScript signature with TSDoc descriptions and default values.
+ * A signature's parameters, described by their `@param` tags. A declared `this` isn't one of them
+ * (`applyReturnType`).
  *
- * Shared helper for extracting parameter information from both standalone functions
- * and class methods/constructors.
+ * `validateParamKeys` needs these same objects, not copies, since the tag that documents a
+ * destructured parameter is recorded against the object (`paramDocNames`).
  *
- * @param sig - the TypeScript signature to extract parameters from
- * @param ctx - the extraction pass's context (checker + alias registry)
- * @param tsdocParams - record of parameter names to TSDoc descriptions (from `TsdocParsedComment.params`)
- * @returns array of `ParameterJson` objects
+ * @param tsdocParams - the `@param` texts by name, dotted names included
+ *   (`TsdocParsedComment.params`)
  */
 export const extractSignatureParameters = (
 	sig: ts.Signature,
@@ -549,14 +407,12 @@ export const extractSignatureParameters = (
 				checker.isOptionalParameter(paramDecl as ts.ParameterDeclaration)
 			);
 
-		// Get type - use declaration location if available, otherwise get declared type.
 		// An optional parameter is widened to include `undefined` like an optional
 		// property, and is stripped the same way so `optional` carries it alone.
 		// An initializer isn't widened, so there the strip removes only an
 		// `undefined` the type already holds (written `b: T | undefined = x`, or
 		// inferred, `b = this.maybe`): passing it and omitting the argument both
 		// run the default.
-		// `exactOptionalPropertyTypes` governs properties only, so it never applies here.
 		let typeString = 'unknown';
 		let typeInfo: TypeJson | undefined;
 		if (paramDecl) {
@@ -611,8 +467,8 @@ export const extractSignatureParameters = (
 		// the initializer's text, else the default a bracketed `@param [b=0]` writes
 		// when the parameter is omittable (a bracket on a required one is ignored).
 		// Only identifier-named tags count: TS matches a binding-pattern parameter's
-		// tags by position, counting unbraced dotted tags (`@param [opts.z=3]`) as
-		// positions, so a dotted tag's default would land on the wrong parameter.
+		// tags by position, counting some dotted tags as positions
+		// (`destructuredParamTag`), so a dotted tag's default would land on the wrong parameter.
 		let defaultValue: string | undefined;
 		if (paramTag) {
 			if (optional) defaultValue = jsdocParamTagDefault(paramTag);
@@ -654,17 +510,17 @@ export const extractSignatureParameters = (
 };
 
 /**
- * The `@param` name documenting each destructured parameter, kept beside the
- * extracted `ParameterJson` (whose `name` is TypeScript's positional `__0`) so
- * `validateParamKeys` accepts the tag that documented it.
+ * The name of the `@param` tag that documents each destructured parameter, so that
+ * `validateParamKeys` accepts it. The parameter's own `name` is the `__0` TypeScript gives it by
+ * position.
  */
 const paramDocNames: WeakMap<object, string> = new WeakMap();
 
 /**
- * The name of the `@param` tag documenting a destructured parameter. TS
- * matches a binding pattern's tag by position among the comment's `@param`
- * tags (`readParameterTags`), dotted ones counted; a dotted tag in that
- * position documents a property, not the parameter, so it names nothing here.
+ * The `@param` tag that documents a destructured parameter. TypeScript matches it by position among
+ * the comment's `@param` tags. A dotted tag counts as a position too, except after an `{object}` or
+ * `{object[]}` tag, which TypeScript nests it in. A dotted tag in the parameter's position
+ * documents a property, so the result is then `undefined`.
  */
 const destructuredParamTag = (
 	paramDecl: ts.ParameterDeclaration
@@ -674,10 +530,9 @@ const destructuredParamTag = (
 };
 
 /**
- * The `@param` tag in a parameter's position on the property a function type
- * types (`m: ({a}: O) => void` under `@param opts`), where TypeScript gives
- * the function type's parameters no JSDoc of their own, the same positional
- * rule TypeScript applies to a binding pattern's tags.
+ * The `@param` tag, matched by position, for a parameter of a function type that a property is
+ * written with (`m: ({a}: O) => void`). The tags are the property's, since TypeScript gives the
+ * function type no JSDoc of its own.
  */
 const callablePropertyParamTag = (
 	paramDecl: ts.ParameterDeclaration
@@ -734,14 +589,11 @@ const paramKeyRoot = (key: string): string => {
 };
 
 /**
- * Emit `unknown_param` warnings for `@param` keys that don't reference a real
- * parameter. Catches typos (`@param argz` for `args`) and stale doc after a
- * rename. The description is dropped silently by `extractSignatureParameters`;
- * this surfaces the drop without halting. Dotted keys (`@param obj.prop`) that
- * document a property of an object parameter are accepted when `obj` is a real
- * parameter.
+ * Warn `unknown_param` for each `@param` that names no parameter, such as a typo or a leftover from
+ * a rename. Its text is in no output, so nothing else would show it. A dotted name counts by its
+ * first segment.
  *
- * @internal Helper for `extractOverloads` and other `@param`-extracting sites.
+ * @param declNode - where the warning points
  */
 const validateParamKeys = (
 	tsdocParams: Record<string, string> | undefined,
@@ -753,9 +605,6 @@ const validateParamKeys = (
 	if (!tsdocParams) return;
 	const known = new Set(parameters.flatMap((p) => [p.name, paramDocNames.get(p) ?? p.name]));
 	for (const key of Object.keys(tsdocParams)) {
-		// Dotted keys (`@param obj.prop`, `arr[].prop`) document a property of an
-		// object/destructured parameter — valid JSDoc/TSDoc. Treat as known when
-		// the root segment is a real param.
 		if (!known.has(key) && !known.has(paramKeyRoot(key))) {
 			const loc = getNodeLocation(declNode);
 			diagnostics.push({
@@ -773,13 +622,8 @@ const validateParamKeys = (
 };
 
 /**
- * Collect symbol-scope JSDoc tags present on a parsed comment.
- *
- * Symbol-scope tags describe the function as a whole and belong on the
- * primary signature's JSDoc (which feeds the parent declaration). Used by
- * `extractOverloads` to detect tags misplaced on non-primary overloads.
- *
- * @internal
+ * The tags in an overload's comment that describe the whole function (see
+ * `MisplacedTagDiagnostic`).
  */
 const collectSymbolScopeTags = (
 	tsdoc: TsdocParsedComment
@@ -798,13 +642,9 @@ const collectSymbolScopeTags = (
 };
 
 /**
- * Set `returnType` + `returnTypeInfo` on a build target from a signature's
- * return type — the one projection of the flat/structured return pair, so the
- * two fields always print from the same `ts.Type` (returns are never
- * `optional`, hence the constant `false`) — and with them the two signature
- * facts neither shows: `returnPredicate` for a type predicate or assertion,
- * and `thisType` + `thisTypeInfo` for a declared `this` parameter. The written return annotation, when
- * one exists, feeds the tree's name recovery for aliases TypeScript dropped.
+ * Set what a signature says beyond its parameters: its return type, its type predicate or
+ * assertion, and its declared `this`. `returnDescription` comes from the docs, so it is left to the
+ * caller.
  */
 export const applyReturnType = (
 	target: SignatureReturnTarget,
@@ -885,18 +725,14 @@ export interface SignatureReturnTarget {
 }
 
 /**
- * A signature declaration's own type parameters, the checker's reading
- * (`ts.getEffectiveTypeParameterDeclarations`), so a JS function or method's
- * `@template` tags count like `<T>`, and an `@overload`'s are its block's
- * `@template` tags (a block of several overloads gives each of them its
- * templates, as the checker does; one inside the overload's signature, after
- * its `@overload` and before its last `@param`/`@returns`, is a parse error
- * the checker drops; one at the block's end is accepted). An implementation
- * with `@overload` tags (`firstJSDocOverloadSignature`) reads its first
- * overload's, as a TypeScript function's generics are its first overload's;
- * its own `@template` tags are hidden with it. None for a `@callback`'s
- * signature: its templates document on the alias (`typeAliasTypeParameters`),
- * as a generic `type A<T> = (x: T) => T` keeps `T` off its `(call)` member.
+ * The type parameters a signature declares, by `<T>` or in JS by `@template` tags.
+ *
+ * - An `@overload` has its block's tags, so several overloads in one block share them.
+ * - A JS implementation with `@overload` tags has its first overload's, and its own are hidden.
+ * - A `@callback` has none, since its tags belong to the alias (`typeAliasTypeParameters`).
+ *
+ * TypeScript drops a `@template` written after an `@overload` and before one of its `@param` or
+ * `@returns` tags, and the `@param` tags that follow it.
  */
 export const signatureTypeParameters = (
 	decl: ts.Node | undefined
@@ -913,42 +749,18 @@ export const signatureTypeParameters = (
 };
 
 /**
- * Extract all public overload signatures for a function.
+ * A function's, method's, or constructor's public signatures, each with its own JSDoc: the prose,
+ * and the `@param` and `@returns` texts.
  *
- * Each overload gets its own typeSignature, parameters, returnType, and
- * per-overload JSDoc if available. The implementation signature is excluded
- * (TypeScript's `getCallSignatures()` already omits it). A JS `@overload`'s
- * signature is a `JSDocSignature`, whose JSDoc is the block hosting its tag
- * (`parseComment`), and whose `@param` tags declare its parameters.
+ * A tag that describes the whole function belongs on the primary overload, the one whose docs the
+ * parent takes. On another overload it is dropped with a `misplaced_tag` warning
+ * (`MisplacedTagDiagnostic`). The primary is known by its declaration, not by its prose, which
+ * another overload can repeat, nor by being first, since an interface merged ahead of a class puts
+ * its signatures first. JS overloads in one block share its docs, so they are all primary or none
+ * is.
  *
- * Per-overload `@param` descriptions flow through to that overload's
- * `parameters[i].description`. Per-overload `@returns` populates
- * `returnDescription`. These are signature-scope: each overload may
- * describe its own parameters and return value distinctly.
- *
- * Symbol-scope tags describe the function as a whole and belong on the parent
- * declaration. When the signatures are the parent's own, the primary overload
- * is the one the parent's docs come from (`primaryDecl`), and it already feeds
- * the parent's symbol-level extraction. The primary is matched by identity:
- * for a JS `@overload`, every overload sharing the primary's block (prose
- * can't tell them apart: every JS overload parses to a comment, empty when
- * proseless), for a TS overload the declaration itself, so another overload
- * repeating its prose is still non-primary, and the checker's signature order
- * doesn't matter (an interface merged ahead of a class lists its signatures
- * first, though the class's member is the one documented). Tags on
- * non-primary overloads are dropped, but not silently: this function emits
- * `misplaced_tag` for each (tag set and rationale on
- * `MisplacedTagDiagnostic`). Borrowed signatures (`m: typeof g`,
- * `@property {typeof g} m`, a property typed by an interface with call
- * signatures) have no primary, since the parent's docs are its own, never the
- * lender's, and they warn nothing: the tags sit where the lender's author put
- * them, and the lender's own analysis is where they're checked.
- *
- * @param signatures - all call signatures from the type checker
- * @param ctx - the extraction pass's context
- * @param parentName - parent function/method name (for diagnostic messages)
- * @param primaryDecl - the declaration of the overload the parent's docs come from, or undefined when the signatures are borrowed (`ownsSignatureDeclarations`), which skips the `misplaced_tag` check
- * @returns array of overload info objects
+ * @param primaryDecl - the declaration whose docs the parent takes. `undefined` for signatures
+ *   borrowed through a type (`m: typeof g`), which aren't checked, since their tags belong to `g`
  */
 const extractOverloads = (
 	signatures: ReadonlyArray<ts.Signature>,
@@ -977,15 +789,11 @@ const extractOverloads = (
 			overload.returnDescription = tsdoc.returns;
 		}
 
-		// Extract per-overload generic type parameters
 		const typeParams = signatureTypeParameters(decl);
 		if (typeParams?.length)
 			overload.genericParams = typeParams.map((param) => parseGenericParam(param, ctx));
 
-		// Detect the primary overload, whose symbol-scope tags already reach
-		// the parent (rule in the TSDoc above). Non-primary overloads with
-		// symbol-scope tags would silently lose them; surface as warnings instead
-		// (`getDeclaration()`'s type omits the `JSDocSignature` an `@overload` declares)
+		// `getDeclaration()`'s type omits the `JSDocSignature` an `@overload` declares
 		const sigDecl = sig.declaration;
 		const isPrimary =
 			sigDecl && primaryDecl && ts.isJSDocSignature(sigDecl) && ts.isJSDocSignature(primaryDecl)
@@ -1015,28 +823,18 @@ const extractOverloads = (
 };
 
 /**
- * Populate the callable fields of a declaration or member from its call/construct
- * signatures: `typeSignature`, `parameters`, `overloads`, and (unless
- * `includeReturn` is false) `returnType` / `returnTypeInfo` / `returnDescription`.
+ * Fill in a function, method, or constructor from its signatures. The first supplies the
+ * `typeSignature`, the parameters, and the return type. With no signatures it does nothing. An
+ * error the checker throws is left to the caller.
  *
- * The shared core of every named-callable extractor — standalone functions,
- * interface methods, class methods/constructors, and type-alias function
- * properties. Callers differ in how they obtain `signatures` (symbol type,
- * constructor declarations, property call signatures) and in their own
- * try/catch + diagnostic kind, so those stay at the callsite; this captures
- * only the identical projection from a resolved signature list onto the build
- * target. No-op when `signatures` is empty.
- *
- * @param target - declaration or member build object (mutated)
- * @param signatures - public call/construct signatures (`signatures[0]` supplies
- *   `typeSignature`, `parameters`, and the return type)
- * @param ctx - the extraction pass's context
- * @param tsdoc - parsed TSDoc for the target (supplies `@param`/`@returns`)
- * @param paramValidationNode - node `validateParamKeys` reports `unknown_param` against
- * @param name - target name, for diagnostic messages
- * @param includeReturn - set `false` for constructors (no return type/description)
- * @mutates target - sets typeSignature, parameters, overloads, returnType, returnTypeInfo, returnDescription
- * @mutates ctx.diagnostics - via `validateParamKeys` / `extractOverloads`
+ * @param tsdoc - read here only for its `@param` and `@returns` texts. The caller applies the rest
+ *   (`applyToDeclaration`)
+ * @param paramValidationNode - the declaration that `tsdoc` is from. Besides placing the warnings,
+ *   it decides which overload is the primary, and whether the signatures are its own or borrowed
+ *   through a type
+ * @param includeReturn - `false` for a constructor, which has no return fields
+ * @mutates ctx.diagnostics - warns about the JSDoc: `unknown_param`, `misplaced_tag`,
+ *   `implementation_doc_hidden`
  */
 export const populateCallableMember = (
 	target: DeclarationJsonBuild | MemberJsonBuild,
@@ -1073,19 +871,11 @@ export const populateCallableMember = (
 };
 
 /**
- * Warn `implementation_doc_hidden` when an overloaded function, method, or
- * constructor's implementation carries docs, which the output hides as the
- * checker does (only the overloads are public signatures): a JS
- * implementation's non-`@overload` JSDoc blocks
- * (`parseHiddenJSDocImplementationComment`), or the JSDoc of a TS
- * implementation, the bodied declaration among same-kind siblings that
- * include a bodiless overload. Without the warning its prose and tags
- * (`@nodocs` included) would vanish silently.
+ * Warn `implementation_doc_hidden` when the implementation of an overloaded function, method, or
+ * constructor has docs. Only the overloads are public, so the output leaves those docs out, as
+ * TypeScript does, tags such as `@nodocs` included.
  *
- * @param node - the declaration whose docs document the symbol (`paramValidationNode`)
- * @param ctx - the extraction pass's context
- * @param name - the function's name, for the message
- * @mutates ctx.diagnostics - adds one `implementation_doc_hidden` per implementation with docs
+ * @param node - the declaration whose docs the symbol takes
  */
 const warnHiddenImplementationDoc = (node: ts.Node, ctx: ExtractContext, name: string): void => {
 	let implementation: ts.Node | undefined;
@@ -1115,10 +905,8 @@ const warnHiddenImplementationDoc = (node: ts.Node, ctx: ExtractContext, name: s
 const hasBody = (node: ts.Node): boolean => 'body' in node && !!node.body;
 
 /**
- * The declarations that overload `node` with it: its symbol's declarations
- * (all of a TS function's or method's overloads, merged across declarations),
- * or, for a nameless declaration (a constructor, an `export default function`
- * overload), its nameless siblings of the same kind.
+ * The declarations that overload `node`, itself included: all of its symbol's, or for a nameless
+ * one (a constructor, an `export default function`) its nameless siblings of the same kind.
  */
 const overloadSiblings = (node: ts.Node, checker: ts.TypeChecker): ReadonlyArray<ts.Node> => {
 	const name = ts.getNameOfDeclaration(node as ts.Declaration);
@@ -1134,12 +922,9 @@ const overloadSiblings = (node: ts.Node, checker: ts.TypeChecker): ReadonlyArray
 };
 
 /**
- * Whether a signature is declared by `node` itself, so `node`'s JSDoc is that
- * signature's, rather than borrowed through its type (`m: typeof g`,
- * `@property {typeof g} m`, `m: I` for an interface `I` with call
- * signatures). A JS `@overload`'s signature is `node`'s when it is one of
- * `node`'s own `jsdocOverloadSignatures`, and any other when it's one of
- * `overloadSiblings`.
+ * Whether `node` declares a signature itself, in one of its overloads, so that its JSDoc is the
+ * signature's. Otherwise the signature is borrowed through a type: `m: typeof g`, or `m: I` for an
+ * interface `I` with call signatures.
  */
 const ownsSignatureDeclarations = (
 	node: ts.Node,
@@ -1155,11 +940,8 @@ const ownsSignatureDeclarations = (
 };
 
 /**
- * The output name for a member's property-name node: the unquoted text of an
- * identifier or string/numeric literal (matching the symbol-based paths,
- * where `prop.getName()` yields `data-foo` for a written `'data-foo'`), or
- * `undefined` for computed names (runtime-dependent; the symbol paths skip
- * their `__@`-prefixed forms too).
+ * The text of a member's name written as an identifier or as a string or numeric literal, without
+ * quotes. It is `undefined` for any other name, a literal in brackets (`['a']`) included.
  */
 export const memberNameText = (name: ts.PropertyName): string | undefined =>
 	ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)
@@ -1167,29 +949,17 @@ export const memberNameText = (name: ts.PropertyName): string | undefined =>
 		: undefined;
 
 /**
- * Populate a property-shaped member from its checker type: a callable property
- * becomes `kind: 'function'` with the full signature field set (generic
- * signatures carry `genericParams` like method signatures do), everything
- * else gets the flat/structured pair (`typeSignature` + `typeInfo`) with the
- * optional-widening strip paired to `optional` like every checker-backed site.
- * Callability counts local call signatures only (`isExternalSignature`) — a
- * property typed by an external function documents as the flat type text
- * rather than enumerating the external package's overloads and docs.
- * TSDoc applies here after the projection; members carry `@default` →
- * `defaultValue` whatever kind the classification settles on (for a callable
- * member it documents the behavior used when the callback is omitted).
+ * Fill in a property of an interface or type alias from its type, and apply its docs. With a call
+ * signature that the project declares it is a `'function'`, and otherwise a `'variable'`.
  *
- * The one projection shared by the structural property sites — type-alias
- * properties and interface property signatures — so the same written shape
- * can't extract differently across the two container kinds. Class fields
- * deliberately don't route here: a field holding a function is still a field
- * (`kind: 'variable'`), while on the structural containers callability is the
- * member's classification.
+ * So a property typed by a package's function (`run?: typeof spawn`) is a `'variable'`, which keeps
+ * the package's overloads and docs out of the output. Class fields don't come through here, since a
+ * field that holds a function is a `'variable'` too.
  *
- * @param annotation - the written type annotation, when one exists (feeds `typeInfo` name recovery)
- * @param isMethod - whether the property is declared with method syntax, which leaves a callable member's `property` unset
- * @mutates member - sets kind, doc fields, and either the callable field set or typeSignature/typeInfo
- * @mutates ctx.diagnostics - via `populateCallableMember`
+ * @param optional - whether the property is optional, not what `optionalWidened` returns
+ * @param annotation - the written type, which gives the tree the names the checker loses
+ * @param isMethod - whether it is written with method syntax, so that `property` isn't set
+ * @mutates ctx.diagnostics - warns about the JSDoc, as `populateCallableMember` does
  */
 export const populatePropertyMember = (
 	member: MemberJsonBuild,
@@ -1203,26 +973,11 @@ export const populatePropertyMember = (
 	isMethod = false
 ): void => {
 	const { checker } = ctx;
-	// an optional property resolves to a union with `undefined`, which reports no
-	// call signatures — strip it so `fn?: () => void` still reads as a function.
-	// The callability query strips on `optional` in both modes: at an optional
-	// position an explicit `undefined` is the same runtime observation as
-	// absence, already carried by `optional: true`, so a written
-	// `fn?: (() => void) | undefined` under `exactOptionalPropertyTypes`
-	// classifies like `fn?: () => void` instead of demoting. `| null` still
-	// demotes (`getNonOptionalType` leaves `null` in place) — `null` is a real
-	// value the union must keep visible. The variable branch stays gated on
-	// `optionalWidened`, where a written `undefined` is content, not widening.
+	// callable whether or not an `undefined` is written (`getNonOptionalType`), where
+	// the printed type keeps a written one (`optionalWidened`)
 	const widened = optionalWidened(ctx, optional);
 	const callableType = getNonOptionalType(propType, checker, optional);
-	// External-origin call signatures are never enumerated — the membership
-	// rule at signature granularity. A property typed by an external function
-	// (`fn?: typeof externalSpawn`) would otherwise pull the package's whole
-	// overload set, its docs, and their tag-validation warnings into this
-	// project's output. A wholly-external callable falls through to the
-	// variable branch — the flat type text names what it is without
-	// enumerating declarations that aren't this project's to document — and
-	// a mixed callable keeps its local signatures.
+	// a mix of local and package signatures keeps the local ones
 	const callSigs = callableType
 		.getCallSignatures()
 		.filter((sig) => !isExternalSignature(sig, ctx.isExternalFile));
@@ -1254,17 +1009,10 @@ export const populatePropertyMember = (
 };
 
 /**
- * Whether a contribution's origin declarations put it in an external file.
+ * Whether part of a type (a property, an index signature, a call or construct signature) comes from
+ * an external file: it has declarations, and all of them are external.
  *
- * The one externality rule the external-composition model runs on: external
- * when origin declarations exist and every one of them is external.
- *
- * Fail-open on none, deliberately — the checker synthesizes contributions with
- * no declaration (a mapped instantiation's index info, a property it derived
- * rather than found), and their content flows from the written site, so local
- * is the right answer. Callers that must distinguish "synthesized" from
- * "local" test the origin's emptiness themselves; this predicate answers only
- * "known to be external".
+ * A part with no declaration, which the checker synthesized, counts as local.
  */
 const originIsExternal = (
 	decls: ReadonlyArray<ts.Declaration> | undefined,
@@ -1286,36 +1034,17 @@ const signatureOrigin = (sig: ts.Signature): ReadonlyArray<ts.Declaration> => {
 	return decl ? [decl] : [];
 };
 
-/**
- * Check whether a property symbol comes from external source files.
- * Properties with no declarations (synthesized) are considered non-external.
- */
 const isExternalProperty = (prop: ts.Symbol, isExternalFile: IsExternalFile): boolean =>
 	originIsExternal(prop.getDeclarations(), isExternalFile);
 
 /**
- * Check whether a member declaration is private to the class that declares it —
- * a `#` private identifier name, or a `private` modifier on a class element, a
- * parameter property, or a `this.x = …` assignment. In JS a `@private`
- * tag is the modifier (`ts.getCombinedModifierFlags` reads JSDoc modifier tags
- * in JS files only); in a `.ts` file the tag marks nothing, as for the checker.
- * An object literal's property or method keeps its `@private` member, since the
- * checker enforces the tag in classes only. Expandos (`A.prototype.x = …`,
- * `A.x = …`, `o.x = …`) declare through the assigned property access, so a
- * `@private` expando hides nothing, though the checker enforces it on a class's.
+ * Whether a declaration makes a class member private: a `#` name, a `private` modifier, or in JS a
+ * `@private` tag. A class and a type alias over it both go by this rule, so they hide the same
+ * members. A `protected` member isn't private, since a subclass can use it.
  *
- * The one visibility rule, shared by the two ways a class's members reach
- * output: `extractClassInfo` walking `node.members` at the class's own
- * declaration, and `filterDocumentedProperties` projecting a class *type* at a
- * structural container (`type X = LocalClass`, `type X = LocalGen<string>`).
- * Held in one place so an alias over a class hides exactly what the class
- * hides — the two paths disagreeing would leak `#` fields into `members`
- * through the alias.
- *
- * `protected` is deliberately not private: it is part of the extension API a
- * subclass author documents against. Only classes can declare either form —
- * interfaces and type literals have no private members — so this is a no-op on
- * every other shape.
+ * As for the checker, a `@private` tag does nothing in a `.ts` file or on an object literal's
+ * member. On an assignment outside the class (`A.prototype.x = …`) it does nothing here either,
+ * though the checker enforces it there.
  */
 export const isPrivateMemberDeclaration = (decl: ts.Declaration): boolean => {
 	const { name } = decl as ts.NamedDeclaration;
@@ -1328,23 +1057,11 @@ export const isPrivateMemberDeclaration = (decl: ts.Declaration): boolean => {
 };
 
 /**
- * Check whether a property symbol is private to its declaring class — the
- * symbol-side form of `isPrivateMemberDeclaration`, for the checker-backed
- * paths that see properties rather than written members.
+ * Whether a property is private to its class, from its symbol (`isPrivateMemberDeclaration`).
  *
- * In JS the checker's `valueDeclaration` decides, as the checker
- * enforces the modifier from that declaration only: a property several
- * `this.x = …` assignments declare is hidden by a `@private` on the first in
- * source order, as `collectThisAssignedMembers` reads it on the class. A synthetic
- * property has no `valueDeclaration` (a mapped type's, as in `Readonly<A>` or
- * `Pick<A, 'x'>`, or an intersection's that several constituents declare), so
- * the source property's `valueDeclaration`, reached through its first
- * declaration, stands in: the declarations keep binding order, which needn't
- * put the checker's choice first. In TypeScript any private declaration hides it: TypeScript
- * requires a property's declarations to agree in modifiers, so the two
- * readings differ only on code that fails to compile. For an accessor pair,
- * any private side hides it in either language, so a public getter beside a
- * `private set` is hidden whole, as `extractClassInfo` drops it on the class.
+ * In JS the checker takes a property's modifiers from its `valueDeclaration` alone, so that one
+ * decides. Of several `this.x = …` assignments it is the first in the source. An accessor pair is
+ * private when either side is, in JS and TypeScript alike.
  */
 const isPrivateProperty = (prop: ts.Symbol, checker: ts.TypeChecker): boolean => {
 	const declarations = prop.getDeclarations();
@@ -1372,35 +1089,23 @@ const sourceValueDeclaration = (
 };
 
 /**
- * Check whether an index signature comes from an external file.
- *
- * The checker synthesizes index infos for every mapped-type instantiation
- * (`Record<string, X>`, `Partial<Indexed>`, hand-written `{[K in string]: X}`)
- * with no declaration, so those read local under `originIsExternal`'s
- * fail-open, while a bare reference or an inherited info preserves the
- * original index-signature declaration, external file included.
+ * Whether an index signature comes from an external file (`originIsExternal`). An inherited one
+ * keeps its declaration, so a package's is external.
  */
 export const isExternalIndexInfo = (info: ts.IndexInfo, isExternalFile: IsExternalFile): boolean =>
 	originIsExternal(indexInfoOrigin(info), isExternalFile);
 
 /**
- * Check whether a call/construct signature comes from an external file. In
- * practice a signature always carries its original declaration — through
- * intersections, inheritance, and generic instantiation alike — so the
- * fail-open arm is unreachable for the shapes that occur.
+ * Whether a call or construct signature comes from an external file (`originIsExternal`). A class
+ * has a construct signature with no declaration when neither it nor a base writes a constructor.
+ * That counts as local, a package's class included.
  */
 export const isExternalSignature = (sig: ts.Signature, isExternalFile: IsExternalFile): boolean =>
 	originIsExternal(signatureOrigin(sig), isExternalFile);
 
 /**
- * Every contribution a type makes, as the origin declarations each is
- * attributable to: named properties, index signatures, then call and construct
- * signatures. An empty entry is a contribution the checker synthesized, with
- * no origin to test.
- *
- * The enumeration membership filters against, held in one place so membership
- * filtering and `externalTypes` labeling cover the same contribution kinds and
- * can't disagree.
+ * The declarations of each property, index signature, and call or construct signature of a type. An
+ * empty entry is one the checker synthesized.
  */
 const contributionOrigins = (
 	type: ts.Type,
@@ -1413,19 +1118,13 @@ const contributionOrigins = (
 ];
 
 /**
- * Determine whether a type's declared contributions are wholly external —
- * every property, index signature, and call/construct signature with a
- * declaration comes from an external file, and at least one such contribution
- * exists.
+ * Whether a type is an external "bag": it has properties or signatures declared in external files,
+ * and none declared in the project.
  *
- * This is the label-side twin of the membership tests (`isExternalProperty`,
- * `isExternalIndexInfo`, `isExternalSignature`): membership drops exactly the
- * declared-external contributions, so a type passing this test is one whose
- * attributable content membership drops entirely — an external "bag" worth
- * naming in `externalTypes`. Declaration-less contributions (mapped-type index
- * infos) are neutral: membership keeps them, so they neither justify a label
- * nor block one — `Partial<ExtBag>` still labels for its dropped props even
- * though its synthesized index info stays in `members`.
+ * The filters of `members` drop exactly those parts (`isExternalProperty`, `isExternalIndexInfo`,
+ * `isExternalSignature`), so `externalTypes` names the type in their place. A part with no
+ * declaration is kept by the filters and doesn't count here: `Partial<Bag>` is a bag even when its
+ * index signature is synthesized.
  */
 const typeContributesOnlyExternal = (
 	type: ts.Type,
@@ -1443,48 +1142,24 @@ const typeContributesOnlyExternal = (
 	return hasExternal;
 };
 
-/**
- * Determine whether a type-reference / indexed-access / heritage node names a
- * type whose declared contributions all come from external files (e.g.
- * `SvelteHTMLElements['li']`, `HTMLAttributes<HTMLDivElement>`, a callable-only
- * or index-signature-only external interface). Such a node is an external
- * "bag" that should be summarized in `externalTypes` rather than enumerated as
- * members.
- */
+/** Whether the type that a node refers to is an external bag (`typeContributesOnlyExternal`). */
 const isExternalTypeRefNode = (node: ts.TypeNode, walk: ExternalTypeWalk): boolean => {
 	const { checker, isExternalFile } = walk;
 	return typeContributesOnlyExternal(checker.getTypeAtLocation(node), checker, isExternalFile);
 };
 
 /**
- * Append an external type's text, ignoring a repeat.
- *
- * Two local branches composing one bag reach the same text twice (`interface
- * Props extends A, B` where both extend it). `externalTypes` is a display list
- * of distinct contributors, so the first occurrence wins and source order holds.
- *
- * @mutates out - appends `text` when not already present
+ * Append an external type's text unless it is already listed, since two project types can both
+ * reach one bag.
  */
 const pushExternalTypeRef = (out: Array<string>, text: string): void => {
 	if (!out.includes(text)) out.push(text);
 };
 
 /**
- * Resolve an identifier written as an *import rename* to the name its module
- * exports, or `undefined` when the spelling is already the importable one —
- * an unrenamed import, a default or namespace import (no exported name to
- * recover), or anything that isn't an import at all.
- *
- * The exported name comes from `specifierExportedName`, shared with the
- * written-name recovery channel in `typescript-extract-type-json.ts`; the
- * difference here is only that a substitution has nothing to do when the
- * spelling already matches. That is also why the shared rule's export-specifier
- * arm never fires here: it answers with the specifier's own published name,
- * which is what an identifier reaching it was already spelled as.
- *
- * The substitution is one hop — the `ImportSpecifier`'s exported name — so a
- * package's own `export {Foo as Bar}` and a local re-export chain both keep the
- * importable name rather than walking to the declaration's own.
+ * The exported name of an identifier that a file imports under another: `Bag` for `B` after
+ * `import type {Bag as B}`. It is `undefined` when the written name is already the exported one,
+ * and for anything that isn't a named import.
  */
 const importedNameOf = (symbol: ts.Symbol, writtenText: string): string | undefined => {
 	const name = specifierExportedName(symbol);
@@ -1492,58 +1167,29 @@ const importedNameOf = (symbol: ts.Symbol, writtenText: string): string | undefi
 };
 
 /**
- * Written type-argument texts bound to a declaration's type parameters for the
- * duration of a descent into that declaration. Values are already fully
- * rendered (renames resolved, outer parameters substituted), so splicing one
- * into a definition site's text needs no further processing.
+ * The type arguments, as text, for the type parameters of the declaration being walked. The text is
+ * final: import renames and outer type parameters are already replaced in it.
  */
 type TypeParamSubstitutions = ReadonlyMap<ts.TypeParameterDeclaration, string>;
 
-/**
- * What one `externalTypes` walk carries unchanged from its root to every leaf:
- * how to resolve and classify types, and the declaration path that terminates
- * cycles.
- *
- * `seen` belongs here rather than beside the per-frame arguments because there
- * is exactly one set per walk — an entry added descending a declaration is the
- * same entry every deeper frame tests and the descending frame releases. The
- * accumulator (`out`), the depth, and the substitution map do vary per frame
- * and stay positional: a leaf collects into a scratch array to tell "found
- * nothing" from "found what a sibling already had", and each declaration
- * boundary replaces the substitutions.
- *
- * @mutates seen - by the collectors, for the duration of each declaration's own walk
- */
+/** What stays the same through one walk for `externalTypes` (`collectExternalTypeRefs`). */
 interface ExternalTypeWalk {
 	checker: ts.TypeChecker;
 	isExternalFile: IsExternalFile;
+	/**
+	 * The declarations on the current path, which stops a cycle. Each is removed once it is walked,
+	 * so that two branches can both go through it.
+	 */
 	seen: Set<ts.Declaration>;
 }
 
 /**
- * Render a leaf reference node as text that means the same thing at the
- * documented site as it does where it was written.
+ * The source text of a reference, made to read right outside the file it is written in. An import
+ * rename becomes the exported name (`importedNameOf`). A type parameter of the declaration being
+ * walked becomes its argument, so `ExtG<T>` behind `A<string>` is `ExtG<string>`.
  *
- * Descent collects verbatim text from *definition* sites, which spell imported
- * names however that file chose to: `import type {Bag as B} from 'pkg'` beside
- * `interface Props extends B` puts `B` in hand, a name bound nowhere the
- * documented declaration can see. Each renamed identifier is substituted back
- * to the name its module exports, so entries are resolvable wherever they
- * surface — and one bag spelled two ways across two files (`Bag` here, `B`
- * there) collapses to one entry under `pushExternalTypeRef`'s dedupe rather
- * than reading as two contributors.
- *
- * A definition site's text can also name its declaration's own type
- * parameters, which mean nothing outside it: `interface A<T> extends ExtG<T>`
- * reached via `Props extends A<string>` puts `ExtG<T>` in hand. Each
- * identifier resolving to a type parameter bound in `subst` — the written
- * arguments collected while descending declaration boundaries — is spliced to
- * its argument's text, so the emitted entry is the instantiated form the
- * documented site actually composes (`ExtG<string>`).
- *
- * Substitution is textual rather than a reprint of the type: the written form
- * is what `externalTypes` carries (generic arguments and index-access shape
- * included), and inference erases exactly that.
+ * It edits the text instead of printing the type, since the checker loses the written arguments and
+ * forms like `X['k']`.
  */
 const externalTypeRefText = (
 	node: ts.Node,
@@ -1579,10 +1225,7 @@ const externalTypeRefText = (
 	return out;
 };
 
-/**
- * Resolve an identifier's symbol to its bound argument text when it names a
- * type parameter in `subst`, else `undefined`.
- */
+/** The argument text for a symbol that is a type parameter in `subst`, else `undefined`. */
 const substitutionFor = (
 	symbol: ts.Symbol,
 	subst: TypeParamSubstitutions | undefined
@@ -1593,17 +1236,10 @@ const substitutionFor = (
 };
 
 /**
- * Bind a declaration's type parameters to the written arguments of the
- * reference descending into it.
- *
- * Each argument is rendered at its own site first — outer substitutions and
- * import renames applied via `externalTypeRefText` — so chained generics
- * compose (`Props extends A<string>` over `A<T> extends B<T>` over
- * `B<U> extends ExtG<U>` binds `U` to `string` by the time the leaf emits).
- * A parameter the reference omits takes its declared default, rendered under
- * the bindings built so far (`<T, U = T>` sees `T`'s argument). A parameter
- * with neither stays unbound, and `referencesTypeParamBoundInDescent` degrades
- * emission for text that names it.
+ * The substitutions for walking into a generic declaration from a reference to it. An argument's
+ * text is taken with the outer substitutions applied, so that a chain of generics composes. A
+ * parameter without an argument takes its default, which can name the parameters before it. One
+ * with neither is left out (`referencesTypeParamBoundInDescent`).
  */
 const buildParamSubstitutions = (
 	typeParams: ReadonlyArray<ts.TypeParameterDeclaration> | undefined,
@@ -1626,25 +1262,13 @@ const buildParamSubstitutions = (
 };
 
 /**
- * Determine whether a node's written text references a type parameter bound
- * inside the current descent — declared by a declaration on the `seen` path —
- * that has no substitution to splice.
+ * Whether a node's text names a type parameter that belongs to a declaration on the current path
+ * and has no substitution. The name means nothing at the documented type, so the walk then leaves
+ * the reference out. This is a backstop, since a valid reference gives each parameter an argument
+ * or a default.
  *
- * Descent collects verbatim text from *definition* sites, and a generic
- * definition's text can name its own type parameters: `interface A<T> extends
- * ExtG<T> {}` reached via `Props extends A<string>` puts `ExtG<T>` in hand,
- * where `T` resolves to nothing at the documented annotation site. Normally
- * `subst` carries the written argument (`string`) and `externalTypeRefText`
- * splices it, so this guard is the backstop for a parameter the descent could
- * not bind — no argument and no default, which valid instantiations don't
- * produce. Then the text is malformed at the documented site, worse than no
- * entry, so emission skips it and recovery degrades to the nearest enclosing
- * reference whose text is well-formed.
- *
- * A type parameter declared *outside* the descent stays emittable: a generic
- * component's own param in `interface Props extends HTMLAttributes<T>` is in
- * scope at the annotation site (documented in `genericParams`), and its
- * declaring node is never on the `seen` path.
+ * Any other type parameter is fine. A generic component's own `T` in `HTMLAttributes<T>` is in
+ * scope at the documented type.
  */
 const referencesTypeParamBoundInDescent = (
 	node: ts.Node,
@@ -1693,49 +1317,21 @@ const typeParameterOwner = (param: ts.TypeParameterDeclaration): ts.Node | undef
 };
 
 /**
- * Declaration boundaries the local-composition descent crosses before giving
- * up. `seen` already terminates cycles; this bounds a long acyclic chain of
- * distinct local aliases, matching the alias registry's containment walk.
+ * How many declarations deep `collectFromLocalComposition` still follows a reference. `seen` stops
+ * cycles, and this bounds a long chain of distinct aliases.
  */
 const MAX_COMPOSITION_DEPTH = 10;
 
 /**
- * Walk the composition a project-local name hides behind it, collecting the
- * external references it reaches.
+ * Collect the external types behind the name of a project type: through the `extends` entries of an
+ * interface, in every merged block, through the base of a class, and through the right-hand side of
+ * an alias. A class's `implements` is skipped, since it adds no members.
  *
- * A local interface composes through its heritage entries — `interface Props
- * extends HTMLButtonAttributes` inherits the bag's properties, and membership
- * filtering drops them exactly like an intersection branch's, so the bag belongs
- * in `externalTypes` the same way. A local type alias composes through its
- * right-hand side, for the same reason one level down; a local class through
- * its `extends` chain (`implements` adds no members, so it contributes
- * nothing). Merged interface declarations each contribute. An indexed access
- * over a local container (`LocalMap['a']`) composes through the accessed
- * property's written type — the container is not itself a contributor, what it
- * holds at that key is.
+ * It collects nothing behind an external name or past `MAX_COMPOSITION_DEPTH`. The caller then
+ * falls back to the reference itself (`collectExternalTypeRefs`).
  *
- * External declarations contribute nothing: an external name reads as a single
- * bag rather than leaking its node_modules-internal definition, which is what
- * the caller emits for it when this walk comes back empty.
- *
- * A generic declaration's type parameters are bound to the reference's written
- * arguments (`buildParamSubstitutions`) for the duration of its walk, so text
- * collected inside emits instantiated (`ExtG<string>`, not `ExtG<T>`). Each
- * declaration boundary replaces the map — outer parameters are not in scope in
- * the descended definition's text.
- *
- * `seen` is scoped to the current path — a declaration is released once its own
- * composition is walked — so a name can't contain itself (cyclic `extends`
- * terminates) while two branches sharing an intermediate each still reach
- * through it. `depth` counts declaration boundaries crossed and bounds a chain
- * no cycle terminates (each hop a distinct declaration). Past the cap the
- * reference in hand is treated as untraversable, so it falls back to its own
- * text — for a long chain of local aliases that means a local name from
- * partway down rather than the external bag behind it, the same degradation a
- * mapped or conditional definition gets.
- *
- * @mutates out - appends each external reference's text, deduplicated by text
- * @mutates walk.seen - holds the declarations on the current path for the duration of their walk
+ * Each declaration is walked with substitutions of its own, since the outer type parameters aren't
+ * in scope in its text.
  */
 const collectFromLocalComposition = (
 	node: ts.TypeNode,
@@ -1787,9 +1383,6 @@ const collectFromLocalComposition = (
 			const rhs = typeAliasTypeNode(decl);
 			if (rhs) collectExternalTypeRefs(rhs, walk, out, depth + 1, inner);
 		} else {
-			// interfaces and classes both compose through `extends` entries — an
-			// interface's only clause kind is `extends`, and a class's
-			// `implements` adds no members, so the token filter serves both
 			for (const clause of decl.heritageClauses ?? []) {
 				if (clause.token !== ts.SyntaxKind.ExtendsKeyword) continue;
 				for (const base of clause.types) {
@@ -1802,25 +1395,11 @@ const collectFromLocalComposition = (
 };
 
 /**
- * Descend an indexed access over a *local* container to the accessed
- * property's written type.
+ * Collect the external types behind an indexed access into a project type. For `LocalMap['a']` they
+ * are the ones in the written type of the property `a`, which can be inherited.
  *
- * `type P = LocalMap['a']` composes whatever `LocalMap` holds at `'a'` — the
- * external bag is behind the property's annotation, not behind the container's
- * name, so the walk goes through the property declaration. The container's
- * type resolves through the checker, so a property inherited from the
- * container's own local heritage is found too; a property declared in an
- * external file is not descended (nothing local wrote its annotation), and an
- * *external* container is left for the caller's leaf fallback — the written
- * `ExtMapHolder['x']` text is the right single entry there
- * (`SvelteHTMLElements['li']` is this shape).
- *
- * Bails — leaving the caller's fallback to degrade to the node's own text,
- * like a mapped or conditional local definition — when the container isn't a
- * named local type or the index isn't a single string/numeric literal.
- *
- * @mutates out - appends each external reference's text, deduplicated by text
- * @mutates walk.seen - holds the container + property declarations on the current path
+ * It collects nothing when the container is external or isn't a type's name, when the index isn't a
+ * single string or number literal, or when the property is declared in an external file.
  */
 const collectFromLocalIndexedAccess = (
 	node: ts.IndexedAccessTypeNode,
@@ -1885,38 +1464,18 @@ const collectFromLocalIndexedAccess = (
 };
 
 /**
- * Walk a written type node and collect, in source order, the verbatim text of
- * every external type reference it composes.
+ * Collect the text of each external type that a written type is composed of, in source order. These
+ * are the `externalTypes`, which name what the filters drop from `members`.
  *
- * Structure is read from the AST rather than the inferred type because
- * inference erases it: `(A | B) & C` normalizes to a union and `X['k']`
- * flattens to a property bag, both losing the `&`/`|`/index-access shape the
- * author wrote. Composition nodes (intersection, union, parenthesized) recurse.
- * Inline object literals and other local shapes contribute no entry.
+ * The walk reads the source, since the checker's type has lost its shape: `(A | B) & C` has become
+ * a union, and `X['k']` the type found there. It goes through unions, intersections, and
+ * parentheses.
  *
- * A leaf reference (`TypeReference`, `IndexedAccessType`, or a heritage entry)
- * descends first: whatever bags its *local* composition reaches are what it
- * contributes, so a bag behind `interface Props extends Bag` or behind a local
- * alias is recorded like an inline `Bag & {…}` branch. The property filtering
- * this pairs with is inheritance-blind, so the label collection has to be too.
- * Only when that descent comes back empty — an external name, or a local one
- * whose definition is a shape the walk can't traverse (mapped, conditional, an
- * instantiated utility type) — does the leaf fall back to emitting its own
- * text, and then only if its declared contributions are wholly external
- * (`isExternalTypeRefNode`) and free of unbound type parameters
- * (`referencesTypeParamBoundInDescent` — the backstop for a parameter the
- * descent could not substitute).
- *
- * Descending in preference to the name is what keeps a *local* name out of a
- * field documented as naming external contributors: an attribute-forwarding
- * `interface Props extends Bag {}` records `Bag`, not `Props`.
- *
- * A leaf's text is emitted through `externalTypeRefText`, which resolves the
- * import renames its definition site may have spelled it with and splices the
- * written type arguments over any in-descent type parameters it names.
- *
- * @mutates out - appends each external reference's text, deduplicated by text
- * @mutates walk.seen - holds the declarations on the current path for the duration of their walk
+ * A reference first gives what is behind its name (`collectFromLocalComposition`), so for
+ * `interface Props extends Bag {}` it gives `Bag`, not the project's own `Props`. When that finds
+ * nothing, the reference gives its own text, provided that everything it declares is external
+ * (`typeContributesOnlyExternal`). So a package's type is named as written, and so is a project's
+ * mapped or conditional type over one, which the walk can't see into.
  */
 const collectExternalTypeRefs = (
 	node: ts.TypeNode,
@@ -1952,59 +1511,26 @@ const collectExternalTypeRefs = (
 };
 
 /**
- * Resolve a props/type-alias annotation node to the written type node whose
- * structure drives `externalTypes` extraction.
- *
- * The root is walked as written: `collectExternalTypeRefs` descends through
- * local names itself, so a reference to a local alias — the generated
- * `$$ComponentProps` the svelte2tsx props annotation names, or an author's own
- * `type Props = …` — reaches the composition behind it without unwrapping the
- * node first. Unwrapping would be lossy at exactly the position the leaf
- * fallback covers: it would replace a generic reference with the definition's
- * right-hand side, dropping the written type arguments, and leave an
- * untraversable definition (mapped, conditional) with no node to attribute at
- * all, where the root reference is the name the contract says to record.
+ * The node as a type node, or `undefined` when it isn't one. An alias isn't followed here, which
+ * would lose the reference's type arguments, and its name when the walk can't see into the
+ * definition.
  */
 const resolveAnnotationTypeNode = (typeNode: ts.Node): ts.TypeNode | undefined =>
 	ts.isTypeNode(typeNode) ? typeNode : undefined;
 
 /**
- * Reduce a type's properties to the ones consumers can see, and collect the
- * external type references that contributed the dropped ones.
+ * The properties of a type that are documented, and the external types that the dropped ones come
+ * from (`collectExternalTypeRefs`).
  *
- * Two axes drop a property, both by declaration:
+ * An external property is dropped. A property keeps its original declaration through `Partial`,
+ * `Pick`, and the like, so it is judged by that one. A property private to a class is dropped too,
+ * for a type over the class (`type X = LocalClass`), and nothing records it.
  *
- * - **Origin** (`isExternalProperty`) — the property comes from node_modules or
- *   a declaration file. Structure-agnostic: TypeScript preserves original
- *   declaration sources on derived properties, so the test gives the right
- *   answer through utility-type wrappers (Partial, Pick, `OmitStrict`) too. A
- *   property with no declarations (synthesized) is treated as local and kept.
- * - **Visibility** (`isPrivateProperty`) — the property is `private` or a `#`
- *   field of a class this type projects. Only classes can declare either, so
- *   this is a no-op on every other shape; it exists because a class *type*
- *   reaches here whenever a structural container names one (`type X =
- *   LocalClass`, `type X = LocalGen<string>`), and what the class's own
- *   declaration hides an alias over it must hide too.
+ * `admitNames` are external properties to keep, returned in `admitted`, such as the names a
+ * component's `$props()` destructures. Their type is still listed in `externalTypes`. A name that
+ * matches only an index signature has no property to admit.
  *
- * Applies to any composition shape — intersection, union, bare reference,
- * indexed-access — not only intersections. The labels naming the dropped
- * external contributors come from an AST walk (`collectExternalTypeRefs`) — the
- * authoritative source for the `&`/`|`/index-access shape inference would
- * otherwise erase — which descends through project-local names so a bag
- * inherited via `interface Props extends Bag` is labeled like an inline
- * `Bag & {…}` branch. Private properties are dropped silently: they are the
- * project's own code, with nothing to attribute.
- *
- * `admitNames` exempts named properties from the origin axis only: an
- * external-origin property whose name is in the set lands in `admitted`
- * instead of being dropped. Components pass the names their `$props()`
- * destructuring binds, since naming a prop there shows the component handles
- * it. Only named properties qualify: a name matching nothing but an index
- * signature (`data-${string}`) has no property symbol to admit. Admission
- * leaves `externalTypes` alone: the walk labels contributors by the written
- * type, not by which of their properties survive, so a bag stays listed
- * after some of its properties are admitted. It still contributes the rest,
- * and it is where the admitted ones are declared.
+ * @param typeNode - the type as written. When it isn't a type node, `externalTypes` is empty
  */
 export const filterDocumentedProperties = (
 	type: ts.Type,
@@ -2041,30 +1567,11 @@ export const filterDocumentedProperties = (
 };
 
 /**
- * Set a declaration's `externalTypes` from its own heritage entries — the
- * interface/class counterpart of `filterDocumentedProperties`' annotation
- * walk, and the one place the two heritage-bearing extractors express it.
+ * Set the `externalTypes` of a class or interface to the external types its `extends` entries reach
+ * (`collectExternalTypeRefs`), whose members aren't in its `members`.
  *
- * Classes enumerate own members only, and interfaces don't enumerate a
- * named base's (a computed entry's external properties are filtered, by
- * `extractComputedHeritageMembers`) — what the field records there is the
- * external types the heritage composition reaches whose contributions
- * `members` therefore never enumerates: `interface Props extends
- * HTMLButtonAttributes` records the bag, directly or through a local base
- * chain, exactly as the same interface annotating `$props()` records it on
- * the component. Local bases reached and fully enumerated nowhere are the
- * `extends` field's business, not this one.
- *
- * Only `extends` entries are passed by either caller: an interface has no
- * other clause kind, and a class's `implements` adds no members.
- *
- * Scoped to the processed declaration's own heritage clauses — the same node
- * `extends` and `members` come from — so on a merged interface only the
- * selected block contributes, while a reference to that interface elsewhere
- * descends every block. The three fields stay consistent with each other rather
- * than with the descent.
- *
- * @mutates declaration - sets `externalTypes` when the walk finds any, left absent when not
+ * It reads only the entries given. For a merged interface those are the documented block's, while a
+ * reference to the interface from another type reaches every block's.
  */
 export const applyHeritageExternalTypes = (
 	declaration: DeclarationJsonBuild,
@@ -2081,18 +1588,13 @@ export const applyHeritageExternalTypes = (
 };
 
 /**
- * Detect a Svelte 5 reactivity rune from a variable or property initializer.
- *
- * Inspects the AST since runes erase to their inner type after type-checking.
- * Returns `undefined` for any non-rune expression. See the `Reactivity` enum
- * in `types.ts` for the rationale on running this on every file regardless of
- * extension.
+ * The rune that an initializer calls, or `undefined` when it calls none of the ones `Reactivity`
+ * lists. It reads the syntax, since to the checker a rune's type is only its value's. Casts and
+ * parentheses around the call are ignored.
  */
 export const detectReactivity = (
 	initializer: ts.Expression | undefined
 ): Reactivity | undefined => {
-	// Unwrap type-only wrappers so e.g. `$state(0) as Foo` and `($state(0))` are
-	// still detected. Runtime semantics are unchanged by these wrappers.
 	let expr: ts.Expression | undefined = initializer;
 	while (
 		expr &&
@@ -2123,31 +1625,20 @@ export const detectReactivity = (
 	return undefined;
 };
 
-/**
- * Extract line and column from a TypeScript node.
- * Returns 1-based line and column numbers.
- */
+/** The file, line, and column where a node starts. The line and column are 1-based. */
 export const getNodeLocation = (node: ts.Node): { file: string; line: number; column: number } => {
 	const sourceFile = node.getSourceFile();
 	const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
 	return {
 		file: sourceFile.fileName,
-		line: line + 1, // Convert to 1-based
-		column: character + 1 // Convert to 1-based
+		line: line + 1,
+		column: character + 1
 	};
 };
 
 /**
- * Parse a TypeScript generic type parameter declaration into structured info.
- *
- * A JSDoc `@template {C} T` writes its constraint on the tag rather than the
- * parameter, for the tag's first parameter only, which
- * `ts.getEffectiveConstraintOfTypeParameter` reads; the braces are dropped,
- * so `constraint` is `C` as in `<T extends C>`. A bracketed default
- * (`@template [T=D]`) is on the parameter like TypeScript's.
- *
- * @param param - the TypeScript type parameter declaration node
- * @returns structured `GenericParamJson` with name, constraint, and default type
+ * A type parameter as the output has it. A JS `@template {C} T` has its constraint on the tag,
+ * where it is the first parameter's only: in `@template {C} T, U`, `U` has none.
  */
 export const parseGenericParam = (
 	param: ts.TypeParameterDeclaration,
@@ -2186,9 +1677,8 @@ const GENERIC_PARAM_MODIFIERS: ReadonlyArray<readonly [ts.ModifierFlags, Generic
 ];
 
 /**
- * The structured form of each heritage entry, index-aligned with the text
- * entries, so always one node per entry: an entry the checker can't resolve
- * is a terminal node over its text.
+ * A tree for each heritage entry, at the same index. An entry that has no tree, such as `mixin(B)`,
+ * gets an `other` node over its text.
  */
 export const heritageTypeInfo = (
 	types: ReadonlyArray<ts.ExpressionWithTypeArguments>,
@@ -2199,12 +1689,9 @@ export const heritageTypeInfo = (
 	);
 
 /**
- * Resolve the `typeInfo` of each braced `@throws` entry on a declaration, its
- * members, and its props, from the type nodes `parseComment` kept
- * (`throwsTypeNodes`). One pass over a module's finished declarations, so no
- * site that applies docs has to thread the checker through.
- *
- * @mutates declarations - replaces `throws` entries that gain a `typeInfo`
+ * Add the `typeInfo` of the braced `@throws` entries on declarations, their members, and their
+ * props. Parsing a comment has no checker, so `parseComment` keeps the type nodes
+ * (`throwsTypeNodes`), and this runs over a module's finished declarations.
  */
 export const applyThrowsTypeInfo = (
 	declarations: ReadonlyArray<DeclarationJsonBuild>,
@@ -2239,19 +1726,12 @@ const MODELED_MODIFIERS: ReadonlyArray<readonly [ts.ModifierFlags, DeclarationMo
 ];
 
 /**
- * Extract a declaration's modifiers, like `['public', 'static', 'readonly']`,
- * in the order TypeScript requires them written, so a JS declaration's tags
- * and keywords order like its TS twin's keywords.
+ * A declaration's modifiers, in the order TypeScript requires them, however they are written. In JS
+ * the tags the checker reads count too: `@public`, `@protected`, and `@readonly`. It reads no
+ * `@static` or `@abstract`.
  *
- * Read through `ts.getCombinedModifierFlags`, which in JS adds the
- * JSDoc modifier tags the checker reads (`@public`, `@protected`,
- * `@readonly`; `@private` hides the member, see `isPrivateMemberDeclaration`)
- * and in a `.ts` file reads keywords only. The checker reads no `@static` or
- * `@abstract` tag, so neither does this; `@override` it reads, but `override`
- * isn't a modeled modifier in either language.
- *
- * @param extraFlags - flags the declaration's position implies, like a static
- *   `this.x = …` member's `Static`
+ * @param extraFlags - flags the declaration's position implies, like a static `this.x = …` member's
+ *   `Static`
  */
 export const extractModifiers = (
 	node: ts.Declaration,
@@ -2262,33 +1742,13 @@ export const extractModifiers = (
 };
 
 /**
- * Append a `(call)` or `(construct)` signature member to a declaration.
+ * Append a `(call)` or `(construct)` member for a type's signatures, or nothing when there are
+ * none. The member describes the first signature and takes its JSDoc. When there are several, its
+ * `overloads` lists them all.
  *
- * Captures the extraction logic shared by interface processing
- * (`extractTypeInfo`) and type-alias property processing
- * (`extractTypeAliasProperties`): type signature, parameters, generics,
- * overloads, and TSDoc. The TSDoc source node is supplied by the caller —
- * interfaces look it up in `node.members` (skipping TSDoc when no inline
- * signature is declared, even if one is inherited), type aliases use
- * `sig.getDeclaration()`.
- *
- * @param getSignatures - thunk to retrieve `getCallSignatures()` /
- *   `getConstructSignatures()`; called inside the try so checker errors are
- *   captured as diagnostics
- * @param signatureKind - `'call'` (member kind: function, includes returnType)
- *   or `'construct'` (member kind: constructor, no returnType)
- * @param resolveTsdocNode - callback returning the AST node to parse TSDoc
- *   from, or `undefined` to skip TSDoc resolution
- * @param paramValidationFallbackNode - location used by `validateParamKeys`
- *   when `resolveTsdocNode` returns `undefined`
- * @param declaration - parent declaration (mutated; appended to `members`)
- * @param errorContext.node - parent node used to locate diagnostics
- * @param errorContext.kindLabel - `'interface'` or `'type'`, included in the
- *   diagnostic message
- *
- * @mutates declaration - appends a member when signatures are present;
- *   sets `partial: true` on extraction failure
- * @mutates ctx.diagnostics - adds `signature_analysis_failed` on checker error
+ * @param getSignatures - called inside the `try`, so that an error from the checker is reported
+ * @param errorContext - the type being documented, for the `signature_analysis_failed` warning
+ * @mutates declaration - appends to `members`, or sets `partial` when the checker throws
  */
 export const emitCallOrConstructSignature = (
 	getSignatures: () => ReadonlyArray<ts.Signature>,

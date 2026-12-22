@@ -1,8 +1,6 @@
 /**
- * Utility functions for working with declaration and member types.
- *
- * Display formatting, code generation, serialization, type narrowing,
- * and `TypeJson` tokenization for `DeclarationJson` and `MemberJson`.
+ * Helpers for reading the output: compact JSON, display names, import statements, narrowing by
+ * `kind`, `TypeJson` trees as text, and the likely styling hooks of a component.
  *
  * @see `types.ts` for the `DeclarationJson`, `MemberJson`, `TypeJson` schemas
  *
@@ -22,40 +20,12 @@ import type {
 // Serialization
 
 /**
- * JSON replacer that strips schema default values for compact serialization.
+ * A `JSON.stringify` replacer that leaves out empty arrays and `false`, the defaults of the
+ * output's schemas. `parseAnalyzeResult` and `parseModuleJson` restore them. A `false` under the
+ * key `value` stays, since there it is the literal type `false`, not a default.
  *
- * Strips empty arrays and `false` booleans — both are schema defaults restored
- * by `parseAnalyzeResult` / `parseModuleJson`, so the round-trip is lossless
- * for svelte-docinfo types.
- * Assumes all boolean fields in the schema default to `false` — a `true`-defaulted
- * boolean would need its `false` values preserved, breaking the round-trip.
- *
- * One keyed exemption: `value` is never stripped. `TypeJson`'s literal nodes
- * carry data there (`{kind: 'literal', value: false}` is the literal type
- * `false`, required by the schema), not a defaulted flag — no other output
- * field is named `value`, and any future one must not be a `false`-defaulted
- * boolean.
- *
- * **Root-value caveat**: `JSON.stringify([], compactReplacer)` returns the JS
- * `undefined` (not the string `'[]'`), and `JSON.stringify(false, compactReplacer)`
- * returns the JS `undefined` too. Object-rooted callers (`AnalyzeResultJson`
- * envelope, CLI output) don't hit this — empty inner arrays strip and
- * `parseAnalyzeResult` restores them on the consumer side. Array-rooted
- * callers (Vite plugin, anyone splicing the JSON into a source template)
- * must handle the empty case themselves before calling this; see
- * `vite.ts:updateOutputFromQuery` for the pattern.
- *
- * Guard tests in `declaration-helpers.test.ts` lock this in:
- * - `every defaulted v.boolean() in types.ts defaults to false` — source-regex
- *   check that fails on a new `v.optional(v.boolean(), true)`.
- * - `every schema default is false or a fresh-array factory` — walks the
- *   schema tree from `AnalyzeResultJson`, so a default the replacer can't
- *   restore (or a shared literal `[]`) fails wherever it's declared.
- * - `parse → stringify(compactReplacer) → parse is a faithful round-trip
- *   across every variant` — exercises every variant and member through a
- *   full round-trip, catching regressions where a `false` or `[]` default is
- *   removed (or a new field is added that the replacer drops but the schema
- *   doesn't restore).
+ * Stringify an object with it, or check an array for emptiness first: for an empty array at the
+ * root, `JSON.stringify` returns `undefined`, not `'[]'`.
  *
  * @example
  * ```ts
@@ -66,6 +36,8 @@ import type {
  * ```
  */
 export const compactReplacer = (key: string, value: unknown): unknown =>
+	// right only while every default in the schemas is `false` or an empty array, and no field
+	// with a `false` default is named `value`
 	(Array.isArray(value) && value.length === 0) || (value === false && key !== 'value')
 		? undefined
 		: value;
@@ -73,19 +45,11 @@ export const compactReplacer = (key: string, value: unknown): unknown =>
 // Display Helpers
 
 /**
- * Format declaration or member name with generic parameters for display.
+ * The name of a declaration or member with its generic parameters, their modifiers, constraints,
+ * and defaults included (`Box<T extends string = 'a'>`).
  *
- * Default-slot entries return the literal `'default'` (the symbol's actual
- * name in JS). Renderers that want a richer label (PascalCased module path,
- * an explicit "default export" header) should branch on `name === 'default'`
- * themselves before calling this.
- *
- * @see `generateImport` for the divergent default-slot fallback used in
- *   import-statement generation (PascalCased module path, since an import
- *   needs a JS identifier binding, not a label).
- *
- * @param declaration - the `DeclarationJson` or `MemberJson` to format
- * @returns name with generic parameters appended (e.g., `Map<K, V>`)
+ * A default export's name is `'default'`. For another label, check for that name before calling
+ * this.
  *
  * @example
  * ```ts
@@ -108,30 +72,22 @@ export const getDisplayName = (declaration: DeclarationJson | MemberJson): strin
 };
 
 /**
- * Generate TypeScript import statement for a declaration.
+ * The statement that imports a declaration from its package. A type or interface gets
+ * `import type`, unless its name is also a value (`mergedValue`).
  *
- * Produces `import type` for type/interface declarations, `import` for values —
- * including type/interface declarations marked `mergedValue` (a merged
- * value+type symbol like a schema/type pair is importable as a runtime value,
- * so a type-only import would break value use).
+ * The specifier always names the module's file, `index.ts` included, and the package's `exports`
+ * aren't checked.
  *
- * **Default export handling**: when `declaration.name === 'default'`, emits
- * `import X from '...'` with the binding derived by PascalCasing the module
- * path. (`'default'` is the symbol's actual name in JS — `import X from 'mod'`
- * is sugar for `import {default as X} from 'mod'`.)
+ * A component is a default import under its own name. That is wrong for one a `.ts` module
+ * re-exports by name (`export {default as Button} from './Button.svelte'`), which needs
+ * `import {Button}`. Any other default export, a type included, is a default import named after the
+ * module path in PascalCase.
  *
- * @see `getDisplayName` for the divergent default-slot fallback used as a
- *   display label (the literal `'default'`, since a label has no use for a
- *   synthesized JS binding).
+ * A `namespace` declaration (`export * as ns from './x'`) gets `import * as ns` from the module
+ * that re-exports it. That binds the whole module, so the namespace itself is at `ns.ns`.
  *
- * @param declaration - the `DeclarationJson` to generate an import for
- * @param modulePath - module path relative to source root (e.g., `foo.ts`); the
- *   specifier names the file it ships as (`.ts`, `.tsx`, `.jsx` → `.js`, `.mts` → `.mjs`)
- * @param libraryName - package name for the import specifier (e.g., `@pkg/lib`)
- * @param options - `specifier: 'source'` names the source file instead (`foo.ts`),
- *   for a package whose `exports` map its source extensions (`"./*.ts"`), as
- *   packages following the "imports name the real file" convention do
- * @returns formatted import statement string
+ * @param modulePath - the declaration's `ModuleJson.path`
+ * @param libraryName - the package name, which starts the import specifier
  *
  * @example
  * ```ts
@@ -164,8 +120,7 @@ export const generateImport = (
 		return `import ${declaration.name} from '${specifier}';`;
 	}
 
-	// Namespace re-export: `export * as ns from './x'` in the source becomes
-	// `import * as ns from '<package>/<re-exporter>.js'` for consumers.
+	// Namespace re-export (`export * as ns from './x'`), imported from its re-exporter
 	if (declaration.kind === 'namespace') {
 		return `import * as ${declaration.name} from '${specifier}';`;
 	}
@@ -179,22 +134,23 @@ export const generateImport = (
 	return `${typeOnly ? 'import type' : 'import'} {${declaration.name}} from '${specifier}';`;
 };
 
-/** Options for `generateImport`. */
 export interface GenerateImportOptions {
 	/**
-	 * Which file the specifier names: `'dist'` (the default) the file a module
-	 * ships as (`foo.ts` → `foo.js`), `'source'` the module's own path
-	 * (`foo.ts`), for a package whose `exports` map source extensions.
+	 * Which file the import names: `'dist'` for the one the module ships as (`foo.js` for
+	 * `foo.ts`), or `'source'` for the module's own path, for a package whose `exports` map source
+	 * extensions (`"./*.ts"`).
+	 * @default 'dist'
 	 */
 	specifier?: 'dist' | 'source';
 }
 
 /**
- * The module path a source module ships under: `.ts`, `.tsx`, and `.jsx` →
- * `.js`, `.mts` → `.mjs`, every other extension kept. The inverse of exports
- * discovery's `dist` → source mapping (`mapDistToSource` and its fallbacks).
- * Assumes JSX is compiled: under `jsx: 'preserve'` a `.tsx` ships as `.jsx`,
- * which this can't know without the compiler options.
+ * The path a source module ships under: `.ts`, `.tsx`, and `.jsx` become `.js`, `.mts` becomes
+ * `.mjs`, and any other extension stays. Exports discovery maps the other way (`mapDistToSource`),
+ * so the two change together.
+ *
+ * It assumes that JSX is compiled. Under `jsx: 'preserve'` a `.tsx` ships as `.jsx`, which can't be
+ * known here without the compiler options.
  */
 const toDistModulePath = (modulePath: string): string =>
 	modulePath.replace(/\.(?:tsx?|jsx)$/, '.js').replace(/\.mts$/, '.mjs');
@@ -210,16 +166,12 @@ const pascalCaseFromModulePath = (modulePath: string): string => {
 // TypeJson Tokenization
 
 /**
- * One rendered piece of a `TypeJson` tree, produced by `typeJsonToTokens`:
- * `name` tokens are candidate references for a renderer to link (or print
- * plainly) — reference names, alias names of alias-carrying
- * unions/intersections — `code` tokens are terminal type text (intrinsics,
- * literals, anonymous objects/functions, depth-capped nodes) for a renderer
- * to syntax-highlight, and `text` tokens are structural punctuation
- * (`<`, ` | `, `[]`, tuple labels). A `name` token carries `module` when its
- * reference node does (registry-recovered references — the declaring
- * `ModuleJson.path`), so a renderer can scope the link; alias-name tokens
- * never carry it.
+ * One piece of a printed `TypeJson` tree, from `typeJsonToTokens`.
+ *
+ * - `name`: a reference's name, or the alias of a union or intersection, for a renderer to link.
+ *   `module` is the reference's own, which most don't have (see `TypeJson`).
+ * - `code`: a node's own `text`, for a renderer to highlight.
+ * - `text`: the syntax between those, such as `<`, ` | `, and `[]`, and a tuple's labels.
  */
 export type TypeJsonToken =
 	| { kind: 'text'; text: string }
@@ -227,14 +179,12 @@ export type TypeJsonToken =
 	| { kind: 'code'; text: string };
 
 /**
- * Whether a node's rendering is ambiguous when composed into a surrounding
- * union, intersection, array, or optional tuple element and needs
- * parentheses. Alias-carrying unions/intersections render as their bare
- * alias name, so they compose without parens. A terminal `other` node whose
- * text contains whitespace (a conditional type, `keyof T`) parenthesizes
- * defensively — its text binds loosely in composition
- * (`(keyof T)[]` vs `keyof T[]` are different types) and extra parens never
- * change meaning.
+ * Whether a node needs parentheses inside a union, an intersection, or an array, or before an
+ * optional tuple element's `?`. An aliased union or intersection prints as its name, so it needs
+ * none.
+ *
+ * An `other` node gets them when its text has a space, since it can be a type that binds loosely:
+ * `(keyof T)[]` isn't `keyof T[]`. Where they aren't needed they change nothing.
  */
 const needsParens = (node: TypeJson): boolean =>
 	node.kind === 'function' ||
@@ -242,10 +192,8 @@ const needsParens = (node: TypeJson): boolean =>
 	(node.kind === 'other' && node.text.includes(' '));
 
 /**
- * The parens rule in array-element position: a `readonly` element modifier
- * is captured by the postfix `[]` — `readonly string[][]` denotes a readonly
- * array of `string[]`, not an array of `readonly string[]` — so readonly
- * arrays and tuples parenthesize there too.
+ * `needsParens` for an array's element. A `readonly` array or tuple needs parentheses there too,
+ * since `readonly string[][]` is a readonly array of `string[]`.
  */
 const needsParensInArray = (node: TypeJson): boolean =>
 	needsParens(node) || ((node.kind === 'array' || node.kind === 'tuple') && node.readonly === true);
@@ -285,11 +233,11 @@ const pushSeparated = <T>(
 	}
 };
 
-// a rest element's type is already the array it collects, so `...` composes
-// directly; an unnamed optional element takes the postfix form (`[string?]`),
-// where the `?` is valid only after a syntactically atomic type — a bare
-// `[() => void?]` or `[string | number?]` is a parse error, so ambiguous
-// forms parenthesize (`[(() => void)?]`)
+/**
+ * Print a tuple element: `...T`, `T?`, or its label and type. A rest element's type is already the
+ * array it collects. An unnamed optional one takes parentheses where `needsParens` says, since
+ * `[() => void?]` and `[string | number?]` are errors.
+ */
 const pushTupleElement = (tokens: Array<TypeJsonToken>, element: TupleElementJson): void => {
 	if (element.rest) pushText(tokens, '...');
 	if (element.name === undefined) {
@@ -356,23 +304,9 @@ const pushNode = (tokens: Array<TypeJsonToken>, node: TypeJson): void => {
 };
 
 /**
- * Flatten a `TypeJson` tree into a render-ready token list.
- *
- * The semantic linearization for renderers: spacing, separators,
- * parenthesization (`((x) => void) | null`, `(A | B)[]`), and tuple labels
- * (`[a: string, b?: number, ...rest: boolean[]]`) are decided here — in
- * lockstep with the `TypeJson` schema's projection rules — so a renderer
- * maps tokens to output without re-deriving type syntax. What a token
- * *looks like* stays the consumer's decision: fuz_ui links `name` tokens to
- * API docs and syntax-highlights `code` tokens; a CLI might print them all
- * plainly. Adjacent punctuation merges into single `text` tokens.
- *
- * Union members render in the tree's order — written order where the tree
- * recovered it (see `TypeJson`) — so the result can list them in a different
- * order from the flat string beside the tree, which prints in the checker's.
- *
- * @param node - the `TypeJson` tree to flatten (a `typeInfo`/`returnTypeInfo` field)
- * @returns tokens in source order; concatenating their text yields the printed type
+ * Print a `TypeJson` tree as a flat list of tokens, so that a renderer can link names and highlight
+ * code without knowing type syntax. The spacing, the parentheses (`(A | B)[]`), and the tuple
+ * labels are all in the tokens. Joined in order, they are the type's text (`typeJsonToText`).
  *
  * @example
  * ```ts
@@ -392,11 +326,9 @@ export const typeJsonToTokens = (node: TypeJson): Array<TypeJsonToken> => {
 };
 
 /**
- * The plain-text printed form of a `TypeJson` tree — `typeJsonToTokens`
- * concatenated. For consumers with no linkification or highlighting surface
- * (CLI output, markdown code spans, log lines) and for test assertions. Not a
- * reprint of the flat string: union members keep the tree's order (see
- * `typeJsonToTokens`).
+ * Print a `TypeJson` tree as plain text, for a consumer that neither links nor highlights. The text
+ * can differ from the flat string beside the tree, such as in the order of a union's members (see
+ * `TypeJson`).
  *
  * @example
  * ```ts
@@ -415,22 +347,14 @@ export const typeJsonToText = (node: TypeJson): string =>
 // Component Styling
 
 /**
- * Whether a component's CSS custom property is likely a styling hook, one
- * left for a consumer to set, as opposed to a design token the component
- * reads or its own plumbing.
+ * Whether a component's CSS custom property is probably a styling hook, one left for a consumer to
+ * set, and not a design token or the component's own plumbing.
  *
- * A `documented` entry is one on the author's word. An undocumented entry is
- * read as one when it has a `fallback` (`var(--a, 1px)`, the pattern Svelte's
- * docs give for a component's styling hooks) or is `registered` by an
- * `@property` rule, and the component neither sets it itself nor reads it
- * only inside another read's fallback, nor registers it `notInherited`, which
- * keeps a consumer's value from reaching it. That's a reading, not a fact: a
- * global token read with a fallback passes, and a hook read bare, or set from
- * a prop, doesn't, which `@cssprop` settles either way.
- *
- * Takes wire entries as they are, with or without their defaults restored.
- *
- * @param property - an entry of `ComponentDeclarationJson.cssCustomProperties`
+ * A `documented` entry always passes. An undocumented one passes when it has a `fallback`, the
+ * pattern Svelte's docs give for a hook, or is `registered`, unless it is `setLocally`,
+ * `nestedInFallback`, or `notInherited`. That is a guess: a design token read with a fallback
+ * passes, and a hook that has neither a fallback nor an `@property` rule doesn't, until a
+ * `@cssprop` tag documents it.
  *
  * @see `groupCssCustomProperties` to split the whole list
  *
@@ -447,29 +371,23 @@ export const isLikelyStylingHook = (property: ComponentCssPropertyJsonInput): bo
 		!property.notInherited &&
 		(property.fallback !== undefined || !!property.registered));
 
-/** A component's CSS custom properties split by role (`groupCssCustomProperties`). */
+/**
+ * A component's CSS custom properties split by role. Each entry is in one group, and each group
+ * keeps the order of the list.
+ */
 export interface CssCustomPropertyGroups<T extends ComponentCssPropertyJsonInput> {
-	/** The styling hooks, documented ones first: every entry `isLikelyStylingHook` passes. */
+	/** The entries that `isLikelyStylingHook` passes. */
 	hooks: Array<T>;
-	/**
-	 * The undocumented entries the component sets itself (`setLocally`): its
-	 * own plumbing, or a hook with a default only a value on the same element
-	 * overrides.
-	 */
+	/** The undocumented entries that the component sets itself (`setLocally`). */
 	local: Array<T>;
-	/** The rest, the properties the component only reads: mostly design tokens. */
+	/** The rest, which the component only reads: mostly design tokens. */
 	reads: Array<T>;
 }
 
 /**
- * Split a component's CSS custom properties into its styling hooks, the ones
- * it sets itself, and the ones it only reads, each entry in exactly one group
- * and each group in the list's order. The split a component's docs usually
- * show: the hooks as its styling API (marking the undocumented ones as
- * inferred when both kinds appear), the rest as context.
- *
- * @param properties - `ComponentDeclarationJson.cssCustomProperties`, wire
- *   entries with or without their defaults restored
+ * Split a component's `cssCustomProperties` for its docs. The `hooks` are its styling API and the
+ * rest is context. When `hooks` has undocumented entries beside documented ones, mark them as
+ * inferred.
  *
  * @example
  * ```ts
@@ -491,10 +409,7 @@ export const groupCssCustomProperties = <T extends ComponentCssPropertyJsonInput
 // Narrowed Declaration Types
 
 /**
- * Narrow a declaration by kind for type-safe field access.
- *
- * Works with both `DeclarationJson` (top-level) and `MemberJson` (nested).
- * Accepts `DeclarationKind | MemberKind` so `isKind(member, 'constructor')` compiles.
+ * Narrow a declaration or a member by its `kind`.
  *
  * @example
  * ```ts

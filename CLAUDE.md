@@ -55,7 +55,7 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     (`followWrittenAnnotation`): a reference or array reads through
     `resolveWrittenTypeInfo` (written arguments and name, `Uuid` over its branded
     expansion), a computed type is `{kind: 'other', text}` over its source even at the
-    root (the flat string prints the expansion; a `typeof` query's head as the name its
+    root (the flat string can print the expansion; a `typeof` query's head as the name its
     module exports, `opaqueWrittenText`), and a written intersection the checker
     distributed over a union is an `intersection` of the written members. A written union's
     members and a written tuple's elements each follow their own written node
@@ -75,10 +75,10 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     its definition), an annotation that isn't the site's own type (a snippet parameter's),
     JSDoc's remapped names (`{Object<K, V>}`, `{String}`), a `typeof` over a value from a
     package or `.d.ts`, any `typeof` in a Svelte component's script (svelte2tsx writes
-    its own for legacy props), svelte2tsx's names, a module-private alias's name, and the
-    members of an alias's right-hand side (they order a union, but only a site's own
-    annotation is followed). A
-    tree the flat string already matches stays absent; a bare written reference whose flat
+    its own for legacy props), svelte2tsx's names, a module-private alias the checker reads
+    through (`type P = Box` reads as `Box`; a dropped one written without type arguments
+    is still recovered by name), and the members of an alias's right-hand side (they order
+    a union, but only a site's own annotation is followed). A tree the flat string already matches stays absent; a bare written reference whose flat
     string prints filled-in defaults keeps its node.
   - **Default type arguments** — a reference drops trailing type arguments identical to
     their parameter's default (`withoutDefaultTypeArgs`), so `x: A` isn't `A<Default>`.
@@ -107,7 +107,8 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   entry contributes (`z.infer<typeof S>`, `Omit<Base, 'a'>`), projected as the alias path
   projects the same type; a named interface or class base keeps its members
   (`extractComputedHeritageMembers`). Literal member names are unquoted
-  (`memberNameText`); computed names are skipped.
+  (`memberNameText`); a property with a computed name is skipped, and a method keeps its
+  source text.
   - **JS classes** read as the checker does: JSDoc modifiers (`extractModifiers`),
     `@implements`/`@extends {Base<T>}` heritage, and `this.x = …` assignments as `variable`
     members (`collectThisAssignedMembers`, whose TSDoc owns typing, modifier, and doc
