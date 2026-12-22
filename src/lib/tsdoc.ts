@@ -832,7 +832,7 @@ const parseOverloadSignatureComment = (
 	overload: ts.JSDocSignature,
 	skipTypedefBlocks: boolean
 ): TsdocParsedComment | undefined => {
-	const tag = overload.parent as ts.Node as ts.JSDocOverloadTag;
+	const tag = overload.parent as ts.JSDocOverloadTag;
 	const signature = readTag(tag).typeExpression;
 	const texts: Array<string> = [];
 	const tags: Array<ts.JSDocTag> = [];
