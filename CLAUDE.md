@@ -419,7 +419,7 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
   sees; the raw `.svelte` never reaches the LS. `.svelte` imports map to virtuals via
   `resolveSvelteVirtualSpecifier`. `<script module>` exports analyze through the virtual,
   with svelte2tsx internals filtered (`isSvelte2tsxGeneratedExport`) and positions
-  remapped to the original source.
+  remapped to the original source, with the exceptions `analyzeSvelteModule` names.
 - **Script tags** — only a top-level `<script>` is the instance or module script, as in
   Svelte. `findScriptTags` (`svelte-scripts.ts` TSDoc) settles the scripts-first case by
   regex (`provenTopLevel`) and otherwise asks Svelte's parser. It runs once at transform;
@@ -802,8 +802,8 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   `externalReExports`/`externalStarExports` entry once another component has a virtual.
 - `ParameterJson` deliberately has no doc fields, unlike `ComponentPropJson`.
 - `</script >` (whitespace before `>`): Svelte and `findScriptTags` accept it, svelte2tsx
-  doesn't, so a legacy component written that way documents no props and warns
-  `svelte_prop_failed` per `export let`.
+  doesn't, so a component written that way loses its props, or a `<script module>` its
+  exports. Only a legacy component's props warn (`svelte_prop_failed` per `export let`).
 - Custom properties: a preprocessor-language `<style>` (`css_lang_unsupported`); custom
   properties set from script (`style.setProperty`), a dynamic `style={…}` value, or an
   expression in a `style` attribute's property position (`style="{a}: 1"`) count as unset,

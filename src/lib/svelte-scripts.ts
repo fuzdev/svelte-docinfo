@@ -31,22 +31,18 @@ export interface ScannedScriptTag extends SvelteScriptTag {
 	open: number;
 	/** Offset just past the tag's closing `>`. */
 	end: number;
-	/**
-	 * Whether the scan alone proves the tag top-level, with no parser: see
-	 * `scanScriptTags` for the proof and its conditions.
-	 */
+	/** Whether the scan alone proves the tag top-level, with no parser (`scanScriptTags`). */
 	provenTopLevel: boolean;
 }
 
 /**
- * Matches, left to right, an HTML comment or a script tag.
+ * Matches, left to right, an HTML comment or a script tag, with the tag's attributes in group 1 and
+ * its content in group 2. A script in a comment is consumed with the comment.
  *
- * Ports Svelte's preprocessor regex (`svelte/src/compiler/preprocess`):
- * quote-aware attributes (`>` inside a value doesn't end the tag),
- * commented-out scripts consumed by the comment alternative, a self-closing
- * form with no content. Adaptations: the `d` flag for content offsets, no `i`
- * flag (`<Script>` is a component), `\s*` before the closing `>` per the
- * parser's `/<\/script\s*>/`.
+ * It is the regex of Svelte's preprocessor (`svelte/src/compiler/preprocess`), in which a `>` in a
+ * quoted attribute value doesn't end the tag, and a self-closing tag has no content. Two things are
+ * added: the `d` flag, for the content's offset, and the `\s*` before the closing `>`, as in the
+ * parser's `/<\/script\s*>/`. It has to stay case-sensitive, since `<Script>` is a component.
  */
 const SCRIPT_TAG_MATCHER =
 	/<!--[^]*?-->|<script((?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)(?:\/>|>([^]*?)<\/script\s*>)/dg;
@@ -75,9 +71,9 @@ export interface HtmlComment {
 }
 
 /**
- * Collect the HTML comments (`<!-- ... -->`) in Svelte source, in source
- * order, skipping script and style text, as Svelte's parser and svelte2tsx do:
- * a `<!--` in a script's string literal isn't a comment.
+ * The HTML comments (`<!-- ... -->`) in a Svelte source, in order. A `<!--` in a script's or
+ * style's text, such as in a string, isn't one, as in Svelte. One in an attribute value or a
+ * template expression is still taken for a comment, unlike in Svelte.
  */
 export const findHtmlComments = (svelteSource: string): Array<HtmlComment> => {
 	const comments: Array<HtmlComment> = [];
@@ -112,33 +108,18 @@ const isWhitespaceBetween = (source: string, start: number, end: number): boolea
 };
 
 /**
- * Scan Svelte source for script tags with content, in source order, and mark
- * the ones the scan itself proves top-level.
+ * Find the script tags in a Svelte source, in order, and mark the ones that the scan alone proves
+ * top-level (`ScannedScriptTag.provenTopLevel`). Nested tags are returned too, and `findScriptTags`
+ * says which are the component's. A self-closing tag has no content and isn't returned. A tag with
+ * whitespace around an attribute's `=` is missed or misread, though Svelte accepts `lang= "ts"`.
  *
- * The scan is syntactic and knows nothing about nesting, so it returns nested
- * tags too; `findScriptTags` is the function that answers which are the
- * component's. Limits: whitespace around an attribute `=` makes a tag
- * unmatchable (Svelte rejects one of those spellings, and svelte2tsx matches
- * neither), and `</script>` in a string literal ends the content early.
+ * A tag is proven when only whitespace, complete HTML comments, and proven script tags come before
+ * it, and its own attributes match `UNAMBIGUOUS_ATTRIBUTES_MATCHER`. Svelte's parser reads each of
+ * those at the root and comes back to the root, over the extents that the regex matched, so it
+ * meets this tag at the root too.
  *
- * **`provenTopLevel`** holds for a tag when everything from the start of the
- * file to it is whitespace, complete HTML comments, and earlier script tags
- * that are themselves proven. Svelte's parser reads each of those at the root
- * and comes back to the root: whitespace is text, a comment runs to the first
- * `-->`, and a top-level script runs from its opening tag to the first
- * `</script>`, the same extents the regex matched. So it meets this tag at the
- * root, where a `<script>` is the instance or module script.
- *
- * Anything that would need more than that argument leaves the tag unproven,
- * along with every tag after it:
- *
- * - any other text or markup before the tag: a `<style>`,
- *   `<svelte:options>`, an unterminated comment, what's left over when a
- *   `</script>` in a string ended an earlier match early, and tags the regex
- *   doesn't match (`<SCRIPT>`, a spelling with whitespace around `=`)
- * - a self-closing `<script />`, which Svelte's parser rejects at the top
- *   level
- * - attributes outside `UNAMBIGUOUS_ATTRIBUTES_MATCHER`
+ * Anything else before a tag leaves it and every later tag unproven: a `<style>`, a self-closing
+ * `<script />`, or what is left over when a `</script>` in a string ended an earlier match.
  */
 export const scanScriptTags = (svelteSource: string): Array<ScannedScriptTag> => {
 	const scripts: Array<ScannedScriptTag> = [];
@@ -195,7 +176,6 @@ const parseAttributes = (attrs: string): Map<string, string | true> => {
 export const isModuleScript = (attributes: Map<string, string | true>): boolean =>
 	attributes.has('module') || attributes.get('context') === 'module';
 
-/** Options for `blankVerbatimContent`. */
 export interface BlankVerbatimContentOptions {
 	/**
 	 * Whether to keep a style tag's content as written, by its opening-tag
@@ -205,20 +185,16 @@ export interface BlankVerbatimContentOptions {
 }
 
 /**
- * Copy `svelteSource` with the content of its script and style tags
- * overwritten by spaces, newlines kept, so every offset and line still means
- * what it meant. Script content needn't be JS that Svelte's parser accepts,
- * and a nested tag's content would be read as template.
+ * Copy `svelteSource` with spaces over the content of its script and style tags, for Svelte's
+ * parser, which throws on script content that isn't valid. Newlines are kept, so every offset and
+ * line is the same as in the original.
  *
  * A style tag that opens inside a script tag is text in that script, and the
  * search for styles resumes after the script. A leading byte-order mark
  * becomes a space too: Svelte's `parse` strips one, which would shift every
  * offset it reports.
  *
- * @param svelteSource - the full Svelte source code
- * @param scripts - the source's scanned script tags (`scanScriptTags`), nested ones included
- * @param options - which style tags keep their content
- * @returns the source with the verbatim content blanked, the same length
+ * @param scripts - every tag that `scanScriptTags` finds, nested ones included
  */
 export const blankVerbatimContent = (
 	svelteSource: string,
@@ -280,7 +256,7 @@ export type ParseSvelteTemplate = (blankedSource: string) => SvelteTemplateScrip
 
 /**
  * The default `ParseSvelteTemplate`: Svelte's own parser. `loose` keeps it
- * from throwing on a template error, the way svelte2tsx parses under
+ * from throwing on most template errors, the way svelte2tsx parses under
  * `emitOnTemplateError`; `modern` skips the conversion to the legacy AST.
  */
 const parseSvelteTemplate: ParseSvelteTemplate = (blankedSource) =>
@@ -297,14 +273,12 @@ const parseSvelteTemplate: ParseSvelteTemplate = (blankedSource) =>
  */
 export type ScriptTagsDecision = 'scan' | 'parser' | 'unparsed';
 
-/** What `findScriptTags` returns. */
 export interface FoundScriptTags {
 	/** The component's script tags, in source order. */
 	tags: Array<SvelteScriptTag>;
 	decidedBy: ScriptTagsDecision;
 }
 
-/** Options for `findScriptTags`. */
 export interface FindScriptTagsOptions {
 	/**
 	 * Take the scan's proof when it covers every tag, without parsing.
@@ -324,31 +298,25 @@ const toScriptTag = ({ attributes, content, start }: ScannedScriptTag): SvelteSc
 });
 
 /**
- * Find a component's script tags: the `<script>` tags at the top level of the
- * source, in source order. A `<script>` nested in an element, a block, or
- * `<svelte:head>` isn't one, matching Svelte, which reads only a top-level
- * tag as the instance or module script.
+ * Find a component's script tags, its instance `<script>` and its `<script module>`, in source
+ * order. They are the ones at the top level. A `<script>` nested in an element, a block, or
+ * `<svelte:head>` is an ordinary element, as in Svelte.
  *
- * `scanScriptTags` finds the candidates. When it proves every one of them
- * top-level, which covers the usual component with its scripts ahead of the
- * template, that's the answer. Otherwise Svelte's parser decides: the source
- * is parsed with script and style content blanked, and the tags at the
- * offsets of the root's `instance` and `module` are kept. svelte2tsx parses
- * the same blanked source, but demotes only the tags the parser reads as
- * nested elements, so a tag spelled inside an expression string or an
- * attribute value is still a script to it and isn't one here.
+ * When the scan proves every tag top-level (`scanScriptTags`), as it does for a component that
+ * starts with its scripts, nothing is parsed. Otherwise Svelte's parser decides, on the source with
+ * script and style content blanked. If it throws, every tag is returned, nested ones included.
  *
- * Limits: a `</script>` or `</style>` inside a string or comment ends that
- * tag's blanked content early, and what's left over is parsed as template.
- * And svelte2tsx's own tag matcher is narrower in one spelling: it doesn't
- * take a closing tag with whitespace before the `>` (`</script >`), so there
- * its virtual doesn't have the scripts as written while this returns them. A
- * legacy component
- * written that way documents no props, with a `svelte_prop_failed` warning
- * for each `export let`; a runes one documents none, with no warning.
+ * In two cases svelte2tsx reads another script than the one returned here, or none:
  *
- * @param svelteSource - the full Svelte source code
- * @returns the top-level script tags and how they were decided
+ * - a `<script>` or `<script module>` spelled in a template expression's string or an attribute
+ *   value, which svelte2tsx takes for the component's unless a real one of its kind comes after it
+ * - a tag closed with whitespace before the `>` (`</script >`), which it doesn't match
+ *
+ * The component can then miss its props or its `<script module>` exports, or document the wrong
+ * script's. The only warning is a legacy component's `svelte_prop_failed`, for its `export let`s.
+ *
+ * A `</script>` or `</style>` inside a string or comment ends that tag's content early, and what's
+ * left over is parsed as template.
  */
 export const findScriptTags = (
 	svelteSource: string,

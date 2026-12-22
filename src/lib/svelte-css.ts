@@ -1,21 +1,11 @@
 /**
- * The CSS custom properties a Svelte component reads through `var()`, each
- * with what its styles say of it: the fallback a read gives, an `@property`
- * registration and whether it inherits, whether the component sets it
- * itself, and whether it's read only inside another read's fallback
- * (`ComponentDeclarationJson.cssCustomProperties`).
+ * The CSS custom properties of a Svelte component, for
+ * `ComponentDeclarationJson.cssCustomProperties`, whose comment says what is listed.
  *
- * Svelte's own parser reads the component, with script content blanked, so
- * the stylesheet and the markup come from one parse: `ast.css` gives the
- * declarations and `@property` rules, and the template gives the `style:--x`
- * directives and `style` attributes that set properties internally, plus the
- * static style text the markup reads through. Declaration values are scanned
- * from the original source text (`scanCssVarReads`), since the parser strips
- * comments from them and gives no offsets inside them.
- *
- * `@cssprop` tags in the component's doc comment merge in afterwards
- * (`documentCssProperties`), checked against the reads and against the
- * fallback the style gives.
+ * `analyzeComponentCss` finds the ones the component reads. The stylesheet and the markup come from
+ * one parse with Svelte's own parser. Declaration values are scanned from the original source text
+ * (`scanCssVarReads`), since the parser strips comments from them and gives no offsets inside them.
+ * `documentCssProperties` then merges in the `@cssprop` tags of the component's doc comment.
  *
  * @internal
  *
@@ -116,14 +106,11 @@ const findClose = (text: string, start: number, end: number): number => {
  *
  * A read nested in another one's fallback isn't returned
  * (`var(--a, var(--b))` reads `--a`, with `var(--b)` its fallback), and
- * neither is anything in a string, a comment, or an unquoted `url()`. The
+ * neither is anything in a string, a comment, or a `url()`. The
  * function name matches case-insensitively, as CSS does; a `var(` with no
  * `--` name or no closing `)` reads nothing.
  *
- * @param text - CSS text, typically a declaration's value
- * @param start - offset to start scanning at
- * @param end - offset to stop scanning at
- * @returns the reads, with offsets into `text`
+ * @returns the reads, with offsets into the whole `text`, not from `start`
  */
 export const scanCssVarReads = (text: string, start = 0, end = text.length): Array<CssVarRead> => {
 	const reads: Array<CssVarRead> = [];
@@ -193,19 +180,13 @@ export type ComponentCssProblem =
 	| { kind: 'css_parse_failed'; message: string; line?: number; column?: number }
 	| { kind: 'css_lang_unsupported'; message: string; lang: string; line: number; column: number };
 
-/** What `analyzeComponentCss` reads from a component. */
 export interface ComponentCss {
 	/**
-	 * Every custom property the component reads through `var()`, one entry
-	 * per name: in its `<style>` and in the static text of its markup's
-	 * `style` attributes, `style:` directives, and child components' `style`
-	 * and `--a` attributes, a read nested in another's fallback included
-	 * (`var(--a, var(--b))` reads both). In the order of the reads the
-	 * entries' `sourceLine`s name. Empty when the style wasn't read
-	 * (`problem`).
+	 * One entry for each custom property the component reads, in the order of the reads, without
+	 * what its `@cssprop` tags say (`documentCssProperties`). Empty when there is a `problem`.
 	 */
 	properties: Array<ComponentCssPropertyJsonInput>;
-	/** Why the style wasn't read, when it wasn't. */
+	/** Why nothing was read. Absent when nothing went wrong. */
 	problem?: ComponentCssProblem;
 }
 
@@ -251,7 +232,7 @@ const lineAt = (lineStarts: ReadonlyArray<number>, offset: number): number => {
 	return low + 1;
 };
 
-// one placeholder per expression in a `style` attribute, so `--a: {b}` keeps its shape
+/** Stands in for each expression in a `style` attribute, so that `--a: {b}` keeps its shape. */
 const STYLE_ATTRIBUTE_EXPRESSION = '\u0000';
 const STYLE_ATTRIBUTE_PROPERTY = /^\s*(--[^\s:]+)\s*:/;
 
@@ -437,12 +418,11 @@ const readPropertyRule = (node: AST.CSS.Atrule): Map<string, RegisteredProperty>
 };
 
 /**
- * The at-rules whose blocks hold rules, where an `@property` registers:
- * the conditional group rules (css-conditional-3, -5), `@layer`, `@scope`
- * (css-cascade-6, which leaves a name-defining rule in it unscoped), and
- * `@starting-style`, which groups style rules (css-transitions-2; no spec
- * says either way for `@property` there). Not `@keyframes` (keyframe blocks
- * only) or the descriptor blocks (`@font-face`, `@page`, `@counter-style`).
+ * The at-rules whose blocks hold rules, where an `@property` registers. They are the conditional
+ * group rules (css-conditional-3, -5), `@layer`, and two whose specs leave a global name-defining
+ * rule inside them unaffected: `@scope` (css-cascade-6) and `@starting-style` (css-transitions-2).
+ * Not `@keyframes` (keyframe blocks only) or the descriptor blocks (`@font-face`, `@page`,
+ * `@counter-style`).
  */
 const PROPERTY_RULE_BLOCKS: ReadonlySet<string> = new Set([
 	'media',
@@ -478,17 +458,14 @@ const unquoteCssString = (value: string): string => {
 };
 
 /**
- * Collect the stylesheet's own custom property declarations into `defined`,
- * its `@property` rules into `registered`, its outermost `var()` reads into
- * `reads`, and the reads nested in their fallbacks into `nestedReads`, in
- * source order, at every depth: rules, nested rules, and at-rule blocks
- * (`@media`, keyframes, …). An `@property` rule's own descriptors aren't
- * reads; of several rules for one name the last wins, as in CSS. An
- * `@property` rule counts at the top level and in the at-rule blocks that
- * hold rules (`PROPERTY_RULE_BLOCKS`), never inside a style rule, where CSS
- * nesting doesn't allow it, or a block of keyframes or descriptors
- * (`registers`); a bare `:global { … }` block passes it through, since
- * Svelte unwraps it.
+ * Collect from a stylesheet, at every depth, the custom properties it declares into `defined`, its
+ * `@property` rules into `registered`, its outermost `var()` reads into `reads`, and the reads
+ * nested in their fallbacks into `nestedReads`. Of several `@property` rules for one name the last
+ * wins, as in CSS.
+ *
+ * @param registers - whether an `@property` rule among `nodes` counts. It does at the top level and
+ *   in the blocks that `PROPERTY_RULE_BLOCKS` and `isGlobalBlock` allow, but not in a style rule,
+ *   where CSS nesting doesn't allow one
  */
 const collectStylesheet = (
 	nodes: ReadonlyArray<CssNode>,
@@ -538,29 +515,15 @@ const byOffset = (a: FirstRead, b: FirstRead): number => a.offset - b.offset;
 const VAR_CALL = /var\(/i;
 
 /**
- * Read the custom properties a component's top-level `<style>` and its
- * markup's static style text read through `var()`, one entry per name, with
- * the facts that tell a styling hook from the rest: the fallback, an
- * `@property` registration (`registered`, `notInherited`), `setLocally`,
- * and `nestedInFallback`. The policy
- * is `ComponentDeclarationJson.cssCustomProperties`'s.
+ * Read a component's custom properties, from its top-level `<style>` and its markup's static style
+ * text. `ComponentDeclarationJson.cssCustomProperties` says which reads count, and
+ * `ComponentCssPropertyJson` what each field holds.
  *
- * An entry sits at the name's first outermost read, or at its first nested
- * one when every read of it is in another's fallback, and the entries come
- * in that order. Its `fallback` is the first an outermost read gives, else
- * the first a nested one does, unless an `@property` rule's `initial-value`
- * stands in for both.
+ * Script content is blanked before the parse, so a syntax error in a script doesn't matter. When
+ * the style is in another language, or Svelte's parser throws, nothing is read and `problem` says
+ * why.
  *
- * One parse with Svelte's parser (`modern`, `loose`) over the source with its
- * script content blanked, so script syntax never fails it. A style whose
- * `lang` or `type` names another language is blanked too, and reported as
- * `css_lang_unsupported`. A parse failure reports `css_parse_failed`, with
- * the parser's position. A source without `<style` text is parsed only when
- * its non-script text has `var(`, for its markup's reads; otherwise it reads
- * nothing.
- *
- * @param svelteSource - the full Svelte source code
- * @returns the properties read, plus the problem when the style wasn't read
+ * A source without a `<style` is parsed only when it has a `var(` outside its scripts.
  */
 export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 	if (!svelteSource.includes('<style') && !VAR_CALL.test(svelteSource)) return { properties: [] };
@@ -648,7 +611,6 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 	return { properties };
 };
 
-/** What `documentCssProperties` makes of a component's `@cssprop` tags. */
 export interface DocumentedComponentCss {
 	/** The properties read with the documented ones merged in. */
 	properties: Array<ComponentCssPropertyJsonInput>;
@@ -663,23 +625,18 @@ const cssValuesEqual = (a: string, b: string): boolean =>
 	a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
 
 /**
- * Merge a component's `@cssprop` tags into the properties it reads
- * (`ComponentDeclarationJson.cssCustomProperties`, whose policy this is).
+ * Merge a component's `@cssprop` tags into the properties it reads, in the order that
+ * `ComponentDeclarationJson.cssCustomProperties` gives.
  *
- * Each tag is an entry, `documented: true`, in tag order, ahead of the
- * undocumented reads, which keep their order. The tag gives `description`,
- * `syntax`, and `default`; the style gives `fallback`, `sourceLine`,
- * `setLocally`, `nestedInFallback`, `registered`, and `notInherited`, so
- * the two never overwrite each other. A tagged name the component reads takes its read's entry whole, with
- * the read's `@property` `syntax` when the tag gives none. A tagged name the
- * component never reads is kept at its tag's line and reported in `unread`;
- * a tag default that disagrees with the fallback, whitespace runs aside, is
- * reported in `mismatched`. When the style wasn't read
- * (`ComponentCss.problem`), every tag is kept at its tag's line and nothing
- * is reported.
+ * Each tag makes one entry, `documented: true`, with its `description`, `syntax`, and `default`.
+ * When the component reads the property, the other fields are the read's, and so is the `syntax`
+ * when the tag gives none. The tag's default doesn't replace the style's `fallback`. Both are kept,
+ * and an entry where they disagree is in `mismatched` too.
  *
- * @param css - the component's reads as `analyzeComponentCss` found them
- * @param tags - the component doc comment's `@cssprop` tags
+ * An entry for a property the component never reads is at its tag's line, and is in `unread` too.
+ * When nothing was read (`ComponentCss.problem`), `unread` and `mismatched` are empty, since the
+ * tags can't be checked.
+ *
  * @param tagLineOf - the 1-based line of a tag in the original source, by name
  */
 export const documentCssProperties = (
@@ -734,7 +691,7 @@ const CSSPROP_TAG = /^[ \t]*(?:<!--|\/\*\*|\*)?[ \t]*@css(?:prop|property)\b/gm;
 /** A line-leading tag of any name, where a tag's text ends. */
 const ANY_TAG_LINE = /^[ \t]*(?:<!--|\/\*\*|\*)?[ \t]*@[a-z]/im;
 
-/** A JSDoc or HTML comment line's leading ` * `, and a comment closer. */
+/** The leading ` * ` of a line in a JSDoc or HTML comment. */
 const LINE_PREFIX = /^[ \t]*\*?[ \t]?/;
 const COMMENT_CLOSER = /\*\/|-->/;
 
@@ -762,27 +719,16 @@ const csspropTagText = (text: string, tagEnd: number): string => {
 };
 
 /**
- * The 1-based line, in the original source, of a `@cssprop` tag in a range
- * of it (the doc comment the tags came from): the `occurrence`th tag, from
- * zero, that names `name`, or with `name` undefined, that names nothing (a
- * malformed tag).
+ * The 1-based line, in the original source, of a `@cssprop` tag between the offsets `start` and
+ * `end`: the HTML comment it came from, or the whole instance script for a JSDoc. A tag in another
+ * JSDoc of that script can be taken for it. Of the tags that name the property `name`, or of the
+ * malformed ones when `name` is `undefined`, it is the one at index `occurrence`.
  *
- * Tags are matched by text, line-leading only, so a mention later in a line
- * (a `//` comment citing the tag, or a backticked one in prose) never takes
- * the tag's place, and a tag written mid-line, which TS still reads, isn't
- * found, leaving the caller's fallback line. A tag in a fence is no tag; any
- * other line-leading mention ahead of the tag can still take its place. A
- * tag's text runs to the next line-leading tag, as the comment parser reads it
- * (`csspropTagText`), so a name on the line after the tag and a default
- * spanning lines parse as the tag does (`parseCsspropTagText`).
+ * Tags are matched by text, and only at the start of a line, so that a mention in prose doesn't
+ * count. TypeScript reads a tag in the middle of a line too, and that one isn't found. A mention
+ * that does start a line, ahead of the tag, can be taken for it, unless it is in a closed fence.
  *
- * @param svelteSource - the full Svelte source code
- * @param start - offset where the comment starts
- * @param end - offset where the comment ends
- * @param name - the documented property's name, or `undefined` for a malformed tag
- * @param occurrence - which matching tag, from zero (the second tag naming
- *   `name` is `1`)
- * @returns the line, or `undefined` when the range holds no such tag
+ * @returns `undefined` when there is no such tag
  */
 export const findCsspropTagLine = (
 	svelteSource: string,

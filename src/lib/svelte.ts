@@ -1,26 +1,16 @@
 /**
- * Svelte component analysis helpers.
+ * Analysis of Svelte components, through svelte2tsx and the TypeScript checker.
  *
- * Extracts metadata from Svelte components using svelte2tsx transformations:
+ * `transformSvelteSource` turns a component into a virtual TypeScript file, which the caller puts
+ * in its program. `analyzeSvelteModule` reads the component and its `<script module>` exports from
+ * there. What svelte2tsx drops, moves, or rewrites is read from the original source instead: the
+ * module comment, the HTML `@component` comment, `export let` defaults, and CSS custom properties.
  *
- * - Component props with types and JSDoc
- * - Component-level documentation
- * - Type information
+ * Only Svelte 5 is supported, since svelte2tsx writes different output for older versions.
  *
- * Workflow: Transform Svelte to TypeScript via svelte2tsx, parse the transformed
- * TypeScript with the TS Compiler API, extract component-level JSDoc from original source.
- *
- * **Svelte 5 only**: The svelte2tsx output format changed significantly between versions.
- * This module requires Svelte 5+ and will throw a clear error if an older version is detected.
- * There is no Svelte 4 compatibility layer.
- *
- * @see `typescript-exports.ts` for `analyzeExports`, `extractModuleComment`
- * @see `typescript-extract-shared.ts` for `parseGenericParam`, `filterDocumentedProperties`, `createExtractContext`
- * @see `typescript-extract-type-json.ts` for `resolveTypeInfo`, `referenceSymbolName`, `tupleElements`, `restElementForms`
- * @see `tsdoc.ts` for `parseComment`, `applyToDeclaration`
- * @see `source.ts` for `SourceFileInfo`, `getComponentName`
- * @see `svelte-legacy.ts` for `scanLegacyExports`, `resolveLegacyPropsAnchor`
- * @see `svelte-scripts.ts` for `findScriptTags`, `isModuleScript`
+ * @see `svelte-scripts.ts` for finding a component's script tags
+ * @see `svelte-legacy.ts` for `export let` props
+ * @see `svelte-css.ts` for the custom properties
  *
  * @module
  */
@@ -108,87 +98,61 @@ import {
 	type SvelteScriptTag
 } from './svelte-scripts.ts';
 
-/** Resolved source map type (avoids repeating the verbose `InstanceType<...>` inline). */
 type SourceMap = InstanceType<typeof TraceMap>;
 
 /**
- * Pre-transformed Svelte virtual file data.
- *
- * Produced by `transformSvelteSource` and consumed by `analyzeSvelteModule`
- * to provide checker-backed analysis of Svelte components.
+ * A component as svelte2tsx transforms it, from `transformSvelteSource`. It is a valid
+ * `VirtualFileEntry`, for `createAnalysisProgram`'s `virtualFiles` under `virtualPath`.
  */
 export interface SvelteVirtualFile {
-	/** Path used for the virtual file in the TypeScript program. */
+	/** The `.svelte` file's POSIX path with `SVELTE_VIRTUAL_SUFFIX` appended. */
 	virtualPath: string;
-	/** svelte2tsx transformed TypeScript content. */
+	/** svelte2tsx's output. */
 	content: string;
-	/** Source map for position mapping back to the original `.svelte` file. */
+	/**
+	 * Maps positions in `content` back to the `.svelte` source. `null` when svelte2tsx's map
+	 * couldn't be read, which a `source_map_failed` diagnostic reports.
+	 */
 	sourceMap: SourceMap | null;
 	/**
-	 * Parser treatment for the virtual: `ts.ScriptKind.JS` for JS-only
-	 * components (no `lang="ts"`), so the checker reads their JSDoc types —
-	 * the parse tolerates the TS-only statements svelte2tsx emits (a grammar
-	 * diagnostic, never surfaced) — else `ts.ScriptKind.TS`. The single
-	 * encoding of the script language: `ComponentDeclarationJson.lang` is
-	 * derived from it at output.
+	 * How TypeScript parses `content`: `ts.ScriptKind.JS` for a component without `lang="ts"`, so
+	 * that the checker reads its JSDoc types, else `ts.ScriptKind.TS`. svelte2tsx writes a few
+	 * TypeScript-only statements into a JS component too. They still parse, with a grammar error
+	 * that nothing reports.
+	 *
+	 * `ComponentDeclarationJson.lang` comes from this.
 	 */
 	scriptKind: ts.ScriptKind;
 	/**
-	 * The component's script tags as located in the original source: the
-	 * top-level `<script>` tags, in source order (`findScriptTags`).
-	 * `transformSvelteSource` locates them once, and `analyzeSvelteModule`
-	 * reads the instance and module scripts from here on every analysis.
-	 *
-	 * Optional so a virtual built by hand needs none: `analyzeSvelteModule`
-	 * then locates them in the source it's given.
+	 * The component's script tags in the original source (`findScriptTags`), found once here since
+	 * every analysis reads them. When absent, as on a virtual built by hand, `analyzeSvelteModule`
+	 * finds them in the source it's given.
 	 */
 	scriptTags?: ReadonlyArray<SvelteScriptTag>;
 	/**
-	 * The custom properties the component reads, as `analyzeComponentCss`
-	 * finds them in the original source, read once at transform like
-	 * `scriptTags`, plus the problem `analyzeSvelteModule` reports when the
-	 * style wasn't read.
-	 *
-	 * Optional so a virtual built by hand needs none: `analyzeSvelteModule`
-	 * then reads it from the source it's given.
+	 * The custom properties the component reads (`analyzeComponentCss`), or why they weren't read.
+	 * It is found once and can be absent, like `scriptTags`.
 	 */
 	css?: ComponentCss;
 }
 
-/**
- * Result of `transformSvelteSource` — a virtual file (when transform succeeded)
- * plus any ingest-time diagnostics produced during the transform.
- *
- * `virtual` is `undefined` when svelte2tsx threw; in that case `diagnostics`
- * contains a `transform_failed` entry. When the transform succeeded but source
- * map construction failed, `virtual` is populated and `diagnostics` contains a
- * `source_map_failed` entry. The session's owned-entry stores both — the
- * virtual (or `transformFailed: true` flag) and the ingest diagnostics.
- */
 export interface TransformResult {
+	/** `undefined` when svelte2tsx threw, which a `transform_failed` in `diagnostics` reports. */
 	virtual: SvelteVirtualFile | undefined;
+	/** A `transform_failed`, a `source_map_failed`, or nothing. */
 	diagnostics: Array<Diagnostic>;
 }
 
 /**
- * Pre-transform a Svelte source file via svelte2tsx.
+ * Transform a component into a virtual TypeScript file with svelte2tsx. In a program, it lets the
+ * checker resolve the component's imported types and its `<script module>` exports, and what other
+ * modules import from it.
  *
- * Produces a `SvelteVirtualFile` containing the transformed TypeScript content
- * and source map. The virtual file can be included in a TypeScript program
- * (via `createAnalysisProgram({ virtualFiles })`, or the language service's
- * `setFile` in sessions) so that the checker can resolve imported types,
- * `<script module>` exports, and re-exports.
+ * A failure is returned as a diagnostic, whose `file` is still the absolute path
+ * (`normalizeDiagnosticPaths`).
  *
- * Errors at ingest are returned via `diagnostics` rather than thrown:
- * - svelte2tsx throws → `transform_failed`, `virtual: undefined`
- * - source map construction fails → `source_map_failed`, virtual populated
- *
- * Diagnostic file paths are the original `.svelte` source ID; downstream
- * normalization rewrites them to project-root-relative form.
- *
- * @param sourceFile - the Svelte source file with content loaded
- * @returns virtual file data (or `undefined` on transform failure) plus ingest diagnostics
- * @throws Error if Svelte version is below 5 (checked once on first call)
+ * @throws Error when the installed Svelte is older than 5. Only the first call throws. Later ones
+ *   transform anyway.
  */
 export const transformSvelteSource = (sourceFile: SourceFileInfo): TransformResult => {
 	assertSvelteVersion();
@@ -201,13 +165,12 @@ export const transformSvelteSource = (sourceFile: SourceFileInfo): TransformResu
 	const posixId = toPosixPath(sourceFile.id);
 	const diagnostics: Array<Diagnostic> = [];
 	// The first of the component's script tags with a valued `lang` attribute
-	// decides the file, and only `ts` counts (svelte2tsx's fallback also takes
-	// `typescript`; Svelte core doesn't). Reading the located tags' parsed
-	// attributes keeps `lang="ts"` in markup, or on a `<script>` nested in the
-	// template, from flipping a JS component to TS and discarding its JSDoc
-	// prop types. Svelte's own parser is looser here: it enables TypeScript
-	// syntax for the whole file from the first `<script … lang>` it finds
-	// anywhere, nested or not.
+	// decides the file, and only `ts` counts, as in Svelte. Reading the located
+	// tags' parsed attributes keeps `lang="ts"` in markup, or on a `<script>`
+	// nested in the template, from flipping a JS component to TS and discarding
+	// its JSDoc prop types. Svelte's own parser is looser here: it enables
+	// TypeScript syntax for the whole file from the first `<script … lang>` it
+	// finds anywhere, nested or not.
 	const scriptTags = findScriptTags(sourceFile.content).tags;
 	const firstLang = scriptTags
 		.map((tag) => tag.attributes.get('lang'))
@@ -259,33 +222,29 @@ export const transformSvelteSource = (sourceFile: SourceFileInfo): TransformResu
 };
 
 /**
- * svelte2tsx generated identifier names (magic strings from svelte2tsx output).
- * These are implementation details of svelte2tsx that we rely on for props extraction.
+ * The names this module looks for in svelte2tsx's output: the ones svelte2tsx generates, and the
+ * two runes, which it leaves as written. The generated ones aren't an API, so a svelte2tsx release
+ * can change them.
  */
 const SVELTE2TSX_IDENTIFIERS = {
-	/** Type alias containing component props in non-generic components. */
+	/** The type alias of an untyped or inline-typed `$props()`. */
 	COMPONENT_PROPS: '$$ComponentProps',
-	/** Function containing props type in generic components. */
+	/** The function that wraps the instance script and the template. */
 	RENDER_FUNCTION: '$$render',
-	/** Class declaration for generic components. */
+	/** A class that only a generic component has. */
 	RENDER_CLASS: '__sveltets_Render',
-	/** Function call marking bindable props. */
+	/** Called with the names of the `$bindable()` props, in a runes component. */
 	BINDINGS_FUNCTION: '__sveltets_$$bindings',
-	/** Identifier for `$props()` rune. */
 	PROPS_RUNE: '$props',
-	/** Identifier for `$bindable()` rune. */
 	BINDABLE_RUNE: '$bindable'
 } as const;
 
-/**
- * Lazily validated Svelte major version.
- * `null` = not yet checked, `number` = validated major version.
- */
+/** The installed Svelte's major version, `null` until `assertSvelteVersion` reads it. */
 let svelteMajorVersion: number | null = null;
 
 /**
- * Assert Svelte 5+ is installed (lazy, runs once on first use).
- * Throws a clear error message if an older version is detected.
+ * Throw when the installed Svelte is older than 5. Only the first call checks, so after a throw the
+ * next call passes.
  */
 const assertSvelteVersion = (): void => {
 	if (svelteMajorVersion !== null) return;
@@ -299,27 +258,16 @@ const assertSvelteVersion = (): void => {
 	}
 };
 
-/**
- * The svelte2tsx landmarks that component analysis reads.
- *
- * Everything the synthesized `ComponentDeclarationJson` needs — generics,
- * source line, doc comment — keys off these three nodes, so they're located in
- * one pass and the virtual's layout is described in one place.
- */
+/** The parts of a virtual that component analysis reads. */
 interface ComponentNodes {
-	/** `function $$render()`, whose body is the instance `<script>`. */
+	/** `function $$render()`, whose body holds the instance script and the template. */
 	renderFunction?: ts.FunctionDeclaration;
-	/**
-	 * The object `$$render` returns (`{props: …, slots: …, bindings: …, …}`):
-	 * where svelte2tsx's legacy-or-runes reading, a legacy component's default
-	 * slot, and its props are read.
-	 */
+	/** The object `$$render` returns: `{props: …, slots: …, bindings: …, …}`. */
 	renderReturn?: ts.ObjectLiteralExpression;
 	/** `class __sveltets_Render`, emitted for generic components. */
 	renderClass?: ts.ClassDeclaration;
 }
 
-/** Locate the svelte2tsx landmarks in a transformed source. */
 const findComponentNodes = (virtualSource: ts.SourceFile): ComponentNodes => {
 	const nodes: ComponentNodes = {};
 	for (const statement of virtualSource.statements) {
@@ -355,8 +303,8 @@ const renderReturnValue = (nodes: ComponentNodes, name: string): ts.Expression |
 /**
  * How svelte2tsx read a component:
  *
- * - `'legacy'` — runes-less: its exported bindings are props, its default slot
- *   renders children
+ * - `'legacy'` — its exported bindings are props, its default slot renders
+ *   children
  * - `'runes'` — its props come from `$props()` alone, and an exported binding
  *   is an instance export
  * - `'unrecognized'` — the virtual doesn't say, so nothing is assumed
@@ -364,21 +312,15 @@ const renderReturnValue = (nodes: ComponentNodes, name: string): ts.Expression |
 type RenderMode = 'legacy' | 'runes' | 'unrecognized';
 
 /**
- * Classify how svelte2tsx read the component, legacy or runes.
+ * Whether svelte2tsx read the component as legacy or runes. The `bindings` value that `$$render`
+ * returns says: a string literal for legacy, and a `__sveltets_$$bindings` call for runes. The
+ * call is matched by name. If svelte2tsx starts writing something else there, the result is
+ * `'unrecognized'`, which `resolveExportLetPropsAnchor` reports, instead of a legacy component
+ * passing for a runes one and losing its props with no warning.
  *
- * This is svelte2tsx's classification, not the compiler's: analysis never
- * sees the compiler's `runes` option, and svelte2tsx decides from the source
- * alone (a rune in the script or template, or `<svelte:options runes />`). It
- * records the decision in the `bindings` value `$$render` returns: a string
- * literal (`bindings: ""`) for a legacy component, a `__sveltets_$$bindings`
- * call (`bindings: __sveltets_$$bindings('a')`) for a runes one.
- * Template-only components and rune-free scripts read as legacy.
- *
- * The one mode signal, read once per component: the legacy props path and
- * the default-slot rule both take it. The runes arm matches the callee by name, not any call, so a
- * svelte2tsx that starts writing something else there is `'unrecognized'`
- * and gets reported, instead of passing for runes and silently dropping a
- * legacy component's props. A missing value is `'unrecognized'` too.
+ * This isn't always the compiler's answer. Analysis never sees the compiler's `runes` option, and
+ * svelte2tsx recognizes fewer runes: a component whose only rune is `$inspect`, or is in its
+ * `<script module>`, reads as legacy.
  */
 const classifyRenderMode = (nodes: ComponentNodes): RenderMode => {
 	const bindings = renderReturnValue(nodes, 'bindings');
@@ -395,17 +337,12 @@ const classifyRenderMode = (nodes: ComponentNodes): RenderMode => {
 };
 
 /**
- * Whether a legacy component has a default slot, read off the type of the
- * `slots` value `$$render` returns. That covers a template `<slot />` and a
- * declared `$$Slots`, with props or without, with a script or template-only.
- * A named slot alone doesn't count.
+ * Whether a legacy component has a default slot, by its declared `$$Slots`, or without one by a
+ * `<slot />` in its template. It is also `false` when the virtual has no `slots` value or the
+ * checker throws.
  *
- * The caller asks only for a component svelte2tsx read as legacy
- * (`classifyRenderMode`): a runes component declares what it accepts through
- * its `children` prop, and a `<slot />` there is ignored. An unrecognized
- * mode isn't read either.
- *
- * @returns `false` too when the virtual has no recognized `slots` value or the checker throws
+ * Ask only about a component that `classifyRenderMode` reads as `'legacy'`. A runes component
+ * accepts children through its `children` prop, and a `<slot />` in one doesn't count.
  */
 const hasDefaultSlot = (nodes: ComponentNodes, checker: ts.TypeChecker): boolean => {
 	const slots = renderReturnValue(nodes, 'slots');
@@ -418,13 +355,8 @@ const hasDefaultSlot = (nodes: ComponentNodes, checker: ts.TypeChecker): boolean
 };
 
 /**
- * Extract generic type parameters from Svelte component.
- *
- * svelte2tsx preserves generic parameters from the component's `generics`
- * attribute on both the `$$render` function and the `__sveltets_Render` class.
- * The class wins when both carry them — it's the later declaration.
- *
- * @returns array of `GenericParamJson`, or undefined if no generics found
+ * The component's type parameters, from its `generics` attribute or its `$$Generic` types.
+ * svelte2tsx writes them on both the class and `$$render`.
  */
 const extractGenericParams = (
 	nodes: ComponentNodes,
@@ -439,10 +371,9 @@ const extractGenericParams = (
 };
 
 /**
- * Map a virtual position to the original `.svelte` position via the source
- * map, or `undefined` when unmappable. Takes trace-mapping's input convention
- * (1-based line, 0-based column) and returns 1-based line and column — the
- * one owner of the ±1 conversion; callers choose their own fallback.
+ * Map a virtual position to the original `.svelte` position, or `undefined` when nothing maps it.
+ * The input is as trace-mapping takes it, a 1-based line and a 0-based column. Both are 1-based in
+ * the result.
  */
 const mapSourcePosition = (
 	sourceMap: SourceMap,
@@ -454,15 +385,13 @@ const mapSourcePosition = (
 };
 
 /**
- * Map a virtual file node's position back to the original `.svelte` file.
+ * The 1-based position of a virtual's node in the original `.svelte` file. It is `undefined`
+ * without a source map, or when nothing maps the node. A node that svelte2tsx made up can still map
+ * to nearby source, as `$$render` does.
  *
- * Diagnostics take this form: publishing the virtual's own coordinates under
- * the original-source `file` is actively misleading, the same rule
- * `remapVirtualDiagnosticPositions` applies to extractor diagnostics. Callers
- * populating `sourceLine` take `mapVirtualPositionWithFallback` instead.
- *
- * @returns mapped `{line, column}` (1-based), or `undefined` when there is no
- *   source map or the position is unmappable (a node svelte2tsx synthesized)
+ * A diagnostic takes this one and leaves its position out when there is none, since it names the
+ * original file, where a line of the virtual would mislead. A module export's `sourceLine` takes
+ * `mapVirtualPositionWithFallback`.
  */
 const mapVirtualPosition = (
 	node: ts.Node,
@@ -475,15 +404,8 @@ const mapVirtualPosition = (
 };
 
 /**
- * `mapVirtualPosition` with the virtual's own coordinates as the fallback.
- *
- * `sourceLine` has no absent form — an unmapped one keeps the virtual line
- * `analyzeExports` already assigned — so the fallback re-states what the field
- * would hold anyway and the assignment stays unconditional. Diagnostics want
- * the opposite (absence over a misleading line) and take
- * `mapVirtualPosition`.
- *
- * @returns mapped `{line, column}` (1-based), else the virtual's own
+ * `mapVirtualPosition` with the virtual's own position as the fallback. That is the line a
+ * declaration already has from `analyzeExports`, so an unmapped `sourceLine` stays as it was.
  */
 const mapVirtualPositionWithFallback = (
 	node: ts.Node,
@@ -505,12 +427,8 @@ const isVirtualTypedefTag = (
 	node.getSourceFile() === virtualSource;
 
 /**
- * Extract the original source line for the component's `<script>` tag.
- *
- * Maps the `$$render` function's position back to the original `.svelte` file
- * via the source map. Falls back to line 1 when no source map is available or
- * the mapping fails — the component declaration's own line, so an unmappable
- * one points at the top of the file rather than into the virtual.
+ * The component's line in the original `.svelte` file: its instance `<script>`, else the end of its
+ * `<script module>`. It is 1 for a component with neither, or without a source map.
  */
 const extractComponentSourceLine = (
 	nodes: ComponentNodes,
@@ -522,40 +440,21 @@ const extractComponentSourceLine = (
 };
 
 /**
- * Extract the content of the component's instance `<script>` from Svelte
- * source: the top-level one that isn't a module script (`<script module>`,
- * `<script context="module">`). A commented-out script doesn't count, and
- * neither does one nested in the template (`<svelte:head>`, an element, a
- * block), which is an ordinary element.
+ * The content of a component's instance `<script>`, the one of its script tags that isn't a module
+ * script. `undefined` without one.
  *
- * Locates the tags itself on every call (`findScriptTags`), parsing the
- * template when the scan can't prove them top-level.
- *
- * @returns the script tag content, or undefined if the source has no instance script
+ * Each call finds the tags again (`findScriptTags`), which can parse the template.
  */
 export const extractScriptContent = (svelteSource: string): string | undefined =>
 	findScriptTags(svelteSource).tags.find((tag) => !isModuleScript(tag.attributes))?.content;
 
-/**
- * Extract the content of the component's module `<script>` from Svelte source.
- *
- * Counterpart of `extractScriptContent`: matches only the module script, under
- * the same top-level rule and at the same per-call cost, so the two partition
- * a source's script tags consistently.
- *
- * @returns the module script tag content, or undefined if no module script is found
- */
+/** The content of a component's `<script module>`, the counterpart of `extractScriptContent`. */
 export const extractModuleScriptContent = (svelteSource: string): string | undefined =>
 	findScriptTags(svelteSource).tags.find((tag) => isModuleScript(tag.attributes))?.content;
 
 /**
- * Parse script-tag content as standalone TypeScript for syntactic scans.
- *
- * TS is a syntactic superset of both script langs, so the parse serves JS
- * scripts too. Parents are set so consumers can call `getStart()` freely.
- * Shared by `extractSvelteModuleComment` and the legacy-export scan
- * (`scanLegacyExports`) — `analyzeSvelteModule` parses the instance script once
- * and hands the result to both.
+ * Parse a script's content by itself, to read its syntax. It is parsed as TypeScript whatever the
+ * script's language. Parents are set, which `getStart()` needs.
  */
 const parseScriptContent = (scriptContent: string): ts.SourceFile =>
 	ts.createSourceFile('script.ts', scriptContent, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
@@ -599,20 +498,9 @@ const dedentHtmlComment = (rawContent: string): string => {
 };
 
 /**
- * Extract and parse the `@module` comment from HTML comments in Svelte source.
- *
- * Scans all `<!-- ... -->` comments for one containing `@module` at the
- * start of a line. This allows `@component` and `@module` to coexist as
- * separate HTML comments. Works for template-only components.
- *
- * The lines' common indentation is stripped (`dedentHtmlComment`), then the
- * text parses through `parseModuleComment`, the parser a script's module
- * comment uses, so tags read the same in either form (a `*\/` in the HTML
- * text survives intact).
- *
- * @param svelteSource - the full Svelte source code
- * @returns the parsed module comment, or undefined if no `@module` HTML
- *   comment is found or it holds nothing but `@module`
+ * The module comment that a component has in HTML: the first `<!-- … -->` with a line starting
+ * `@module`, parsed as a script's is (`parseModuleComment`). `undefined` without one, and when that
+ * comment holds nothing but the tag.
  */
 export const extractHtmlModuleComment = (svelteSource: string): TsdocParsedComment | undefined => {
 	for (const { content } of findHtmlComments(svelteSource)) {
@@ -623,15 +511,8 @@ export const extractHtmlModuleComment = (svelteSource: string): TsdocParsedComme
 };
 
 /**
- * Extract module-level comment from Svelte script content.
- *
- * Parses the script content as TypeScript and delegates to `extractModuleComment`
- * for the shared `@module` tag detection logic. Works on either script's
- * content — instance `<script>` and `<script module>` (see
- * `extractScriptContent`/`extractModuleScriptContent`).
- *
- * @param scriptContent - the content of a `<script>` or `<script module>` tag
- * @returns the parsed module comment, or undefined if none is found
+ * The module comment in the content of a component's `<script>` or `<script module>`, found as a
+ * TypeScript module's is (`extractModuleComment`).
  */
 export const extractSvelteModuleComment = (scriptContent: string): TsdocParsedComment | undefined =>
 	extractModuleComment(parseScriptContent(scriptContent));
@@ -640,14 +521,12 @@ export const extractSvelteModuleComment = (scriptContent: string): TsdocParsedCo
 const COMPONENT_TAG_LINE = /^(\s*)@component\b[ \t]*/;
 
 /**
- * The HTML component comment: the first HTML comment with a line starting
- * `@component`, the rule `@module` follows. A backticked or mid-prose mention
- * doesn't count.
+ * The HTML comment that documents the component: the first with a line starting `@component`. A
+ * mention within a line doesn't count.
  *
- * svelte2tsx, and so editor hover, picks differently: the *last* HTML comment
- * containing `@component` anywhere (`svelte2tsxComponentComment`), which
- * `analyzeSvelteModule` warns about as `component_comment_mismatch` when the
- * two disagree.
+ * svelte2tsx picks by a looser rule (`svelte2tsxComponentComment`), and
+ * `component_comment_mismatch` warns when the two differ, unless a JSDoc in the instance script
+ * supplies the doc.
  */
 const findHtmlComponentComment = (comments: ReadonlyArray<HtmlComment>): HtmlComment | undefined =>
 	comments.find(({ content }) =>
@@ -656,16 +535,17 @@ const findHtmlComponentComment = (comments: ReadonlyArray<HtmlComment>): HtmlCom
 			.some((line) => COMPONENT_TAG_LINE.test(line))
 	);
 
-/** The comment svelte2tsx documents the component with: the last one containing `@component`. */
+/**
+ * The comment that svelte2tsx documents the component with, and so an editor's hover: the last one
+ * containing `@component` anywhere.
+ */
 const svelte2tsxComponentComment = (
 	comments: ReadonlyArray<HtmlComment>
 ): HtmlComment | undefined => comments.findLast(({ content }) => content.includes('@component'));
 
 /**
- * Parse an HTML component comment with `parseCommentText`, after removing the
- * `@component` tag from each line it starts. Text after the tag on its line
- * stays prose (`<!-- @component A button. -->`), and the lines' common
- * indentation is stripped (`dedentHtmlComment`), as for an HTML module comment.
+ * Parse an HTML component comment, without the `@component` that starts a line. Text after the tag
+ * on its line is prose. `undefined` when the comment documents nothing.
  */
 const parseHtmlComponentComment = (comment: HtmlComment): TsdocParsedComment | undefined => {
 	const text = dedentHtmlComment(comment.content)
@@ -685,20 +565,15 @@ interface ComponentTsdoc {
 }
 
 /**
- * Extract the component-level TSDoc comment.
+ * The component's doc comment: the JSDoc in its instance script, else the HTML `@component`
+ * comment.
  *
- * Two authoring forms reach here, searched in precedence order:
+ * The JSDoc is looked for only in `$$render`, which holds the instance script. The declarations of
+ * a `<script module>` come before it in the virtual, and their JSDoc documents them, not the
+ * component.
  *
- * 1. in-script JSDoc, read from the svelte2tsx output — the instance
- *    `<script>` becomes the body of the `$$render()` function, so the comment
- *    rides the props destructuring (or an earlier statement in that body)
- * 2. the HTML `@component` comment, read from the original source
- *    (`findHtmlComponentComment`), not from the JSDoc svelte2tsx re-emits for
- *    it, since svelte2tsx picks the comment by a looser rule
- *
- * Scoping the in-script search to `$$render` is what keeps `<script module>`
- * out: its declarations hoist above `$$render`, and a whole-file walk would
- * take the first one's JSDoc — which documents that export, not the component.
+ * The HTML comment is the one in the original source. svelte2tsx copies one into the virtual too,
+ * but can pick another (`svelte2tsxComponentComment`).
  */
 const extractComponentTsdoc = (
 	nodes: ComponentNodes,
@@ -718,19 +593,14 @@ const extractComponentTsdoc = (
 };
 
 /**
- * Find the in-script component JSDoc: the first one at or above the `$props()`
- * declaration.
+ * The component's doc comment in its instance script: the first JSDoc on a variable declaration,
+ * down to the `$props()` one. A documented variable above `$props()` therefore supplies it.
  *
- * The anchor is located first and bounds the search, encoding both halves of
- * the precedence rule: a documented local below it — a JSDoc'd `$state`
- * declaration, say — can't pass itself off as the component's own docs, and
- * with no anchor at all the in-script doc slot doesn't exist (the first
- * documented statement in a propless runes component or a legacy `export let`
- * component is some local's doc, not the component's). The HTML `@component`
- * comment is the authoring path for anchorless components.
+ * Below `$props()` a JSDoc is some local's. Without a `$props()` they all are, so a legacy
+ * `export let` component, or one with no props, is documented only by its HTML comment.
  *
- * A JSDoc above the instance script's first import is missed: svelte2tsx
- * hoists imports out of `$$render`, taking their leading comments with them.
+ * A JSDoc above the script's first import is missed, since svelte2tsx moves it out of `$$render`
+ * with the import.
  */
 const findInstanceTsdoc = (
 	renderBody: ts.Block,
@@ -761,26 +631,17 @@ const isPropsDeclaration = (statement: ts.Statement): boolean =>
 	);
 
 /**
- * Search `root` recursively for the first JSDoc-bearing variable declaration.
+ * The first JSDoc on a variable declaration in `root`, at any depth, so one inside a function
+ * counts too. A JSDoc that documents nothing, such as a type annotation alone, is passed over
+ * (`hasDocContent`). It would otherwise hide the HTML `@component` comment.
  *
- * Prop-level JSDoc rides `PropertySignature` nodes, so those are skipped;
- * `parseComment` filters module-level `@module` blocks. Type machinery is
- * gated by `hasDocContent` — a JS component's `/** @type {Props} *\/`
- * annotation (or the one svelte2tsx synthesizes for untyped `$props()`)
- * parses to an empty result and would otherwise claim the doc slot, masking
- * the HTML `@component` fallback.
+ * A JS component can lose its description in two ways. TypeScript attaches only the last JSDoc
+ * block to a declaration, so a description in a block above the one with the type isn't read. And a
+ * block that ends in an object type on one line, `@type {{…}}`, becomes a typedef in svelte2tsx's
+ * output, with the description in it. The HTML comment works in both cases.
  *
- * Two JS-component caveats: a description block written above a separate
- * `/** @type {...} *\/` block never attaches (TypeScript binds only the last
- * block — write docs in the HTML comment, or inside the `@type` block), and
- * svelte2tsx consumes descriptions merged into an inline `@type {{...}}`
- * literal when it rewrites it into a synthesized typedef (the HTML fallback
- * still applies).
- *
- * Typedef blocks aren't skipped here: an instance-script typedef is local to
- * `$$render` and never emitted, and this doc slot is the package's convention
- * rather than a declaration's hover, so the block's prose stays the
- * component's.
+ * A typedef's block is read here, unlike on other declarations. A typedef in the instance script is
+ * documented nowhere, so the prose of its block is taken as the component's.
  */
 const findComponentTsdoc = (
 	root: ts.Node,
@@ -810,30 +671,18 @@ const findComponentTsdoc = (
 };
 
 /**
- * Remap diagnostic positions emitted against svelte2tsx virtuals back to
- * original `.svelte` positions, in place.
+ * Map the positions of diagnostics that point into svelte2tsx virtuals back to the original
+ * `.svelte` files. A position that nothing maps is removed, since a line of the virtual would
+ * mislead.
  *
- * Extractors locate diagnostics via `getNodeLocation`, which reads whatever
- * source file the node lives in — for a `<script module>` declaration that's
- * the virtual. `normalizeDiagnosticPaths` later rewrites `file` to the
- * `.svelte` path but has no position input, so without this pass the published
- * combination is the original file with the virtual's line — actively
- * misleading. Runs over the whole batch keyed by `file`, so a diagnostic
- * emitted against *another* component's virtual (a rename re-export
- * re-analyzes its canonical in the canonical's own source file) remaps through
- * that virtual's map.
+ * Pass every virtual of the program. A module that re-exports from another component can have a
+ * diagnostic in that component's virtual.
  *
- * Must run before `normalizeDiagnosticPaths`, which strips the virtual suffix
- * this pass matches on. An unmappable position (no source map, or a node
- * svelte2tsx synthesized) drops `line`/`column` — absence over a virtual
- * line.
+ * It has to run before `normalizeDiagnosticPaths`, which strips the suffix that marks a virtual.
  *
- * @internal Half of an ordered pair — `finalizeDiagnostics` (in
- * `analyze-core.ts`) owns the order and is the entry point for callers
- * assembling modules themselves through `analyzeModule` /
- * `analyzeSvelteModule`.
+ * @internal `finalizeDiagnostics` runs both in order.
  *
- * @mutates diagnostics - rewrites `line`/`column` on virtual-file entries
+ * @mutates diagnostics - rewrites or removes `line` and `column`
  */
 export const remapVirtualDiagnosticPositions = (
 	diagnostics: Array<Diagnostic>,
@@ -860,9 +709,6 @@ export const remapVirtualDiagnosticPositions = (
 	}
 };
 
-/**
- * Assemble a `ComponentPropJsonInput` from extracted metadata.
- */
 const assemblePropInfo = (
 	propName: string,
 	typeString: string,
@@ -905,19 +751,19 @@ const assemblePropInfo = (
 	return result;
 };
 
-/**
- * Metadata extracted from $props() patterns in svelte2tsx transformed output.
- */
+/** What the instance script says of its `$props()`, read from the virtual. */
 interface PropsMetadata {
-	/** Props marked with `$bindable()`. */
+	/**
+	 * Props marked with `$bindable()`. svelte2tsx lists only the ones named by an identifier, so
+	 * `'a-b': b = $bindable()` is missing.
+	 */
 	bindableProps: Set<string>;
 	/** Default values from the destructuring pattern, keyed by prop name. */
 	propsDefaults: Map<string, string>;
 	/**
-	 * Prop names the `$props()` destructuring pattern binds, in pattern order:
-	 * every element but the `...rest` one, keyed by the prop name (`class` for
-	 * `class: className`), a nested pattern by its top-level name. Empty when
-	 * `$props()` isn't destructured.
+	 * The prop names that the `$props()` destructuring binds, in its order: `class` for
+	 * `class: className`, and `a` for a nested `a: {b}`. The `...rest` element and computed names
+	 * aren't in it. Empty when `$props()` isn't destructured.
 	 */
 	destructuredProps: Array<string>;
 	/** The `let {...} = $props()` declaration (first match), when present. */
@@ -925,10 +771,9 @@ interface PropsMetadata {
 }
 
 /**
- * The prop name an object binding element reads — the property name when the
- * element renames (`class: className`, `'aria-label': label`) or nests
- * (`a: {b}`), else the bound identifier. `undefined` for the rest element and
- * for computed names, which name no statically known prop.
+ * The prop name that an object binding element reads: the property name when the element renames
+ * (`class: className`, `'aria-label': label`) or nests (`a: {b}`), else the bound identifier.
+ * `undefined` for the rest element and for a computed name.
  */
 const bindingElementPropName = (element: ts.BindingElement): string | undefined => {
 	if (element.dotDotDotToken) return undefined;
@@ -939,15 +784,6 @@ const bindingElementPropName = (element: ts.BindingElement): string | undefined 
 	return undefined;
 };
 
-/**
- * Extract all props-related metadata in a single AST traversal: bindables from
- * the `__sveltets_$$bindings(...)` call, the destructured names and defaults
- * from the `$props()` binding pattern, and the `$props()` declaration itself
- * (the anchor `extractPropsViaChecker` resolves the props type from).
- *
- * @param virtualSource - the svelte2tsx transformed TypeScript source
- * @returns combined metadata from single traversal
- */
 const extractPropsMetadata = (virtualSource: ts.SourceFile): PropsMetadata => {
 	const bindableProps: Set<string> = new Set();
 	const propsDefaults: Map<string, string> = new Map();
@@ -1020,44 +856,29 @@ const extractPropsMetadata = (virtualSource: ts.SourceFile): PropsMetadata => {
 // Snippet Detection
 
 /**
- * Whether a checker type is a `Snippet` instantiation, structurally: a named
- * generic instantiation (`referenceSymbolName`) named `Snippet` that carries a
- * call signature — by construction the same shape the `TypeJson` builder
- * classifies as a `Snippet` reference.
+ * Whether a type is a `Snippet`, or an instantiation of any other generic callable of that name.
+ * The type's origin isn't checked.
  *
- * Callers pass the bare type — a union wrapping the `Snippet` reference
- * (optional widening, `| null`) doesn't match, and neither does an
- * intersection (`Snippet<[]> & {...}`); strip or walk members first.
+ * A union or an intersection with a `Snippet` in it doesn't match. Strip `null` and `undefined`
+ * first.
  */
 export const isSnippetType = (type: ts.Type, checker: ts.TypeChecker): boolean =>
 	referenceSymbolName(type, checker) === 'Snippet' && type.getCallSignatures().length > 0;
 
 /**
- * Extract structured parameters from a `Snippet<[...]>` type.
+ * The parameters of a `Snippet<[...]>` type. There are none for a bare `Snippet`, or for one whose
+ * type argument isn't a tuple (`Snippet<any>`). An unnamed parameter is named by its position,
+ * `arg0`.
  *
- * `Snippet` is an interface, so type arguments are on `TypeReference` (accessed
- * via `checker.getTypeArguments`), not on `aliasTypeArguments` (which is only
- * for type aliases).
+ * An optional parameter's type has no `undefined`, even under `exactOptionalPropertyTypes`, where a
+ * property keeps a written one. A rest parameter has the array type, `B[]` for `...rest: B[]`, and
+ * a spread type parameter (`...T`) is `T` itself. Both have `rest` set.
  *
- * Returns full `ParameterJson` input objects (with `optional` and `rest` always set)
- * for runtime consistency with `extractSignatureParameters` in `typescript-extract-shared.ts`.
- * Optional tuple elements are widened to include `undefined` — under
- * `exactOptionalPropertyTypes` too, unlike properties — so the element type
- * is stripped unconditionally via `getTypeSignature` and `optional: true`
- * carries it alone. Rest elements report like rest signature parameters —
- * `rest: true` with the printed array form (`...rest: B[]` carries `B[]`) —
- * and a variadic spread (`...T`) carries the spread type itself, mirroring
- * the structured `typeInfo` tuple (`buildTuple`). Callers pass
- * the bare `Snippet<...>` TypeReference — a union
- * wrapping it (optional widening, `| null`) reports no type arguments.
- *
- * @param aliasRegistry - the analyzed set's alias registry, or `undefined` when
- *   no pre-pass ran — feeds `typeInfo` name recovery like the prop-level tree
- * @param writtenNode - the written annotation the snippet type came from, when
- *   one exists — feeds `typeInfo` name recovery, the same node the caller
- *   hands the prop-level tree so the two projections can't disagree
- * @returns array of parameter info for the snippet's tuple type arguments,
- *   or `[]` for bare `Snippet` / `Snippet<[]>`
+ * @param snippetType - a type that `isSnippetType` accepts. A union with one in it gives no
+ *   parameters
+ * @param aliasRegistry - recovers type names in `typeInfo` (`ExtractContext.aliasRegistry`)
+ * @param writtenNode - the annotation the type came from, which recovers names too. Pass the one
+ *   that the prop's own tree gets, so that the two agree
  */
 export const extractSnippetParameters = (
 	snippetType: ts.Type,
@@ -1097,19 +918,13 @@ export const extractSnippetParameters = (
 };
 
 /**
- * The signature that makes a prop a callback: the first call signature of its
- * type that this project declared, or `undefined` when there is none.
+ * The signature that makes a prop a callback: the first call signature of its type that the project
+ * declares. `ComponentPropJson.returnType` says which props have one.
  *
- * External-origin signatures never count — the rule callable members follow
- * (`populatePropertyMember`). It keeps the non-callbacks among external
- * callables out (`Component`, an intersection of `Snippet`s, a class
- * constructor's call form), and in an intersection of an own signature with an
- * external one it selects the own. A union reports no signature: TypeScript
- * synthesizes one whose parameters intersect the members', which describes
- * none of them.
+ * A union has none. TypeScript gives it a signature whose parameters intersect the members', which
+ * describes none of them.
  *
- * Callers pass the type with `null`/`undefined` stripped, as for
- * `isSnippetType`.
+ * Pass the type without `null` and `undefined`, as for `isSnippetType`.
  */
 const localCallSignature = (type: ts.Type, ctx: ExtractContext): ts.Signature | undefined =>
 	type.isUnion()
@@ -1117,17 +932,12 @@ const localCallSignature = (type: ts.Type, ctx: ExtractContext): ts.Signature | 
 		: type.getCallSignatures().find((sig) => !isExternalSignature(sig, ctx.isExternalFile));
 
 /**
- * Check if a return type string matches svelte2tsx's snippet return type pattern.
- *
- * svelte2tsx transforms exported snippets into arrow functions with
- * `ReturnType<import('svelte').Snippet>` as the return type annotation.
- * The resolved return type includes `unique symbol` (from Svelte's non-exported
- * `SnippetReturn` unique symbol) intersected with the branded render message.
- * We match on both parts to avoid false positives — the branded message alone
- * could theoretically be crafted by user code, but the `unique symbol` intersection
- * cannot since `SnippetReturn` is not exported from svelte.
+ * Whether a printed return type is the one of an exported snippet, which svelte2tsx turns into a
+ * function returning `ReturnType<import('svelte').Snippet>`. A function that an author annotates
+ * with that type matches too.
  */
 export const isSnippetReturnType = (returnType: string): boolean => {
+	// both parts, since user code can write the message alone
 	return (
 		returnType.includes('{@render ...} must be called with a Snippet') &&
 		returnType.includes('unique symbol')
@@ -1135,17 +945,14 @@ export const isSnippetReturnType = (returnType: string): boolean => {
 };
 
 /**
- * Turn the function declaration svelte2tsx makes of an exported snippet back
- * into a `kind: 'snippet'`, in place; any other declaration is left alone.
+ * Turn the function that svelte2tsx makes of an exported snippet back into a `'snippet'`. Any other
+ * declaration is left alone.
  *
- * svelte2tsx transforms `{#snippet}` + export into an arrow function whose
- * return type is `ReturnType<import('svelte').Snippet>` (`isSnippetReturnType`),
- * so the checker-backed extraction sees a function with svelte2tsx's types.
- * Runs wherever such a declaration can surface: a component's own module
- * exports, and an alias another module synthesizes when it re-exports the
- * snippet from a component that emits no module of its own.
+ * Such a function turns up among a component's own exports, and in another module that re-exports
+ * the snippet under an alias.
  *
- * @mutates declaration - sets `kind` and `typeSignature`, drops the return and overload fields
+ * @mutates declaration - sets `kind` and `typeSignature`, and drops the return, `this`, and
+ *   overload fields
  */
 export const reclassifySnippetDeclaration = (declaration: DeclarationJsonBuild): void => {
 	if (declaration.kind !== 'function' || !declaration.returnType) return;
@@ -1164,16 +971,11 @@ export const reclassifySnippetDeclaration = (declaration: DeclarationJsonBuild):
 };
 
 /**
- * Synthesize a `Snippet<[...]>` type string from structured parameters.
+ * Print a snippet's type from its parameters, such as `Snippet<[a: number, b?: string]>`. An
+ * optional parameter prints without the `| undefined` that the checker would add.
  *
- * Used for `kind: 'snippet'` declarations where the raw svelte2tsx type
- * is implementation noise. Renders the normalized form — an optional parameter
- * as `b?: number`, matching the structured parameter fields rather than the
- * checker's widened `b?: number | undefined`, and a rest parameter with its
- * `...` marker (Svelte compile-errors rest parameters in `{#snippet}`, but
- * analysis never runs that check — svelte2tsx passes them through, so the
- * invalid-but-parseable case renders faithfully rather than dropping the
- * marker).
+ * A rest parameter keeps its `...`. Svelte rejects one in a `{#snippet}`, but svelte2tsx lets it
+ * through.
  */
 export const synthesizeSnippetTypeSignature = (parameters: Array<ParameterJsonInput>): string => {
 	const inner = parameters
@@ -1185,15 +987,10 @@ export const synthesizeSnippetTypeSignature = (parameters: Array<ParameterJsonIn
 // Checker-Backed Analysis
 
 /**
- * Detect whether the props type accepts a `Snippet`-typed `children` prop.
+ * Whether the props type has a `Snippet` as its `children`, or as a member of a union or
+ * intersection there. `children` counts when a package's type declares it too.
  *
- * Resolves the `children` symbol on the (unfiltered) props type, strips
- * `null`/`undefined` (unconditionally, matching the prop-extraction path), and
- * checks the resulting type — including each branch of a union, and
- * intersection branches (`Snippet<[]> & X`) inside or outside one — against
- * `isSnippetType`. Returns `false` for non-Snippet `children` (e.g.
- * `string`) and emits a `svelte_prop_failed` warning when type resolution
- * throws so the false negative is observable.
+ * When the checker throws on its type, this warns `svelte_prop_failed` and returns `false`.
  */
 const detectChildrenSnippet = (
 	propsType: ts.Type,
@@ -1243,7 +1040,6 @@ const detectChildrenSnippet = (
  * differences, absent on the runes path.
  */
 interface PropsAnchor {
-	/** The props type. */
 	type: ts.Type;
 	/**
 	 * The node the type was read from, in the component's own virtual. Property
@@ -1275,22 +1071,17 @@ interface PropsAnchor {
 	 */
 	isProp?: (name: string) => boolean;
 	/**
-	 * Optional prop names, replacing the type's own optionality. Set when the
-	 * type can't carry it: a legacy JS component's props object, whose every
-	 * property reads as required.
+	 * Optional prop names, replacing the type's own optionality. Set for an `'untyped'` legacy
+	 * props value (`LegacyPropsAnchor.kind`), whose every property reads as required.
 	 */
 	optionalNames?: ReadonlySet<string>;
 }
 
 /**
- * Resolve the props anchor of a runes component: the type of its `$props()`
- * declaration, with the destructuring's names and defaults and the
- * `$bindable()` props.
- *
- * Emits `svelte_prop_failed` when the declaration names a type the checker
- * throws on.
- *
- * @returns the anchor, or `undefined` when the declaration carries no type or it doesn't resolve
+ * The props anchor of a component with a `$props()` declaration. It is `undefined` when the
+ * declaration has no type, such as an undestructured `let props = $props()`, or when the checker
+ * throws on the type. The throw is reported as `svelte_prop_failed` only when the type is a plain
+ * name.
  */
 const resolveRunesPropsAnchor = (
 	metadata: PropsMetadata,
@@ -1303,10 +1094,9 @@ const resolveRunesPropsAnchor = (
 	// the author's `@type {Props}`, or the `@type {$$ComponentProps}`
 	// typedef svelte2tsx synthesizes for untyped destructuring. The JSDoc
 	// type participates in checking because JS-lang virtuals parse with
-	// `ScriptKind.JS` (see `SvelteVirtualFile.scriptKind`). TS virtuals
-	// never reach the fallback — svelte2tsx synthesizes a real annotation
-	// (`$$ComponentProps`) even for untyped `$props()` — so a stray JSDoc
-	// `@type` on a TS component is ignored, not honored.
+	// `ScriptKind.JS` (see `SvelteVirtualFile.scriptKind`). In a TS virtual
+	// svelte2tsx synthesizes a real annotation (`$$ComponentProps`) for an
+	// untyped destructuring, and a stray JSDoc `@type` is ignored, not honored.
 	const typeNode = propsDeclaration.type ?? ts.getJSDocType(propsDeclaration);
 	if (!typeNode) return undefined;
 	// Type and node are both-or-neither — the node is what
@@ -1341,30 +1131,19 @@ const resolveRunesPropsAnchor = (
 };
 
 /**
- * Resolve the props anchor of a component with no `$props()` declaration: the
- * `export let` props of one svelte2tsx read as legacy.
+ * The props anchor of a component without a `$props()` declaration, from its `export let` props.
+ * `undefined` when it has none.
  *
- * Joins the two legacy readings: the scan of the original instance script
- * (`scanLegacyExports`: names, order, defaults, accessors), which svelte2tsx
- * can't supply since it rewrites the `export` modifier away, and the checker
- * anchor in the `$$render` return (`resolveLegacyPropsAnchor`: the type).
+ * It joins two readings. The original instance script gives the names, order, defaults, and
+ * accessors (`scanLegacyExports`), since svelte2tsx rewrites the `export` away. The virtual gives
+ * the types (`resolveLegacyPropsAnchor`). A component that svelte2tsx read as runes isn't scanned,
+ * since its exported bindings are instance exports.
  *
- * A component read as runes isn't scanned: it has no props without
- * `$props()`, and its exported bindings are instance exports.
+ * When the render mode or the `props` value isn't recognized, no prop is documented, and each
+ * exported one is reported as `svelte_prop_failed`. The known causes are the scripts that
+ * svelte2tsx reads otherwise than Svelte does (`findScriptTags`).
  *
- * Emits a `svelte_prop_failed` per scanned export when there's nothing to
- * type them from, refusing rather than guessing: the mode is unrecognized
- * (the exports look like props, but nothing says the component is legacy), or
- * the props value is. The latter includes the empty value svelte2tsx writes
- * when it found no exports where the scan did. The known case is a script
- * closed with whitespace before the `>` (`</script >`): Svelte's parser and
- * `findScriptTags` take it, svelte2tsx's own tag matcher doesn't, so its
- * virtual doesn't have the instance script as written, and the message names
- * that cause beside a version mismatch.
- *
- * @param instanceScript - the instance script's tag and parsed content, when the component has one
- * @param svelteSource - the original Svelte source, for diagnostic lines
- * @returns the anchor, or `undefined` when the script exports no props or they were refused
+ * @param svelteSource - the original source, for the lines of the diagnostics
  */
 const resolveExportLetPropsAnchor = (
 	renderMode: RenderMode,
@@ -1422,10 +1201,11 @@ const resolveExportLetPropsAnchor = (
 };
 
 /**
- * Extract props from svelte2tsx output using the TypeScript checker.
+ * Read a component's props from the type in `anchor`. `ComponentDeclarationJson.props` says which
+ * properties are props, and in what order.
  *
- * Reads the props type off `anchor`, which the checker resolved, so imported
- * types that aren't locally defined are included.
+ * A prop whose type the checker throws on is typed `any`, with a `svelte_prop_failed` warning. A
+ * type that doesn't resolve, such as a missing import, gets no warning.
  */
 const extractPropsViaChecker = (
 	virtualSource: ts.SourceFile,
@@ -1656,48 +1436,37 @@ const extractPropsViaChecker = (
 };
 
 /**
- * Analyze a Svelte module using checker-backed analysis.
+ * Analyze a component and its `<script module>` exports. The program has to hold the component's
+ * virtual (`transformSvelteSource`).
  *
- * Requires the svelte2tsx virtual output to be included in the TypeScript program
- * (via `createAnalysisProgram({ virtualFiles })`, or the language service's
- * `setFile` in sessions). Provides full type resolution for:
- * - Imported prop types (`let {x}: ImportedProps = $props()`)
- * - `<script module>` exports (constants, types, re-exports)
- * - Star exports and re-exports from Svelte files
+ * The exports are read from the virtual as a TypeScript module's are (`analyzeExports`), without
+ * what svelte2tsx generates, and an exported snippet becomes a `'snippet'`. Their lines are mapped
+ * back to the original source, except for some that keep their line in the virtual, such as a
+ * namespace, a destructured export, and a local declaration exported only under another name.
  *
- * Mirrors the numbered steps in the body:
+ * The component's own declaration comes first. It is put together from:
  *
- * 1. `analyzeExports` on the virtual collects `<script module>` exports,
- *    re-exports, and star exports
- * 2. svelte2tsx internals are filtered (`isSvelte2tsxGeneratedExport`) and
- *    exported snippets reclassified to `kind: 'snippet'` (`isSnippetReturnType`);
- *    2b remaps module-level `sourceLine`s to the original `.svelte` source
- * 3. the component declaration is synthesized: props via `extractPropsViaChecker`
- *    from the component's `PropsAnchor` (`resolveRunesPropsAnchor` for a
- *    `$props()` declaration, else `resolveExportLetPropsAnchor` for a legacy
- *    component's exports), `acceptsChildren` from a `Snippet`-typed `children`
- *    prop, template use (`__sveltets_2_ensureSnippet`) or, failing those, a
- *    legacy component's default slot (`hasDefaultSlot`), the custom properties read
- *    at transform (`SvelteVirtualFile.css`), plus generics, doc comment, and
- *    source line from the landmarks `findComponentNodes` locates
- * 4. the module comment is read from the original source
- * 5. declarations combine, component first
- * 6. dependencies are extracted
+ * - its props type, from `$props()` or from a legacy component's `export let` props (`PropsAnchor`)
+ * - `acceptsChildren`, set by a `Snippet` typed `children` prop, by a template that renders
+ *   `children` or a name that starts with it, or by a legacy component's default slot
+ * - its doc comment, the instance script's JSDoc before the HTML `@component` comment
+ * - its custom properties (`SvelteVirtualFile.css`), with the `@cssprop` tags of that doc comment
  *
- * @param sourceFile - the original Svelte source file
- * @param modulePath - module path relative to source root; feeds
- *   `ModuleJson.path` and the component name, never `Diagnostic.file` (which
- *   is project-root-relative — a different base)
- * @param checker - TypeScript type checker (from the program containing virtual files)
- * @param options - module source options for path extraction
- * @param diagnostics - diagnostics collector for non-fatal issues
- * @param program - TypeScript program containing the virtual file
- * @param virtualFile - pre-transformed virtual file data
- * @param aliasRegistry - the analyzed set's alias registry (see `buildAliasRegistry`), or `undefined` when no pre-pass ran
- * @param isEmittedFile - whether a file emits a module this pass (see `IsEmittedFile`); defaults to `isSource`
- * @param fileExists - whether a path exists, owned content included (see `SvelteFileStatus`); defaults to the disk
- * @returns module analysis with declarations, re-exports, and star exports;
- *   `undefined` if the virtual file is not found in the program
+ * The module comment is the instance script's, else the one in `<script module>`, else the HTML
+ * one. A comment with no field for the module, such as one that holds only a misplaced tag, gives
+ * way to a later one that has some.
+ *
+ * Diagnostics are appended with absolute paths, and some with positions in the virtual.
+ * `finalizeDiagnostics` turns both into what a result carries.
+ *
+ * @param modulePath - relative to the source root, for `ModuleJson.path` and the component's name
+ * @param aliasRegistry - from `buildAliasRegistry`. Without one, `typeInfo` recovers a type's name
+ *   only from a written annotation
+ * @param isEmittedFile - defaults to `isSource`
+ * @param fileExists - defaults to the disk, which misses a file that is only in memory
+ * @returns `undefined` when the program doesn't hold the virtual, which a `module_skipped` reports
+ *
+ * @mutates diagnostics - appends what the analysis warns about
  */
 export const analyzeSvelteModule = (
 	sourceFile: SourceFileInfo & { dependents?: ReadonlyArray<string> },
@@ -2003,7 +1772,8 @@ export const analyzeSvelteModule = (
 	// query, like the other per-component warnings
 	const css = virtualFile.css ?? analyzeComponentCss(sourceFile.content);
 	const csspropTags = componentTsdoc?.tsdoc.cssProperties ?? [];
-	// the winning doc comment's range in the original source, where its tags sit
+	// the range to look for the tags in: the HTML comment, or the whole instance
+	// script for a JSDoc
 	const [docStart, docEnd] =
 		componentTsdoc?.source === 'script'
 			? instanceScript

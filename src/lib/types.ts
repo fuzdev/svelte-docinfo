@@ -118,9 +118,9 @@ const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
  * the alias as its `text`, or a `reference` as a written type argument or property type, or
  * wherever an annotation gives it type arguments (`HandlerG<string>`). TypeScript forgets some
  * aliases, such as one over a conditional or indexed access type
- * (`type Foo = z.infer<typeof Foo>`). The tree gets such a name back from the annotation, or where there is none from the
- * analyzed modules' exported aliases. It is then a `reference` to that name, without the members. A
- * name imported under another is given as exported.
+ * (`type Foo = z.infer<typeof Foo>`). The tree gets such a name back from the annotation, or where
+ * there is none from the analyzed modules' exported aliases. It is then a `reference` to that name,
+ * without the members. A name imported under another is given as exported.
  *
  * **Member order**: a union's members are in the order written, in the alias's definition or else
  * the annotation, with `null` and `undefined` last. Where the union isn't written out (an inferred
@@ -491,8 +491,8 @@ const ComponentPropJsonEntries = {
 	/** Structured type; absent when `type` is the whole story (see `TypeJson`). */
 	typeInfo: s.optional(TypeJson),
 	/**
-	 * Whether the props type makes the prop optional. A required prop can still have a
-	 * `defaultValue`.
+	 * Whether the prop can be left out, by the props type, or by having an initializer in a legacy
+	 * component whose props have no type. A required prop can still have a `defaultValue`.
 	 */
 	optional: s.with_default(s.boolean, false),
 	/**
@@ -1158,8 +1158,8 @@ const ComponentDeclarationJsonEntries = {
 	 * The package types whose properties are left out of `props`, such as the
 	 * `HTMLButtonAttributes` a component forwards, wherever the props type reaches them: as the
 	 * whole annotation, in a union or intersection, or through an interface's `extends`. One stays
-	 * listed when some of its properties are in `props` because the `$props()` destructuring names
-	 * them.
+	 * listed when some of its properties are in `props` because the `$props()` destructuring or an
+	 * `export let` names them.
 	 *
 	 * Entries are written as in `TypeDeclarationJson.externalTypes`, and a utility type over a mix
 	 * of project and package types is missing here too. The component's own type parameters stay in
@@ -1167,18 +1167,21 @@ const ComponentDeclarationJsonEntries = {
 	 */
 	externalTypes: s.with_default_fn(s.array(s.string), () => []),
 	/**
-	 * The component's props, in source order.
+	 * The component's props, in source order within a file. Props whose types come from several
+	 * files are grouped by file, in path order.
 	 *
 	 * A package type's properties are left out (`externalTypes` names the type), except the ones
 	 * the `$props()` destructuring names: `type` in
 	 * `let {type = 'button', ...rest}: HTMLButtonAttributes = $props()`. Those come after the
-	 * others, in destructuring order.
+	 * others, in destructuring order. A legacy component's `export let` props come first, in the
+	 * order of their exports, and one that a package type declares is kept too.
 	 */
 	props: s.with_default_fn(s.array(ComponentPropJson), () => []),
 	/**
 	 * Whether the component accepts children: it has a snippet-typed `children` prop, even one from
-	 * a package type that `props` leaves out, uses `children` in its template, or is a legacy
-	 * component with a default slot. A runes component's `<slot />` doesn't set it.
+	 * a package type that `props` leaves out, renders `children` by name in its template
+	 * (`{@render children()}`), or is a legacy component with a default slot. A runes component's
+	 * `<slot />` doesn't set it.
 	 */
 	acceptsChildren: s.with_default(s.boolean, false),
 	/**
@@ -1207,8 +1210,8 @@ const ComponentDeclarationJsonEntries = {
 	 */
 	cssCustomProperties: s.with_default_fn(s.array(ComponentCssPropertyJson), () => []),
 	/**
-	 * `'js'` when no `<script>` has `lang="ts"`, a component without a script included. Absent for
-	 * TypeScript.
+	 * `'js'` unless the first of the component's own script tags that has a `lang` says `ts`. A
+	 * component without a script is `'js'` too. Absent for TypeScript.
 	 */
 	lang: s.optional(s.literals(['js']))
 };

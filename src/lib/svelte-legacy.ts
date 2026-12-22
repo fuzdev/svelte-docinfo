@@ -1,19 +1,13 @@
 /**
- * Legacy (runes-less) Svelte component support: props declared with
- * `export let` instead of `$props()`.
+ * Props declared with `export let`, the legacy syntax that Svelte 5 still accepts.
  *
- * Still-legal syntax under Svelte 5, with no `$props()` declaration for prop
- * extraction to anchor on. This module supplies the two things that replace
- * it, and nothing else: a syntactic scan of the original instance script
- * (`scanLegacyExports`) and the checker anchor in the svelte2tsx virtual
- * (`resolveLegacyPropsAnchor`). `analyzeSvelteModule` hands the result to the
- * same prop extraction the runes path uses, so filtering, types, callbacks,
- * and JSDoc are shared.
+ * A legacy component has no `$props()` declaration to read its props from. Two readings replace it:
+ * a syntactic scan of the original instance script (`scanLegacyExports`), and the `props` value in
+ * the svelte2tsx virtual, which has the types (`resolveLegacyPropsAnchor`). `svelte.ts` joins them,
+ * and extracts the props as it does a runes component's.
  *
- * What a legacy component documents: its props, all of them bindable (any
- * `export let` can be bound). Slots and events aren't modeled here; a default
- * slot sets `acceptsChildren` in `svelte.ts`, which covers legacy components
- * with no props too.
+ * Events, named slots, and slot props aren't modeled. A default slot sets `acceptsChildren`, in
+ * `svelte.ts`.
  *
  * @internal
  *
@@ -26,9 +20,12 @@ import ts from 'typescript';
 export interface LegacyProp {
 	/** Exported prop name (the rename in the `export {a as b}` form). */
 	name: string;
-	/** Offset of the export within the script content; the caller owns line mapping. */
+	/** Offset, within the script's content, of the exported name or its export clause entry. */
 	pos: number;
-	/** Whether the binding has an initializer, which makes the prop optional. */
+	/**
+	 * Whether the binding has an initializer. This is what makes the prop optional when the props
+	 * type can't say (`LegacyPropsAnchor.kind`).
+	 */
 	hasInitializer: boolean;
 	/**
 	 * Verbatim source text of the initializer. Absent without one, and for an
@@ -44,8 +41,8 @@ export interface LegacyExports {
 	/**
 	 * Exported names of accessors: `export const`, `export function`,
 	 * `export class`, and export clauses over those bindings. svelte2tsx lists
-	 * them in the props type as optional properties, but they're read from the
-	 * component instance, never passed in.
+	 * them among the props too, but they're read from the component instance, never
+	 * passed in.
 	 */
 	accessors: Set<string>;
 }
@@ -55,26 +52,19 @@ type BindingInfo =
 	{ kind: 'mutable'; initializer: ts.Expression | undefined } | { kind: 'accessor' };
 
 /**
- * Scan an instance script for legacy props and accessors.
+ * Scan an instance script for a legacy component's props and accessors.
  *
- * Runes-less components declare props by exporting mutable bindings —
- * `export let a` / `export var a` directly, or `let a; export {a as b}` for
- * renames (the reserved-word workaround). `export const` / `export function` /
- * `export class` are accessors, not props, and type-only exports aren't
- * runtime bindings.
+ * A mutable binding that is exported is a prop, either directly (`export let a`, `export var a`) or
+ * by a clause (`let a; export {a as b}`), which can name a prop with a reserved word. An exported
+ * `const`, function, or class is an accessor. An exported type is neither. A destructured
+ * `export let {a} = b` is skipped, though Svelte takes `a` for a prop.
  *
- * The scan says what the script exports, not what mode the component is in:
- * a runes component can export a mutable binding too, as an instance export.
- * The caller scans only a component svelte2tsx didn't read as runes
- * (`classifyRenderMode` in `svelte.ts`).
+ * The scan says what a script exports, not whether that is a prop. A mutable binding that a runes
+ * component exports is an instance export, so don't scan a runes component (`classifyRenderMode` in
+ * `svelte.ts`).
  *
- * The scan reads the *original* instance script because svelte2tsx rewrites
- * the `export` modifier away inside `$$render`; a purely syntactic walk over
- * top-level statements is all it needs. It's also where defaults come from:
- * `defaultValue` is the initializer's source text as the author wrote it.
- *
- * @param scriptSource - parsed instance `<script>` content from the original source
- * @returns props in source order (empty when the script exports no mutable binding) and accessor names
+ * @param scriptSource - the content of the original script. The virtual won't do, since svelte2tsx
+ *   rewrites the `export` away
  */
 export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports => {
 	// top-level bindings by local name, for the export-clause forms
@@ -108,7 +98,7 @@ export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports =>
 		// const/using/await-using bindings aren't reassignable — accessors, not props
 		const mutable = !(statement.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using));
 		for (const declaration of statement.declarationList.declarations) {
-			// legacy props are simple identifiers; skip destructuring defensively
+			// a destructured `export let` makes props in Svelte, but isn't read here
 			if (!ts.isIdentifier(declaration.name)) continue;
 			const name = declaration.name.text;
 			// a directly-exported binding can still be renamed by a clause, so
@@ -156,12 +146,10 @@ export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports =>
 
 /** The checker anchor for a legacy component's props, resolved by `resolveLegacyPropsAnchor`. */
 export interface LegacyPropsAnchor {
-	/** The props type. */
 	type: ts.Type;
 	/**
-	 * The node the type was read from, in the component's own virtual: the
-	 * written type (a TS component) or the props object literal (a JS one,
-	 * which has no type node).
+	 * The node the type was read from, in the component's own virtual: the written type, or for an
+	 * `'untyped'` value the object literal, since there is no type node.
 	 */
 	node: ts.Node;
 	/**
@@ -212,48 +200,25 @@ const classifyWrittenPropsType = (node: ts.TypeNode): 'generated' | 'authored' |
 };
 
 /**
- * Resolve the props anchor of a legacy component from its svelte2tsx virtual.
+ * The props anchor of a legacy component, from the `props` value of the object that svelte2tsx's
+ * `$$render` returns. `LegacyPropsAnchor.kind` lists the shapes it can have. For any other it is
+ * `undefined`, so that the caller can report it rather than document guessed props. It is
+ * `undefined` too when the checker throws.
  *
- * svelte2tsx ends `$$render` with `return {props: …, slots: …, …}`, and the
- * `props` value is the anchor. The shapes recognized:
+ * One of the others is an empty object under a cast (`{} as Record<string, never>`), which
+ * svelte2tsx writes when it finds no exports. The caller asks only when its own scan found some, so
+ * an empty object means that svelte2tsx read another script than the scan did.
  *
- * - **Typed** — `<object> as <Type>`. The type is a literal svelte2tsx writes
- *   from the exports, carrying each prop's JSDoc and optionality
- *   (`{a?: typeof a, b: number}`: `'generated'`), or the author's reserved
- *   `$$Props`, bare or intersected with a literal of the accessors
- *   (`'authored'`).
- * - **Untyped** — a bare object literal (`{a: a, b: b}`: `'untyped'`), what a
- *   JS component gets, and a TS one whose exports are all untyped and
- *   uninitialized, with each binding's JSDoc copied onto its property, so a
- *   `@type` there types the prop.
+ * Ask only about a component that svelte2tsx read as legacy (`classifyRenderMode` in `svelte.ts`).
  *
- * Anything else is `undefined`: an unknown virtual yields no props rather
- * than guessed ones, and the caller reports it.
- *
- * A props value svelte2tsx built from no exports is unrecognized here too:
- * an empty object under a cast (`{} as Record<string, never>`, or in JS a
- * JSDoc cast on `({})`). The caller asks only when the scan found exports,
- * so an empty value means svelte2tsx didn't read the script the scan read,
- * and the exports are reported, not dropped in silence.
- *
- * Whether the component is legacy at all isn't decided here. The caller asks
- * only for a component svelte2tsx read as legacy (`classifyRenderMode` in
- * `svelte.ts`); one it read as runes has an empty props type that would be
- * unrecognized here, and its exported bindings are instance exports.
- *
- * The props are what the type declares, so an `export let` name an authored
- * `$$Props` leaves out is no prop: a typed consumer can't pass it.
- *
- * Where svelte2tsx's props value departs from Svelte, the output follows it:
+ * The props are what the type declares, so an `export let` that the author's `$$Props` leaves out
+ * isn't one. Where svelte2tsx departs from Svelte, the output follows svelte2tsx:
  *
  * - A binding exported both directly and through a renaming clause
  *   (`export let a; export {a as b}`) keeps only the renamed prop, without the
  *   binding's JSDoc. In TS it reads as optional.
  * - An export clause written above its binding loses the binding's JSDoc too,
  *   and in TS reads as optional.
- *
- * @param propsValue - the `props` value of the object `$$render` returns, when the virtual has one
- * @returns the anchor, or `undefined` when the value's shape isn't recognized or the checker throws
  */
 export const resolveLegacyPropsAnchor = (
 	propsValue: ts.Expression | undefined,
