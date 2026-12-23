@@ -1,5 +1,21 @@
 # svelte-docinfo
 
+## 0.24.0
+
+### Minor Changes
+
+- fix: an `@` in a code span or a closed fence no longer starts a tag, so prose and `@example` code after one (`npm i @a/b`, `// @ts-expect-error`) stay in the docs, and `@throws` takes a bare first word as the error type only when it is capitalized (`@throws if …` recorded `if`) ([d51f8d6](https://github.com/fuzdev/svelte-docinfo/commit/d51f8d6))
+- deps: `@fuzdev/fuz_schema` is a peer (`>=0.8.0`), no longer a dependency. The exported schemas and the `SchemaError`s analysis throws are fuz_schema values, so a consumer that uses fuz_schema shares one copy with svelte-docinfo and `instanceof SchemaError` and schema composition work across the boundary; npm installs the peer for a consumer without it. A consumer with an older fuz_schema has to upgrade it, or npm refuses the install ([9bdd1fb](https://github.com/fuzdev/svelte-docinfo/commit/9bdd1fb))
+- feat: the Vite plugin keeps its output in Vite's `cacheDir`, and a build or a `vitest run` takes it when nothing the analysis read has changed ([8deaf38](https://github.com/fuzdev/svelte-docinfo/commit/8deaf38))
+  
+  - the `cache` option turns it off
+  - `createAnalysisSession`, `createAnalysisLanguageService`, and `loadTsconfig` take a `system`, what reads the disk in place of `ts.sys`
+
+### Patch Changes
+
+- fix: the CLI writes its whole output to a pipe, where it stopped after the first 64 KiB or so ([96152e5](https://github.com/fuzdev/svelte-docinfo/commit/96152e5))
+- fix: a JSDoc function type (`@property {function(string): void} a`) no longer crashes the analysis ([903c12a](https://github.com/fuzdev/svelte-docinfo/commit/903c12a))
+
 ## 0.23.0
 
 ### Minor Changes
