@@ -1,1 +1,0 @@
-export{t as component}from"../chunks/BKMTx0y8.js";

@@ -1,0 +1,1 @@
+export{t as component}from"../chunks/BvS9Z50W.js";
