@@ -96,8 +96,32 @@ export const extractClassInfo = (
 		thisAssigned = null;
 	};
 
+	// ahead of the constructor too, a private one's included. Only the
+	// constructor with a body can declare them, not an overload
+	let parameterPropertiesPushed = false;
+	const pushParameterProperties = (): void => {
+		if (parameterPropertiesPushed) return;
+		parameterPropertiesPushed = true;
+		const ctor = node.members.find((m) => ts.isConstructorDeclaration(m) && !!m.body);
+		if (!ctor || !ts.isConstructorDeclaration(ctor)) return;
+		for (const param of ctor.parameters) {
+			if (!ts.isParameterPropertyDeclaration(param, ctor)) continue;
+			// a destructured one is an error in TypeScript, and declares no property
+			if (!ts.isIdentifier(param.name) || isPrivateMemberDeclaration(param)) continue;
+			(declaration.members ??= []).push(buildParameterPropertyMember(param, node, ctx));
+		}
+	};
+
 	for (const member of node.members) {
-		if (ts.isConstructorDeclaration(member)) pushThisAssigned();
+		if (ts.isIndexSignatureDeclaration(member)) {
+			const indexMember = buildIndexSignatureMember(member, node, ctx);
+			if (indexMember) (declaration.members ??= []).push(indexMember);
+			continue;
+		}
+		if (ts.isConstructorDeclaration(member)) {
+			pushThisAssigned();
+			pushParameterProperties();
+		}
 		if (
 			ts.isPropertyDeclaration(member) ||
 			ts.isMethodDeclaration(member) ||
@@ -236,18 +260,7 @@ export const extractClassInfo = (
 				}
 			} catch (err) {
 				memberDeclaration.partial = true;
-				const loc = getNodeLocation(member);
-				const className = node.name?.text ?? '<anonymous>';
-				diagnostics.push({
-					kind: 'class_member_failed',
-					file: loc.file,
-					line: loc.line,
-					column: loc.column,
-					message: `Failed to analyze member "${memberName}" in class "${className}": ${toErrorMessage(err)}`,
-					severity: 'warning',
-					className,
-					memberName
-				});
+				warnMemberFailed(member, memberName, node, err, ctx);
 			}
 
 			// Outside the try so reactivity is still captured if type extraction throws.
@@ -374,6 +387,98 @@ export const extractClassInfo = (
 
 		(declaration.members ??= []).push(accessorDeclaration);
 	}
+};
+
+/** Warn that the checker failed on a member, which the caller marks `partial`. */
+const warnMemberFailed = (
+	member: ts.Node,
+	memberName: string,
+	node: ts.ClassDeclaration,
+	err: unknown,
+	ctx: ExtractContext
+): void => {
+	const loc = getNodeLocation(member);
+	const className = node.name?.text ?? '<anonymous>';
+	ctx.diagnostics.push({
+		kind: 'class_member_failed',
+		file: loc.file,
+		line: loc.line,
+		column: loc.column,
+		message: `Failed to analyze member "${memberName}" in class "${className}": ${toErrorMessage(err)}`,
+		severity: 'warning',
+		className,
+		memberName
+	});
+};
+
+/**
+ * Build the member that a parameter property declares (`constructor(readonly x: string)`), as the
+ * field it stands for. Its docs are the comment on the parameter. A `@param` on the constructor
+ * documents the parameter only.
+ */
+const buildParameterPropertyMember = (
+	param: ts.ParameterPropertyDeclaration,
+	node: ts.ClassDeclaration,
+	ctx: ExtractContext
+): MemberJsonBuild => {
+	const { checker } = ctx;
+	const memberName = param.name.text;
+	const member: MemberJsonBuild = { name: memberName, kind: 'variable' };
+	const optional = !!param.questionToken;
+	if (optional) member.optional = true;
+	const modifiers = extractModifiers(param);
+	if (modifiers.length > 0) member.modifiers = modifiers;
+	applyToDeclaration(member, parseComment(param, node.getSourceFile()), true);
+	try {
+		// the declaration has two symbols, the parameter's and the property's
+		const symbol = checker
+			.getSymbolsOfParameterPropertyDeclaration(param, memberName)
+			.find((s) => s.flags & ts.SymbolFlags.Property);
+		if (symbol) {
+			const t = checker.getTypeOfSymbolAtLocation(symbol, param);
+			const widened = optionalWidened(ctx, optional);
+			member.typeSignature = getTypeSignature(t, checker, widened);
+			const typeInfo = resolveTypeInfo(t, checker, ctx.aliasRegistry, widened, {
+				writtenNode: writtenTypeAnnotation(param)
+			});
+			if (typeInfo) member.typeInfo = typeInfo;
+		}
+	} catch (err) {
+		member.partial = true;
+		warnMemberFailed(param, memberName, node, err, ctx);
+	}
+	return member;
+};
+
+/**
+ * Build the member for a class's index signature, named as it's written (`[k: string]`), as an
+ * interface's is.
+ */
+const buildIndexSignatureMember = (
+	signature: ts.IndexSignatureDeclaration,
+	node: ts.ClassDeclaration,
+	ctx: ExtractContext
+): MemberJsonBuild | undefined => {
+	const { checker } = ctx;
+	const param = signature.parameters[0];
+	if (!param?.type || !ts.isIdentifier(param.name)) return undefined;
+	const memberName = `[${param.name.text}: ${param.type.getText()}]`;
+	const member: MemberJsonBuild = { name: memberName, kind: 'variable' };
+	const modifiers = extractModifiers(signature);
+	if (modifiers.length > 0) member.modifiers = modifiers;
+	applyToDeclaration(member, parseComment(signature, node.getSourceFile()), true);
+	try {
+		const t = checker.getTypeFromTypeNode(signature.type);
+		member.typeSignature = checker.typeToString(t);
+		const typeInfo = resolveTypeInfo(t, checker, ctx.aliasRegistry, false, {
+			writtenNode: signature.type
+		});
+		if (typeInfo) member.typeInfo = typeInfo;
+	} catch (err) {
+		member.partial = true;
+		warnMemberFailed(signature, memberName, node, err, ctx);
+	}
+	return member;
 };
 
 /** A member of a JS class that only `this.x = …` assignments declare. */
@@ -521,7 +626,7 @@ const buildThisAssignedMember = (
 	node: ts.ClassDeclaration,
 	ctx: ExtractContext
 ): MemberJsonBuild => {
-	const { checker, diagnostics } = ctx;
+	const { checker } = ctx;
 	const memberName = symbol.getName();
 	const memberDeclaration: MemberJsonBuild = { name: memberName, kind: 'variable' };
 	const modifiers = extractModifiers(
@@ -541,18 +646,7 @@ const buildThisAssignedMember = (
 		if (typeInfo) memberDeclaration.typeInfo = typeInfo;
 	} catch (err) {
 		memberDeclaration.partial = true;
-		const loc = getNodeLocation(primary);
-		const className = node.name?.text ?? '<anonymous>';
-		diagnostics.push({
-			kind: 'class_member_failed',
-			file: loc.file,
-			line: loc.line,
-			column: loc.column,
-			message: `Failed to analyze member "${memberName}" in class "${className}": ${toErrorMessage(err)}`,
-			severity: 'warning',
-			className,
-			memberName
-		});
+		warnMemberFailed(primary, memberName, node, err, ctx);
 	}
 
 	const reactivity = detectReactivity(primary.right);

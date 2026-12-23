@@ -15,7 +15,7 @@ import ts from 'typescript';
 import type { DeclarationModifier } from './types.ts';
 import type { DeclarationJsonBuild, MemberJsonBuild } from './declaration-build.ts';
 import { toErrorMessage } from './error.ts';
-import { parseComment } from './tsdoc.ts';
+import { applyToDeclaration, parseComment } from './tsdoc.ts';
 import {
 	resolveTypeInfo,
 	typeAliasTypeNode,
@@ -140,58 +140,51 @@ const emitLocalIndexSignature = (
 	}
 };
 
-/** Whether a property is readonly, by one of its declarations or by the mapped type it's from. */
-const isReadonlyProperty = (prop: ts.Symbol, mappedReadonly: boolean): boolean => {
-	const decls = prop.getDeclarations();
-	if (decls) {
-		for (const decl of decls) {
-			// a JS class's `@readonly` field or `this.x` too, as on the class itself
-			// (`extractModifiers`)
-			if (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Readonly) return true;
-		}
-	}
-	return mappedReadonly;
-};
+/** The checker's `CheckFlags.Readonly`, which TypeScript doesn't export. */
+const CHECK_FLAG_READONLY = 1 << 3;
 
-/** Whether a mapped type has a `readonly` token, as `Readonly<T>` does. */
-const isReadonlyMappedType = (type: ts.Type): boolean => {
-	if (!(type.flags & ts.TypeFlags.Object)) return false;
-	if (!((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Mapped)) return false;
-	// ts.MappedType is not in the public API, but the `declaration` property
-	// exists at runtime on mapped types and holds the MappedTypeNode AST node
-	const mappedDecl = (type as ts.ObjectType & { declaration?: ts.MappedTypeNode }).declaration;
-	return !!mappedDecl?.readonlyToken;
+/**
+ * Whether a property is readonly: by the checker's flag, by its declaration's modifiers (a JS
+ * `@readonly` included), or as a getter without a setter, an enum's member, or a `const` under
+ * `typeof`.
+ *
+ * A mapped type's property goes by the flag alone. Any `declarations` it has are the source
+ * type's, which say `readonly` under `-readonly` too, but it has no `valueDeclaration`.
+ */
+const isReadonlyProperty = (prop: ts.Symbol): boolean => {
+	// `links` isn't in the public API, and only a symbol the checker makes has it
+	const { links } = prop as ts.Symbol & { links?: { checkFlags?: number } };
+	if ((links?.checkFlags ?? 0) & CHECK_FLAG_READONLY) return true;
+	const accessor = prop.flags & ts.SymbolFlags.Accessor;
+	if (accessor && !(accessor & ts.SymbolFlags.SetAccessor)) return true;
+	if (prop.flags & ts.SymbolFlags.EnumMember) return true;
+	const decl = prop.valueDeclaration;
+	if (!decl) return false;
+	return prop.flags & ts.SymbolFlags.Variable
+		? (ts.getCombinedNodeFlags(decl) & ts.NodeFlags.Constant) !== 0
+		: (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Readonly) !== 0;
 };
 
 /**
- * Emit a member for each property of a type. A property keyed by a symbol is skipped, and one whose
- * type the checker fails on is dropped.
+ * Emit a member for each property in `properties`. One keyed by a symbol is skipped.
  *
- * @param properties - `ownerType`'s, with the ones not to document already filtered out
  * @param location - the node to read each property's type at
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning at `location` for a property
+ *   the checker fails on. The member is then `partial`
  */
 const emitPropertyMembers = (
 	properties: ReadonlyArray<ts.Symbol>,
-	ownerType: ts.Type,
 	location: ts.Node,
 	declaration: DeclarationJsonBuild,
 	ctx: ExtractContext
 ): void => {
-	const { checker } = ctx;
-	const mappedReadonly = isReadonlyMappedType(ownerType);
+	const { checker, diagnostics } = ctx;
 	for (const prop of properties) {
 		// Skip internal TypeScript symbols
 		if (prop.getName().startsWith('__@')) continue;
 
 		const optional = (prop.flags & ts.SymbolFlags.Optional) !== 0;
-		const readonly = isReadonlyProperty(prop, mappedReadonly);
-
-		let propType: ts.Type;
-		try {
-			propType = checker.getTypeOfSymbolAtLocation(prop, location);
-		} catch {
-			continue;
-		}
+		const readonly = isReadonlyProperty(prop);
 
 		const member: MemberJsonBuild = {
 			name: prop.getName(),
@@ -217,20 +210,35 @@ const emitPropertyMembers = (
 				ts.isJSDocPropertyTag(propDecl))
 				? writtenTypeAnnotation(propDecl)
 				: undefined;
-		// owns the TSDoc application too — `@default` gates on the settled kind
-		populatePropertyMember(
-			member,
-			propType,
-			ctx,
-			optional,
-			propTsdoc,
-			propDecl ?? location,
-			prop.getName(),
-			annotation,
-			// a method wherever any declaration says so; a property with none
-			// (a mapped type's) is a property
-			!!decls?.some((decl) => ts.isMethodSignature(decl) || ts.isMethodDeclaration(decl))
-		);
+		try {
+			// owns the TSDoc application too — `@default` gates on the settled kind
+			populatePropertyMember(
+				member,
+				checker.getTypeOfSymbolAtLocation(prop, location),
+				ctx,
+				optional,
+				propTsdoc,
+				propDecl ?? location,
+				prop.getName(),
+				annotation,
+				// a method wherever any declaration says so; a property with none
+				// (a mapped type's) is a property
+				!!decls?.some((decl) => ts.isMethodSignature(decl) || ts.isMethodDeclaration(decl))
+			);
+		} catch (err) {
+			member.partial = true;
+			applyToDeclaration(member, propTsdoc, true);
+			const loc = getNodeLocation(location);
+			diagnostics.push({
+				kind: 'type_extraction_failed',
+				file: loc.file,
+				line: loc.line,
+				column: loc.column,
+				message: `Failed to extract type for property "${prop.getName()}" in "${declaration.name ?? '<default export>'}": ${toErrorMessage(err)}`,
+				severity: 'warning',
+				symbolName: prop.getName()
+			});
+		}
 
 		(declaration.members ??= []).push(member);
 	}
@@ -302,7 +310,7 @@ export interface ContributedSignatures {
  * @param heritageTypes - the `extends` entries of `node`, the block that is documented
  * @returns the call and construct signatures to add, without a package's
  * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for an entry the checker fails
- *   on. The declaration is then `partial`
+ *   on, which makes the declaration `partial`, or for a property, which makes only its member so
  */
 export const extractComputedHeritageMembers = (
 	node: ts.InterfaceDeclaration,
@@ -331,7 +339,6 @@ export const extractComputedHeritageMembers = (
 				);
 				emitPropertyMembers(
 					properties.filter((prop) => !claimed.has(prop.escapedName)),
-					entryType,
 					entry,
 					declaration,
 					ctx
@@ -421,7 +428,7 @@ export const extractTypeAliasProperties = (
 	}
 
 	// Extract named properties (external contributions already filtered out)
-	emitPropertyMembers(filteredProperties, nodeType, node, declaration, ctx);
+	emitPropertyMembers(filteredProperties, node, declaration, ctx);
 
 	// Extract index signatures. For intersections, only emit signatures contributed
 	// by local branches — external branches like `HTMLAttributes<HTMLDivElement>`

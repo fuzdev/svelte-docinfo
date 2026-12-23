@@ -146,6 +146,14 @@
 					"typeSignature": "number"
 				},
 				{
+					"name": "e",
+					"kind": "variable",
+					"typeSignature": "number",
+					"modifiers": [
+						"protected"
+					]
+				},
+				{
 					"name": "constructor",
 					"kind": "constructor",
 					"typeSignature": "(d: number, e: number): C",

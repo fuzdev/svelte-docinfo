@@ -9,11 +9,15 @@
  */
 
 import { test, assert, describe } from 'vitest';
+import ts from 'typescript';
 
 import type { ModuleJson } from '#lib/types.ts';
 import type { AnalyzeResultJson } from '#lib/analyze-core.ts';
+import { analyzeExports } from '#lib/typescript-exports.ts';
 
-import { analyzeTestProject } from './test-module-helpers.ts';
+import { createSourceAndChecker } from './fixtures/ts/ts-test-helpers.ts';
+import { mockExtractContext } from './test-helpers.ts';
+import { analyzeTestProject, testSourceOptions } from './test-module-helpers.ts';
 
 /** Analyze a single-file project and return the result envelope. */
 const analyzeSource = (content: string): Promise<AnalyzeResultJson> =>
@@ -283,5 +287,251 @@ export class C {
 		assert.strictEqual(method.returnType, 'B');
 		assert.strictEqual(method.parameters?.[0]?.type, 'B');
 		assert.strictEqual(diagnostics.length, 0, 'no diagnostics for unresolvable types');
+	});
+});
+
+/** The members of the class or type named `name`, by the fields under test. */
+const membersOf = (module: ModuleJson, name: string) => {
+	const declaration = module.declarations.find((d) => d.name === name);
+	assert(
+		declaration?.kind === 'class' || declaration?.kind === 'type',
+		`expected a class or type declaration for ${name}`
+	);
+	return declaration.members.map((m) => ({
+		name: m.name,
+		kind: m.kind,
+		type: m.typeSignature,
+		modifiers: m.modifiers
+	}));
+};
+
+describe('parameter properties', () => {
+	test('document as the fields they declare, ahead of the constructor', async () => {
+		const { modules, diagnostics } = await analyzeSource(`class Base { over = 1; }
+type Named = { a: string };
+export class C extends Base {
+	field = 1;
+	constructor(
+		/** Docs on a. */
+		readonly a: string,
+		protected b: number,
+		public c?: Named,
+		public d = true,
+		override over = 2,
+		private e = 1,
+		plain = 1
+	) { super(); }
+}`);
+		assert.deepStrictEqual(diagnostics, []);
+		assert.deepStrictEqual(
+			membersOf(modules[0]!, 'C').map((m) => [m.name, m.type, m.modifiers]),
+			[
+				['field', 'number', []],
+				['a', 'string', ['readonly']],
+				['b', 'number', ['protected']],
+				['c', 'Named', ['public']],
+				['d', 'boolean', ['public']],
+				['over', 'number', []],
+				[
+					'constructor',
+					'(a: string, b: number, c?: Named | undefined, d?: boolean, over?: number, e?: number, plain?: number): C',
+					[]
+				]
+			]
+		);
+		const cls = modules[0]!.declarations.find((d) => d.name === 'C');
+		assert(cls?.kind === 'class', 'expected a class declaration');
+		const [, a, , c, d] = cls.members;
+		assert.strictEqual(a?.docComment, 'Docs on a.');
+		assert(c?.kind === 'variable' && d?.kind === 'variable', 'expected variable members');
+		assert.isTrue(c.optional);
+		assert.isFalse(d.optional);
+	});
+
+	test("an implementation's behind overloads, and a private constructor's, count", async () => {
+		const module = await analyzeFile(`export class O {
+	constructor(a: string);
+	constructor(a: number);
+	constructor(readonly a: string | number) {}
+}
+export class P {
+	private constructor(readonly a: string) {}
+}`);
+		assert.deepStrictEqual(
+			membersOf(module, 'O').map((m) => m.name),
+			['a', 'constructor']
+		);
+		assert.deepStrictEqual(
+			membersOf(module, 'P').map((m) => m.name),
+			['a']
+		);
+	});
+
+	test('a name written with an escape reads as the name', async () => {
+		const { modules, diagnostics } = await analyzeSource(
+			String.raw`export class C { constructor(readonly \u0061b: number) {} }`
+		);
+		assert.deepStrictEqual(diagnostics, []);
+		assert.deepStrictEqual(membersOf(modules[0]!, 'C')[0], {
+			name: 'ab',
+			kind: 'variable',
+			type: 'number',
+			modifiers: ['readonly']
+		});
+	});
+
+	test('a destructured one, which TypeScript refuses, declares no member', async () => {
+		const { modules, diagnostics } = await analyzeSource(
+			`export class C { constructor(public [b]: number[], readonly { c }: { c: string }) {} }`
+		);
+		assert.deepStrictEqual(diagnostics, []);
+		assert.deepStrictEqual(
+			membersOf(modules[0]!, 'C').map((m) => m.name),
+			['constructor']
+		);
+	});
+});
+
+describe('class index signatures', () => {
+	test("document like an interface's, named as written", async () => {
+		const { modules, diagnostics } = await analyzeSource(`export class C {
+	a = 1;
+	/** Docs on the index. */
+	readonly [k: string]: number;
+	static [n: number]: string;
+}`);
+		assert.deepStrictEqual(diagnostics, []);
+		assert.deepStrictEqual(membersOf(modules[0]!, 'C'), [
+			{ name: 'a', kind: 'variable', type: 'number', modifiers: [] },
+			{ name: '[k: string]', kind: 'variable', type: 'number', modifiers: ['readonly'] },
+			{ name: '[n: number]', kind: 'variable', type: 'string', modifiers: ['static'] }
+		]);
+		const cls = modules[0]!.declarations.find((d) => d.name === 'C');
+		assert(cls?.kind === 'class', 'expected a class declaration');
+		assert.strictEqual(cls.members[1]?.docComment, 'Docs on the index.');
+	});
+});
+
+describe('readonly properties of a computed type', () => {
+	test('follow the checker, through mapped types and intersections', async () => {
+		const module = await analyzeFile(`type R = { readonly a: string };
+type W = { a: string };
+export type Declared = R;
+export type Removed = { -readonly [K in keyof R]: R[K] };
+export type Added = { readonly [K in keyof W]: W[K] };
+export type Kept = { [K in keyof R]: R[K] };
+export type Intersected = Readonly<W> & { b: string };
+export type Wrapped = Partial<Readonly<W>>;
+export type EitherWritable = R & W;
+export type RemovedThenIntersected = Removed & { b: string };
+class C { get g() { return 1; } get s() { return 1; } set s(v) {} }
+export type Getter = C;
+export type GetterMapped = Partial<C>;
+export type GetterRemoved = { -readonly [K in keyof C]: C[K] };
+enum E { A }
+namespace N { export const c = 1; export let l = 1; }
+export type EnumValue = typeof E;
+export type NamespaceValue = typeof N;
+export type NamespaceMapped = Partial<typeof N>;`);
+		const readonlyNames = (name: string): Array<string> =>
+			membersOf(module, name)
+				.filter((m) => m.modifiers.includes('readonly'))
+				.map((m) => m.name);
+		assert.deepStrictEqual(
+			[
+				'Declared',
+				'Removed',
+				'Added',
+				'Kept',
+				'Intersected',
+				'Wrapped',
+				'EitherWritable',
+				'RemovedThenIntersected',
+				'Getter',
+				'GetterMapped',
+				'GetterRemoved',
+				'EnumValue',
+				'NamespaceValue',
+				'NamespaceMapped'
+			].map((name) => [name, readonlyNames(name)]),
+			[
+				['Declared', ['a']],
+				['Removed', []],
+				['Added', ['a']],
+				['Kept', ['a']],
+				['Intersected', ['a']],
+				['Wrapped', ['a']],
+				['EitherWritable', []],
+				['RemovedThenIntersected', []],
+				['Getter', ['g']],
+				['GetterMapped', ['g']],
+				['GetterRemoved', []],
+				['EnumValue', ['A', '[key: number]']],
+				['NamespaceValue', ['c']],
+				['NamespaceMapped', ['c']]
+			]
+		);
+	});
+});
+
+describe('a member the checker throws on', () => {
+	/** Analyze `source` with a checker that throws on the type of any property named `bad`. */
+	const analyzeThrowing = (source: string) => {
+		const { sourceFile, checker } = createSourceAndChecker(source);
+		const throwing = new Proxy(checker, {
+			get(target, key, receiver) {
+				if (key === 'getTypeOfSymbolAtLocation') {
+					return (symbol: ts.Symbol, node: ts.Node) => {
+						if (symbol.name === 'bad' && symbol.flags & ts.SymbolFlags.Property) {
+							throw new Error('synthetic failure');
+						}
+						return target.getTypeOfSymbolAtLocation(symbol, node);
+					};
+				}
+				const value = Reflect.get(target, key, receiver);
+				return typeof value === 'function' ? value.bind(target) : value;
+			}
+		});
+		const ctx = mockExtractContext(throwing);
+		const { declarations } = analyzeExports(sourceFile, ctx, testSourceOptions());
+		return {
+			members: declarations[0]?.declaration.members?.map((m) => [
+				m.name,
+				m.typeSignature,
+				m.docComment,
+				m.partial
+			]),
+			diagnostics: ctx.diagnostics
+		};
+	};
+
+	test("a type alias's property stays as `partial`, with a warning", () => {
+		const { members, diagnostics } = analyzeThrowing(
+			`export type T = {
+	/** Docs. */
+	bad: string;
+	good: number;
+};`
+		);
+		assert.deepStrictEqual(members, [
+			['bad', undefined, 'Docs.', true],
+			['good', 'number', undefined, undefined]
+		]);
+		assert.strictEqual(diagnostics.length, 1);
+		const [diagnostic] = diagnostics;
+		assert(diagnostic?.kind === 'type_extraction_failed', 'expected type_extraction_failed');
+		assert.strictEqual(diagnostic.symbolName, 'bad');
+		assert.strictEqual(diagnostic.line, 1);
+	});
+
+	test('a parameter property stays as `partial`, with a warning', () => {
+		const { members, diagnostics } = analyzeThrowing(
+			`export class C { constructor(public bad: string) {} }`
+		);
+		assert.deepStrictEqual(members?.[0], ['bad', undefined, undefined, true]);
+		assert.strictEqual(diagnostics.length, 1);
+		const [diagnostic] = diagnostics;
+		assert(diagnostic?.kind === 'class_member_failed', 'expected class_member_failed');
+		assert.strictEqual(diagnostic.memberName, 'bad');
 	});
 });

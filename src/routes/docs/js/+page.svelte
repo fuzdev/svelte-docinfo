@@ -195,8 +195,7 @@ export function double(n) {
 			<Code lang="ts" inline content="moduleDetection: 'force'" />, TypeScript reads CommonJS
 			exports itself, so named ones (<code>exports.x</code>,
 			<Code lang="ts" inline content={'module.exports = {a, b}'} />) document. Exports defined
-			through <code>Object.defineProperty</code>, a UMD wrapper, or
-			<code>exports = module.exports = …</code> document nothing, with no warning.
+			through <code>Object.defineProperty</code> or a UMD wrapper document nothing, with no warning.
 		</p>
 	</TomeSection>
 

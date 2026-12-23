@@ -964,8 +964,8 @@ const ClassDeclarationJsonEntries = {
 	implementsInfo: s.with_default_fn(s.array(TypeJson), () => []),
 	/**
 	 * The class's own members, never inherited ones, in source order but for accessors, which come
-	 * last with a getter and setter pair as one member. Private members aren't listed, and neither
-	 * are index signatures or constructor parameter properties (`constructor(readonly a: string)`).
+	 * last with a getter and setter pair as one member. A constructor's parameter properties
+	 * (`constructor(readonly a: string)`) come just before it. Private members aren't listed.
 	 */
 	members: s.with_default_fn(s.array(MemberJson), () => [])
 };

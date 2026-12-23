@@ -643,40 +643,44 @@ const collectMaterializedStars = (
  *
  * It is for a file with no module symbol. With an ES `import` or `export`, TypeScript reads these
  * assignments as ordinary code. So does this, when a top-level declaration of the file's own binds
- * `exports` or `module`.
+ * the `exports` or `module` that the assignment starts from.
  *
- * Only top-level statements are looked at, so an assignment in a block or function, as in a UMD
- * wrapper, isn't found. Nor are `Object.defineProperty(exports, …)`, `module['exports']`, and
- * `exports = module.exports = …`.
+ * Only top-level statements are looked at, a variable's initializer included, so an assignment in
+ * a block or function, as in a UMD wrapper, isn't found. Nor is
+ * `Object.defineProperty(exports, …)`. Of a chain such as `exports = module.exports = …`, it is the
+ * first target that exports.
  */
 const findCommonjsExport = (sourceFile: ts.SourceFile): ts.Expression | undefined => {
 	if (!isJavaScriptNode(sourceFile)) return undefined;
 	for (const statement of sourceFile.statements) {
-		if (!ts.isExpressionStatement(statement)) continue;
-		const expression = statement.expression;
-		if (
-			ts.isBinaryExpression(expression) &&
-			expression.operatorToken.kind === ts.SyntaxKind.EqualsToken &&
-			isCommonjsExportTarget(expression.left)
-		) {
-			// checked only on a hit: a file's own `exports` or `module` makes it ordinary code
-			return bindsCommonjsName(sourceFile) ? undefined : expression.left;
+		const chains = ts.isExpressionStatement(statement)
+			? [statement.expression]
+			: ts.isVariableStatement(statement)
+				? statement.declarationList.declarations.map((d) => d.initializer)
+				: [];
+		for (let expression of chains) {
+			while (
+				expression &&
+				ts.isBinaryExpression(expression) &&
+				expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
+			) {
+				const root = commonjsExportRoot(expression.left);
+				if (root && !bindsTopLevelName(sourceFile, root)) return expression.left;
+				expression = expression.right;
+			}
 		}
 	}
 	return undefined;
 };
 
-const COMMONJS_NAMES = new Set(['exports', 'module']);
-
 /**
- * Whether a top-level variable, function, or class of the file is named `exports` or `module`,
- * destructured ones included. Imports aren't checked, since an `import` makes the file an ES
- * module.
+ * Whether a top-level variable, function, or class of the file is named `target`, destructured
+ * ones included. Imports aren't checked, since an `import` makes the file an ES module.
  */
-const bindsCommonjsName = (sourceFile: ts.SourceFile): boolean => {
+const bindsTopLevelName = (sourceFile: ts.SourceFile, target: string): boolean => {
 	const bindsName = (name: ts.BindingName): boolean =>
 		ts.isIdentifier(name)
-			? COMMONJS_NAMES.has(name.text)
+			? name.text === target
 			: name.elements.some(
 					(element) => !ts.isOmittedExpression(element) && bindsName(element.name)
 				);
@@ -685,25 +689,32 @@ const bindsCommonjsName = (sourceFile: ts.SourceFile): boolean => {
 			return statement.declarationList.declarations.some((d) => bindsName(d.name));
 		}
 		if (ts.isFunctionDeclaration(statement) || ts.isClassDeclaration(statement)) {
-			return statement.name !== undefined && COMMONJS_NAMES.has(statement.name.text);
+			return statement.name?.text === target;
 		}
 		return false;
 	});
 };
 
-/** `module.exports`, or a property of it or of `exports`, in dot or bracket form. */
-const isCommonjsExportTarget = (node: ts.Expression): boolean => {
-	if (isModuleExports(node)) return true;
-	if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+/**
+ * The name an export target starts from: `module` for `module.exports` or a property of it,
+ * `exports` for a property of `exports`, in dot or bracket form. `undefined` for anything else.
+ */
+const commonjsExportRoot = (node: ts.Expression): 'exports' | 'module' | undefined => {
+	if (isModuleExports(node)) return 'module';
+	if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return undefined;
 	const object = node.expression;
-	return isModuleExports(object) || (ts.isIdentifier(object) && object.text === 'exports');
+	if (isModuleExports(object)) return 'module';
+	return ts.isIdentifier(object) && object.text === 'exports' ? 'exports' : undefined;
 };
 
-const isModuleExports = (node: ts.Expression): boolean =>
-	ts.isPropertyAccessExpression(node) &&
-	ts.isIdentifier(node.expression) &&
-	node.expression.text === 'module' &&
-	node.name.text === 'exports';
+/** `module.exports` or `module['exports']`. */
+const isModuleExports = (node: ts.Expression): boolean => {
+	if (!ts.isPropertyAccessExpression(node) && !ts.isElementAccessExpression(node)) return false;
+	if (!ts.isIdentifier(node.expression) || node.expression.text !== 'module') return false;
+	return ts.isPropertyAccessExpression(node)
+		? node.name.text === 'exports'
+		: ts.isStringLiteralLike(node.argumentExpression) && node.argumentExpression.text === 'exports';
+};
 
 /**
  * Analyze everything a TypeScript file exports. The fields of the result say how each kind of
@@ -783,6 +794,8 @@ export const analyzeExports = (
 			ctx.isEmittedFile
 		);
 		for (const exportSymbol of exports) {
+			// a class's own `prototype`, which `module.exports = class {}` and `export =` bring in
+			if (exportSymbol.flags & ts.SymbolFlags.Prototype) continue;
 			// Check if this is an alias (potential re-export) using the Alias flag
 			const isAlias = (exportSymbol.flags & ts.SymbolFlags.Alias) !== 0;
 			// The star statement to treat this binding as a named re-export

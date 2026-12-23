@@ -360,12 +360,18 @@ describe('CommonJS', { timeout: 15_000 }, () => {
 			(
 				await commonjsOutcome({
 					'src/lib/a.js': 'const module2 = {};\nmodule.exports = 1;',
-					'src/lib/b.js': 'function f() { const exports = {}; }\nexports.b = 1;'
+					'src/lib/b.js': 'function f() { const exports = {}; }\nexports.b = 1;',
+					'src/lib/c.js': 'var exports = module.exports = {a: 1};',
+					'src/lib/d.js': 'var exports = {};\nexports.d = 1;\nmodule.exports = exports;',
+					'src/lib/e.js': 'var module = {};\nexports.e = 1;'
 				})
 			).diagnostics,
 			[
 				['commonjs_unsupported', 'src/lib/a.js', 2, 1],
-				['commonjs_unsupported', 'src/lib/b.js', 2, 1]
+				['commonjs_unsupported', 'src/lib/b.js', 2, 1],
+				['commonjs_unsupported', 'src/lib/c.js', 1, 15],
+				['commonjs_unsupported', 'src/lib/d.js', 3, 1],
+				['commonjs_unsupported', 'src/lib/e.js', 2, 1]
 			]
 		);
 	});
@@ -389,5 +395,46 @@ describe('CommonJS', { timeout: 15_000 }, () => {
 				]
 			);
 		});
+	});
+
+	test('finds the export in a chained assignment, and `module` in bracket form', async () => {
+		assert.deepStrictEqual(
+			(
+				await commonjsOutcome({
+					'src/lib/a.js': 'exports = module.exports = {a: 1};',
+					'src/lib/b.js': "let b;\nb = module['exports'] = {b: 1};",
+					'src/lib/c.js': "module['exports'].c = 1;",
+					'src/lib/d.js': 'let d, e;\nd = e = 1;',
+					'src/lib/e.js': 'const x = module.exports = {a: 1};',
+					'src/lib/f.js': 'var w, x = exports.y = 1;'
+				})
+			).diagnostics,
+			[
+				['commonjs_unsupported', 'src/lib/a.js', 1, 11],
+				['commonjs_unsupported', 'src/lib/b.js', 2, 5],
+				['commonjs_unsupported', 'src/lib/c.js', 1, 1],
+				['commonjs_unsupported', 'src/lib/e.js', 1, 11],
+				['commonjs_unsupported', 'src/lib/f.js', 1, 12]
+			]
+		);
+	});
+
+	test("a class set as `module.exports` under node16 doesn't document its `prototype`", async () => {
+		await withTestProject(
+			{
+				'package.json': '{"type": "commonjs"}',
+				'tsconfig.json': JSON.stringify({
+					compilerOptions: { module: 'node16', moduleResolution: 'node16', strict: true }
+				}),
+				'src/lib/a.js': 'module.exports = class A { static s = 1; };'
+			},
+			async (projectRoot) => {
+				const result = await analyzeFromFiles({ projectRoot, discovery: 'glob' });
+				assert.deepStrictEqual(
+					result.modules.map((m) => m.declarations.map((d) => d.name)),
+					[['s']]
+				);
+			}
+		);
 	});
 });

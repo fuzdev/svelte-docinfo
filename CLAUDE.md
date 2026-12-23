@@ -681,8 +681,8 @@ whole-output pass so a new printing site can't miss it.
   channel.
 - **`commonjs_unsupported`** — a JS file the checker gives no module symbol, assigning
   `module.exports`/`exports.x` at top level (`findCommonjsExport`; not when a top-level
-  declaration of its own binds `exports` or `module`): the module emits empty, with the
-  warning.
+  declaration of its own binds the `exports` or `module` it assigns to): the module emits
+  empty, with the warning.
 - **`unknown_cssprop`** — a component's `@cssprop` names a property it never reads
   (`propertyName`, `componentName`, `line` at the tag), mirroring `unknown_param`; the entry
   stays. **`cssprop_default_mismatch`** — its bracketed default differs from the style's
@@ -751,9 +751,10 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   checker's own CommonJS reading documents `exports.x`, and `module.exports = {a, b}` when
   every property is shorthand, with no warning. Any other object literal, or a function,
   documents nothing. The warning sees only top-level `module.exports`/`exports.x`
-  assignments: `Object.defineProperty(exports, …)` (tsc's own CommonJS output),
-  `exports = module.exports = …`, UMD wrappers, and assignments nested in a block emit an
-  empty module silently. `.cjs`/`.cts` files aren't analyzed by default.
+  assignments, chained ones (`exports = module.exports = …`, `const a = module.exports = …`)
+  included: `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD wrappers, and
+  assignments nested in a block emit an empty module silently. `.cjs`/`.cts` files aren't
+  analyzed by default.
 - Glob discovery documents same-stem sources side by side (`a.ts` beside `a.tsx` or `a.js`)
   as separate modules, and `generateImport` gives both the one shipped specifier
   (`pkg/a.js`); exports discovery picks one per entry, in TypeScript's order.

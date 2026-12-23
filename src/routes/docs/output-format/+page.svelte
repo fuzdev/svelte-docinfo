@@ -278,9 +278,9 @@
 				<Code lang="ts" inline content={'"(construct)"'} /> and
 				<Code lang="ts" inline content={'"(call)"'} /> (construct and call signatures on an
 				interface or type alias), and index-signature names like
-				<Code lang="ts" inline content={'"[key: string]"'} /> (the parameter name as written for an
-				interface's own; a synthesized <code>key</code> for type aliases and for what an interface's
-				computed heritage contributes).
+				<Code lang="ts" inline content={'"[key: string]"'} /> (the parameter name as written for a
+				class's and an interface's own; a synthesized <code>key</code> for type aliases and for what
+				an interface's computed heritage contributes).
 			</p>
 		</TomeSection>
 
