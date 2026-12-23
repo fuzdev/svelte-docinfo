@@ -146,6 +146,17 @@ describe('parsePackageExports', () => {
 		});
 	});
 
+	test('returns hasExports: false for a package.json that is only `null`', async () => {
+		await withTestDir(async (dir) => {
+			await writeFile(join(dir, 'package.json'), 'null');
+			assert.deepStrictEqual(await parsePackageExports(dir), {
+				entries: [],
+				blocked: [],
+				hasExports: false
+			});
+		});
+	});
+
 	test('parses string export value', async () => {
 		await withTestDir(async (dir) => {
 			await writeFile(
@@ -860,6 +871,28 @@ describe('discoverFromExports', () => {
 		);
 	});
 
+	test('a `.cjs` target is passed over while another is left', async () => {
+		const files = { 'src/lib/index.ts': '' };
+		for (const conditions of [
+			{ import: './dist/index.js', require: { default: './dist/index.cjs' } },
+			{ import: './dist/index.js', default: './dist/index.cjs' },
+			{ default: './dist/index.cjs', node: './dist/index.js' },
+			// a versioned `types` target is no source either
+			{
+				'types@>=5': './dist/index.d.ts',
+				default: './dist/index.cjs',
+				node: './dist/index.js'
+			}
+		]) {
+			assert.deepStrictEqual(await discoverWith(files, { '.': conditions }), ['src/lib/index.ts']);
+		}
+		// a `types` target is never the one left
+		assert.deepStrictEqual(
+			await discoverWith(files, { '.': { types: './dist/index.js', default: './dist/index.cjs' } }),
+			[]
+		);
+	});
+
 	test('a wildcard after part of a name crosses directories', async () => {
 		const files = {
 			'src/lib/icon-a.ts': '',
@@ -976,6 +1009,20 @@ describe('discoverFromExports', () => {
 			assert.deepStrictEqual(
 				await discoverWith({ 'src/lib/index.ts': '', 'src/lib/index.tsx': '' }, entry),
 				['src/lib/index.ts']
+			);
+		});
+
+		test('an excluded source gives way to the next extension, as for a wildcard', async () => {
+			const files = { 'src/lib/a.js': '', 'src/lib/b.ts': '', 'src/lib/b.js': '' };
+			const options = { exclude: ['**/*.ts'] };
+			const expected = ['src/lib/a.js', 'src/lib/b.js'];
+			assert.deepStrictEqual(
+				await discoverWith(files, { './a.js': './dist/a.js', './b.js': './dist/b.js' }, options),
+				expected
+			);
+			assert.deepStrictEqual(
+				await discoverWith(files, { './*.js': './dist/*.js' }, options),
+				expected
 			);
 		});
 

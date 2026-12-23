@@ -419,6 +419,44 @@ describe('CommonJS', { timeout: 15_000 }, () => {
 		);
 	});
 
+	test('finds the export in parentheses and in a comma expression', async () => {
+		assert.deepStrictEqual(
+			(
+				await commonjsOutcome({
+					'src/lib/a.js': '(module.exports = {});',
+					'src/lib/b.js': 'exports = (module.exports = {});',
+					'src/lib/c.js': 'const a = (module.exports = {});',
+					'src/lib/d.js': 'exports.a = 1, exports.b = 2;',
+					'src/lib/e.js': 'let e;\ne = 1, (e = 2, exports.e = e);',
+					'src/lib/f.js': '(module.exports) = {};',
+					'src/lib/g.js': 'let g;\n(g = 1), g;',
+					'src/lib/h.js': 'const a = (exports.b = 1), c = (exports.d = 2);'
+				})
+			).diagnostics,
+			[
+				['commonjs_unsupported', 'src/lib/a.js', 1, 2],
+				['commonjs_unsupported', 'src/lib/b.js', 1, 12],
+				['commonjs_unsupported', 'src/lib/c.js', 1, 12],
+				['commonjs_unsupported', 'src/lib/d.js', 1, 1],
+				['commonjs_unsupported', 'src/lib/e.js', 2, 16],
+				['commonjs_unsupported', 'src/lib/f.js', 1, 2],
+				['commonjs_unsupported', 'src/lib/h.js', 1, 12]
+			]
+		);
+	});
+
+	test('reads a comma expression of any length', async () => {
+		const assignments = Array.from({ length: 20_000 }, (_, i) => `x = ${i}`);
+		assert.deepStrictEqual(
+			(
+				await commonjsOutcome({
+					'src/lib/a.js': `let x;\n${assignments.join(', ')},\nexports.x = x;`
+				})
+			).diagnostics,
+			[['commonjs_unsupported', 'src/lib/a.js', 3, 1]]
+		);
+	});
+
 	test("a class set as `module.exports` under node16 doesn't document its `prototype`", async () => {
 		await withTestProject(
 			{
@@ -433,6 +471,33 @@ describe('CommonJS', { timeout: 15_000 }, () => {
 				assert.deepStrictEqual(
 					result.modules.map((m) => m.declarations.map((d) => d.name)),
 					[['s']]
+				);
+			}
+		);
+	});
+
+	test('a `require` under node16 is a namespace over an `export =`, as `import x = require()` is', async () => {
+		await withTestProject(
+			{
+				'package.json': '{"type": "commonjs"}',
+				'tsconfig.json': JSON.stringify({
+					compilerOptions: { module: 'node16', moduleResolution: 'node16', strict: true }
+				}),
+				'src/lib/x.ts': 'namespace N { export const b = 1; }\nexport = N;',
+				'src/lib/a.js': "const js = require('./x.js');\nmodule.exports = { js };",
+				'src/lib/b.ts': "export import ts = require('./x.js');",
+				'src/lib/c.ts': "export { js as c } from './a.js';\nexport { ts as d } from './b.js';"
+			},
+			async (projectRoot) => {
+				const result = await analyzeFromFiles({ projectRoot, discovery: 'glob' });
+				assert.deepStrictEqual(
+					result.modules
+						.find((m) => m.path === 'c.ts')!
+						.declarations.map((d) => [d.name, d.kind, d.kind === 'namespace' && d.module]),
+					[
+						['c', 'namespace', 'x.ts'],
+						['d', 'namespace', 'x.ts']
+					]
 				);
 			}
 		);

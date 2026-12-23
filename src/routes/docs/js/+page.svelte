@@ -193,8 +193,8 @@ export function double(n) {
 			exports with a top-level statement like <Code lang="ts" inline content="module.exports = …" />
 			or <Code lang="ts" inline content="exports.x = …" /> documents nothing and warns
 			<code>commonjs_unsupported</code>. Exports made another way, such as with
-			<code>Object.defineProperty</code>, in a comma expression, or in a UMD wrapper, document
-			nothing either, with no warning. Under <code>node16</code>/<code>nodenext</code> or
+			<code>Object.defineProperty</code> or in a UMD wrapper, document nothing either, with no
+			warning. Under <code>node16</code>/<code>nodenext</code> or
 			<Code lang="ts" inline content="moduleDetection: 'force'" />, TypeScript reads CommonJS
 			exports itself, so named ones (<code>exports.x</code>,
 			<Code lang="ts" inline content={'module.exports = {a, b}'} />) document.

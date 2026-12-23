@@ -590,6 +590,26 @@ export const d = seed;
 		assert.deepStrictEqual(d.typeInfo, { kind: 'reference', name: 'Deep', module: 'deep.ts' });
 	}, 60_000);
 
+	test('a parenthesized right-hand side warns as the bare one does', async () => {
+		const projectRoot = process.cwd();
+		const result = await analyze({
+			sourceFiles: [
+				{
+					id: join(projectRoot, 'src/lib/parens.ts'),
+					content: `interface Mu { k: string | number }
+export type M1 = Mu['k'];
+export type M2 = (Mu['k']);
+export type M3 = ((Mu['k']));`
+				}
+			],
+			sourceOptions: testSourceOptions()
+		});
+		assert.deepStrictEqual(
+			byKind(result.diagnostics, 'alias_lost').map((w) => w.aliasName),
+			['M1', 'M2', 'M3']
+		);
+	}, 60_000);
+
 	test('past the bound the alias stays unregistered and alias_lost reports it', async () => {
 		const result = await analyzeDeep(10);
 		const d = deepOf(result);

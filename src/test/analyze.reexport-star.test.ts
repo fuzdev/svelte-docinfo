@@ -308,4 +308,21 @@ describe('star exports over modules that emit nothing', () => {
 			[['x', 'string']]
 		);
 	});
+
+	test('`export type *` marks every edge it stands for as type-only', async () => {
+		const files = {
+			'src/lib/a.ts': `export const v = 1;\nexport * as ns from './b.ts';`,
+			'src/lib/b.ts': `export const w = 1;`,
+			'src/lib/internal/g.ts': `export {v, ns} from '../a.ts';`,
+			'src/lib/index.ts': `export type * from './internal/g.ts';`
+		};
+		const result = await analyzeProject(files, Object.keys(files));
+		assert.deepStrictEqual(
+			moduleAt(result, 'index.ts').reExports.map((r) => [r.name, r.module, r.typeOnly]),
+			[
+				['ns', 'a.ts', true],
+				['v', 'a.ts', true]
+			]
+		);
+	});
 });

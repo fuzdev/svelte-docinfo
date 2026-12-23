@@ -132,7 +132,43 @@ const nextExportHop = (symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol | 
 };
 
 /**
+ * Whether a re-export resolves to a whole module: a file, a `declare module 'x'`, or what either
+ * sets with `export =`, wherever that is declared, if it has the `ValueModule` flag. A plain class,
+ * function, or object doesn't. A `namespace Foo {}` can, as can anything merged with one, and a
+ * function with a property assigned to it (`f.x = 1`). Exported by name, none of them is a module.
+ */
+const resolvesToModule = (exportSymbol: ts.Symbol, checker: ts.TypeChecker): boolean => {
+	const resolved = checker.getAliasedSymbol(exportSymbol);
+	if ((resolved.flags & ts.SymbolFlags.ValueModule) === 0) return false;
+	const isModuleNode = (d: ts.Declaration): boolean =>
+		ts.isSourceFile(d) || (ts.isModuleDeclaration(d) && ts.isStringLiteral(d.name));
+	if (resolved.declarations?.some(isModuleNode)) return true;
+	let hop: ts.Symbol | undefined = exportSymbol;
+	// bounded: an alias cycle is a type error, but must not hang the walk
+	for (let i = 0; hop && i < 64; i++) {
+		if (hop.escapedName === ts.InternalSymbolName.ExportEquals) return true;
+		if ((hop.flags & ts.SymbolFlags.Alias) === 0) return false;
+		// `import x = require('./x')` goes straight past the `export =`, as `const x = require('./x')`
+		// does in JS
+		const decl = hop.declarations?.[0];
+		if (
+			decl &&
+			(ts.isImportEqualsDeclaration(decl)
+				? ts.isExternalModuleReference(decl.moduleReference)
+				: ts.isVariableDeclaration(decl) &&
+					!!decl.initializer &&
+					ts.isCallExpression(decl.initializer))
+		) {
+			return true;
+		}
+		hop = checker.getImmediateAliasedSymbol(hop);
+	}
+	return false;
+};
+
+/**
  * Whether an export hop is a module itself, as past a namespace import, and not one of its exports.
+ * Ask it only of a chain that `resolvesToModule`: a `namespace Foo {}` exported by name passes too.
  */
 const isModuleHop = (hop: ts.Symbol): boolean =>
 	(hop.flags & ts.SymbolFlags.Alias) === 0 && (hop.flags & ts.SymbolFlags.ValueModule) !== 0;
@@ -213,7 +249,7 @@ const classifyNamespaceReExport = (
 	starProjected: boolean
 ): NamespaceClassification | null => {
 	const deeplyAliased = checker.getAliasedSymbol(exportSymbol);
-	if ((deeplyAliased.flags & ts.SymbolFlags.ValueModule) === 0) return null;
+	if (!resolvesToModule(exportSymbol, checker)) return null;
 
 	// Source module = where the deeply-resolved module symbol lives. The gate
 	// is externality, not `isSource` — a project-local gated module (the
@@ -640,32 +676,41 @@ const collectMaterializedStars = (
  * assignments as ordinary code. So does this, when a top-level declaration of the file's own binds
  * the `exports` or `module` that the assignment starts from.
  *
- * It looks only at an assignment that is a whole top-level statement or a top-level variable's
- * whole initializer. One in a block, a function (as in a UMD wrapper), a comma expression, or
- * parentheses isn't found. Nor is `Object.defineProperty(exports, …)`. Of a chain such as
- * `exports = module.exports = …`, it is the first target that exports.
+ * It looks only at an assignment that is a top-level statement or a top-level variable's
+ * initializer, alone, in parentheses, or as an operand of a comma expression. One in a block or a
+ * function (as in a UMD wrapper) isn't found. Nor is `Object.defineProperty(exports, …)`. Of a
+ * chain such as `exports = module.exports = …`, it is the first target that exports.
  */
 const findCommonjsExport = (sourceFile: ts.SourceFile): ts.Expression | undefined => {
 	if (!isJavaScriptNode(sourceFile)) return undefined;
 	for (const statement of sourceFile.statements) {
-		const chains = ts.isExpressionStatement(statement)
+		// a stack, last first, since a minifier's comma expression can nest too deep to recurse
+		const pending = ts.isExpressionStatement(statement)
 			? [statement.expression]
 			: ts.isVariableStatement(statement)
-				? statement.declarationList.declarations.map((d) => d.initializer)
+				? statement.declarationList.declarations.map((d) => d.initializer).reverse()
 				: [];
-		for (let expression of chains) {
-			while (
-				expression &&
-				ts.isBinaryExpression(expression) &&
-				expression.operatorToken.kind === ts.SyntaxKind.EqualsToken
-			) {
-				const root = commonjsExportRoot(expression.left);
-				if (root && !bindsTopLevelName(sourceFile, root)) return expression.left;
-				expression = expression.right;
+		while (pending.length > 0) {
+			const next = pending.pop();
+			const expression = next && unwrapParentheses(next);
+			if (!expression || !ts.isBinaryExpression(expression)) continue;
+			if (expression.operatorToken.kind === ts.SyntaxKind.CommaToken) {
+				pending.push(expression.right, expression.left);
+			} else if (expression.operatorToken.kind === ts.SyntaxKind.EqualsToken) {
+				const target = unwrapParentheses(expression.left);
+				const root = commonjsExportRoot(target);
+				if (root && !bindsTopLevelName(sourceFile, root)) return target;
+				pending.push(expression.right);
 			}
 		}
 	}
 	return undefined;
+};
+
+const unwrapParentheses = (node: ts.Expression): ts.Expression => {
+	let inner = node;
+	while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+	return inner;
 };
 
 /**
@@ -914,7 +959,7 @@ export const analyzeExports = (
 				// canonical is a module symbol, and `analyzeDeclaration` would fall
 				// through to `kind: 'variable'` and produce a `typeof import("/abs/path")`
 				// signature that leaks the publisher's filesystem path. Detection
-				// uses the `ValueModule` flag on the deeply-resolved alias, which
+				// goes by what the alias resolves to (`resolvesToModule`), which
 				// is robust to arbitrary re-export chain depth (the immediate-alias
 				// shape is fragile — intermediate hops are `ExportSpecifier` nodes,
 				// not `NamespaceExport`).
@@ -994,7 +1039,9 @@ export const analyzeExports = (
 							reExports.push({
 								name: exportSymbol.name,
 								module: nsClass.canonicalModule,
-								...(local && isTypeOnlyLocalExport(local) ? { typeOnly: true } : {}),
+								...((local ? isTypeOnlyLocalExport(local) : star?.isTypeOnly)
+									? { typeOnly: true }
+									: {}),
 								...(nsSpecifierLine !== undefined ? { sourceLine: nsSpecifierLine } : {})
 							});
 						}
@@ -1125,12 +1172,15 @@ export const analyzeExports = (
 						// edge to), inheriting the canonical's analyzed shape, with
 						// `aliasOf` kept for provenance and canonical-identity dedupe
 						// in `findDuplicates` — its `module` references a module
-						// absent from output, a documented margin. Svelte defaults
-						// re-key to the component's filename-derived name as in the
-						// source arm.
+						// absent from output, a documented margin. A component
+						// re-keys to its filename-derived name as in the source
+						// arm; its `<script module>` names exported as `default`
+						// don't.
 						if (!isExternalPath(originalFileName)) {
 							pushSynthesizedAlias(
-								reExportPublicName(exportSymbol.name, originalSource.fileName, originalFileName),
+								isDefaultExportOf(aliasedSymbol, originalSource, checker)
+									? reExportPublicName(exportSymbol.name, originalSource.fileName, originalFileName)
+									: exportSymbol.name,
 								extractPath(originalFileName, options)
 							);
 							continue;
@@ -1349,8 +1399,9 @@ export const analyzeDeclaration = (
  * An indexed access or a conditional type loses it itself. A type query covers `typeof DEFAULTS`. A
  * reference covers `z.infer<typeof S>`, and `type A = B` where `B` is lost.
  *
- * Any other kind stays quiet. `isAliasLostType` is also true of a template literal type or `keyof`,
- * but those print as text that says where they came from.
+ * The kind is read inside any parentheses. Any other kind stays quiet. `isAliasLostType` is also
+ * true of a template literal type or `keyof`, but those print as text that says where they came
+ * from.
  */
 const ALIAS_LOST_RHS_KINDS: ReadonlySet<ts.SyntaxKind> = new Set([
 	ts.SyntaxKind.IndexedAccessType,
@@ -1375,7 +1426,8 @@ const warnAliasLost = (node: TypeAliasLike, name: string, ctx: ExtractContext): 
 	const registry = ctx.aliasRegistry;
 	if (!registry) return;
 	if (registry.warnedAliasLost.has(node)) return;
-	const rhs = typeAliasTypeNode(node);
+	let rhs = typeAliasTypeNode(node);
+	while (rhs && ts.isParenthesizedTypeNode(rhs)) rhs = rhs.type;
 	if (!rhs || !ALIAS_LOST_RHS_KINDS.has(rhs.kind)) return;
 	// The svelte2tsx-synthesized component alias (`<Name>__SvelteComponent_`,
 	// alias-lost by construction for generic components) is not an author-side

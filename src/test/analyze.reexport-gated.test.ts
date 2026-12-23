@@ -201,6 +201,26 @@ describe('re-exports from gated internal modules', () => {
 		);
 	});
 
+	test("a gated component's module export keeps the name it is re-exported under", async () => {
+		const result = await analyzeProject({
+			'src/lib/internal/X.svelte': `<script module lang="ts">export const helper = 1;</script>`,
+			'src/lib/a.ts': `export { helper as default } from './internal/X.svelte';`,
+			'src/lib/b.ts': `import { helper } from './internal/X.svelte';\nexport default helper;`,
+			'src/lib/c.ts': `export { default } from './internal/X.svelte';`
+		});
+		assert.deepStrictEqual(
+			result.modules.map((m) => [
+				m.path,
+				m.declarations.map((d) => [d.name, d.kind, d.aliasOf?.name])
+			]),
+			[
+				['a.ts', [['default', 'variable', 'helper']]],
+				['b.ts', [['default', 'variable', 'helper']]],
+				['c.ts', [['X', 'component', 'X']]]
+			]
+		);
+	});
+
 	test('analyzeFromFiles resolves a gated Svelte re-export via the context closure', async () => {
 		// Discovery excludes the internal component, so the closure is the only
 		// way its virtual enters the program — without it the re-export

@@ -1,7 +1,7 @@
 /**
  * Tests for namespace re-exports (`export * as ns from './x'`) — detected in
- * `analyzeExports` (`src/lib/typescript-exports.ts`) via the `ValueModule`
- * flag on the deeply-resolved alias, synthesizing `kind: 'namespace'`
+ * `analyzeExports` (`src/lib/typescript-exports.ts`) by whether the
+ * deeply-resolved alias is a module, synthesizing `kind: 'namespace'`
  * declarations with a `module` pointer instead of leaking
  * `typeof import("/abs/path")` into `typeSignature`. Covers origination,
  * same-name and renamed chains, star projection, JSDoc/`@nodocs` handling,
@@ -307,8 +307,8 @@ let {label}: {label: string} = $props();
 	// Chained namespace re-exports must not leak paths. Checking that
 	// `getImmediateAliasedSymbol(exportSymbol).declarations[0]` is a
 	// `NamespaceExport` fails when intermediate hops are `ExportSpecifier`
-	// nodes; detection reads the `ValueModule` flag on the deeply-resolved
-	// alias, which is robust to arbitrary chain depth.
+	// nodes; detection goes by what the alias resolves to
+	// (`resolvesToModule`), which is robust to arbitrary chain depth.
 	test('3-hop chain (origination → same-name → renamed) classifies as renamed and points aliasOf at the origination', async () => {
 		const files = {
 			'src/lib/x.ts': `export const a = 1;`,
@@ -457,6 +457,141 @@ export {ns} from './index.js';`
 				?.declarations.find((d) => d.name === 'ns');
 			assert.ok(indexNs);
 			assert.deepStrictEqual(indexNs.alsoExportedFrom, []);
+		});
+	});
+
+	test('a declared namespace, and what is merged with one, re-export as declarations', async () => {
+		const files = {
+			'src/lib/x.ts': `/** Widget doc. */
+export class Widget { m(): void {} }
+export namespace Widget { export const z = 2; }
+/** fn doc. */
+export function fn(a: string): string { return a; }
+export namespace fn { export const y = 1; }
+export enum E { A }
+export namespace E { export const w = 1; }
+/** Plain doc. */
+export namespace Plain { export const b = 1; }`,
+			'src/lib/same.ts': `export {Widget, fn, E, Plain} from './x.js';`,
+			'src/lib/renamed.ts': `export {Widget as W2, Plain as P2} from './x.js';`,
+			'src/lib/imported.ts': `import {Widget, Plain} from './x.js';\nexport {Widget, Plain as P3};`,
+			'src/lib/local.ts': `/** L doc. */\nnamespace L { export const b = 1; }\nexport {L};`
+		};
+		await withTestProject(files, async (projectRoot) => {
+			const { sourceFiles, sourceOptions } = setupAnalysis(projectRoot, files);
+			const { modules } = await analyze({ sourceFiles, sourceOptions });
+			const moduleAt = (path: string) => modules.find((m) => m.path === path)!;
+			const shapes = (path: string) =>
+				moduleAt(path).declarations.map((d) => [d.name, d.kind, d.docComment, d.aliasOf]);
+
+			assert.deepStrictEqual(shapes('same.ts'), []);
+			assert.deepStrictEqual(
+				moduleAt('same.ts').reExports.map((r) => [r.name, r.module]),
+				[
+					['E', 'x.ts'],
+					['fn', 'x.ts'],
+					['Plain', 'x.ts'],
+					['Widget', 'x.ts']
+				]
+			);
+			assert.deepStrictEqual(shapes('renamed.ts'), [
+				['W2', 'class', 'Widget doc.', { module: 'x.ts', name: 'Widget' }],
+				['P2', 'variable', 'Plain doc.', { module: 'x.ts', name: 'Plain' }]
+			]);
+			assert.deepStrictEqual(
+				moduleAt('imported.ts').reExports.map((r) => [r.name, r.module]),
+				[['Widget', 'x.ts']]
+			);
+			assert.deepStrictEqual(shapes('imported.ts'), [
+				['P3', 'variable', 'Plain doc.', { module: 'x.ts', name: 'Plain' }]
+			]);
+			assert.deepStrictEqual(shapes('local.ts'), [['L', 'variable', 'L doc.', undefined]]);
+			assert.deepStrictEqual(
+				moduleAt('x.ts').declarations.map((d) => [d.name, d.alsoExportedFrom]),
+				[
+					['fn', ['same.ts']],
+					['Widget', ['imported.ts', 'same.ts']],
+					['E', ['same.ts']],
+					['Plain', ['same.ts']]
+				]
+			);
+			assert(!JSON.stringify(modules).includes(projectRoot));
+		});
+	});
+
+	test('a function with a property assigned to it re-exports as a function', async () => {
+		const files = {
+			'src/lib/x.ts': `/** f doc. */
+export const f = (): void => {};
+f.y = 1;`,
+			'src/lib/a.ts': `export {f, f as g} from './x.js';`
+		};
+		await withTestProject(files, async (projectRoot) => {
+			const { sourceFiles, sourceOptions } = setupAnalysis(projectRoot, files);
+			const { modules } = await analyze({ sourceFiles, sourceOptions });
+			const a = modules.find((m) => m.path === 'a.ts')!;
+			assert.deepStrictEqual(
+				a.declarations.map((d) => [d.name, d.kind, d.docComment, d.aliasOf]),
+				[['g', 'function', 'f doc.', { module: 'x.ts', name: 'f' }]]
+			);
+			assert.deepStrictEqual(
+				a.reExports.map((r) => [r.name, r.module]),
+				[['f', 'x.ts']]
+			);
+		});
+	});
+
+	test('a namespace over a module that `export =`s a declared namespace stays a namespace', async () => {
+		const files = {
+			'src/lib/x.ts': `namespace N { export const b = 1; }\nexport = N;`,
+			'src/lib/a.ts': `export * as ns from './x.js';`,
+			'src/lib/b.ts': `import * as ns from './x.js';\nexport {ns};`,
+			'src/lib/c.ts': `export {ns} from './a.js';`,
+			'src/lib/d.ts': `export {ns as other} from './b.js';`,
+			'src/lib/e.ts': `export import ns = require('./x.js');`
+		};
+		await withTestProject(files, async (projectRoot) => {
+			const { sourceFiles, sourceOptions } = setupAnalysis(projectRoot, files);
+			const { modules } = await analyze({ sourceFiles, sourceOptions });
+			assert.deepStrictEqual(
+				modules.map((m) => [
+					m.path,
+					m.declarations.map((d) => [d.name, d.kind, d.kind === 'namespace' && d.module]),
+					m.reExports.map((r) => [r.name, r.module])
+				]),
+				[
+					['a.ts', [['ns', 'namespace', 'x.ts']], []],
+					['b.ts', [['ns', 'namespace', 'x.ts']], []],
+					['c.ts', [], [['ns', 'a.ts']]],
+					['d.ts', [['other', 'namespace', 'x.ts']], []],
+					['e.ts', [['ns', 'namespace', 'x.ts']], []],
+					['x.ts', [['b', 'variable', false]], []]
+				]
+			);
+		});
+	});
+
+	test('a namespace over an `export =` of something declared elsewhere stays a namespace', async () => {
+		const files = {
+			'src/lib/n.ts': `export namespace N { export const b = 1; }`,
+			'src/lib/x.ts': `import {N} from './n.js';\nexport = N;`,
+			'src/lib/amb.d.ts': `declare module 'amb' { namespace amb { const q: number; } export = amb; }`,
+			'src/lib/a.ts': `/// <reference path="./amb.d.ts" />
+export * as ns from './x.js';
+export * as amb from 'amb';`
+		};
+		await withTestProject(files, async (projectRoot) => {
+			const { sourceFiles, sourceOptions } = setupAnalysis(projectRoot, files);
+			const { modules } = await analyze({ sourceFiles, sourceOptions });
+			assert.deepStrictEqual(
+				modules
+					.find((m) => m.path === 'a.ts')!
+					.declarations.map((d) => [d.name, d.kind, d.kind === 'namespace' && d.module]),
+				[
+					['ns', 'namespace', 'n.ts'],
+					['amb', 'namespace', 'amb.d.ts']
+				]
+			);
 		});
 	});
 

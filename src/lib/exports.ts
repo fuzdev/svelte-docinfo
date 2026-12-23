@@ -97,8 +97,8 @@ export interface ParsedExports {
 // Condition priority
 
 /**
- * The condition whose path is mapped to source, first match first. With none of them, it's the
- * first condition other than `types`.
+ * The conditions in the order that `selectCondition` tries them. Any other but `types` comes after
+ * these, in the order it's written.
  */
 const CONDITION_PRIORITY = ['svelte', 'default', 'import', 'require'];
 
@@ -111,15 +111,15 @@ const CONDITION_PRIORITY = ['svelte', 'default', 'import', 'require'];
  * @param projectRoot - the directory that has the package.json
  */
 export const parsePackageExports = async (projectRoot: string): Promise<ParsedExports> => {
-	let pkg: Record<string, unknown>;
+	let pkg: Record<string, unknown> | null;
 	try {
 		const content = await readFile(join(projectRoot, 'package.json'), 'utf-8');
-		pkg = JSON.parse(content) as Record<string, unknown>;
+		pkg = JSON.parse(content) as Record<string, unknown> | null;
 	} catch {
 		return { entries: [], blocked: [], hasExports: false };
 	}
 
-	const exportsField = pkg.exports;
+	const exportsField = pkg?.exports;
 	if (!exportsField || (typeof exportsField !== 'object' && typeof exportsField !== 'string')) {
 		return { entries: [], blocked: [], hasExports: false };
 	}
@@ -170,6 +170,9 @@ const toSubpathExports = (exportsField: string | object): Record<string, unknown
 		: (exportsField as Record<string, unknown>);
 };
 
+/** Whether a target is CommonJS by its extension. No such file is analyzed by default. */
+const isCommonjsTarget = (path: string): boolean => /\.c[jt]s$/.test(path);
+
 /**
  * An export's value as `ExportEntry.conditions`, or `null` when nothing in it is usable. `prefix`
  * is the condition that the value is under.
@@ -204,8 +207,7 @@ const flattenConditions = (value: unknown, prefix?: string): Record<string, stri
 		const result: Record<string, string> = Object.create(null);
 		for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
 			for (const [name, path] of Object.entries(flattenConditions(nested, key) ?? {})) {
-				// A `.cjs` leads to no source that is analyzed, so it never replaces another target
-				if (name in result && /\.c[jt]s$/.test(path)) continue;
+				if (name in result && isCommonjsTarget(path)) continue;
 				result[name] = path;
 			}
 		}
@@ -363,18 +365,19 @@ interface ExportsDiscoveryContext {
 }
 
 /**
- * The condition to map to source and its path (`CONDITION_PRIORITY`), or `null` when there is only
- * `types`.
+ * The condition to map to source and its path, or `null` when there is only `types`. It's the first
+ * by `CONDITION_PRIORITY`, except that a `.cjs` or `.cts` target gives way to any other. TypeScript's
+ * versioned `types@…` counts as `types`.
  */
 const selectCondition = (conditions: Record<string, string>): [string, string] | null => {
-	for (const key of CONDITION_PRIORITY) {
-		if (key in conditions) return [key, conditions[key]!];
-	}
-	// Fall back to first non-types condition
-	for (const [key, value] of Object.entries(conditions)) {
-		if (key !== 'types') return [key, value];
-	}
-	return null;
+	const keys = [
+		...CONDITION_PRIORITY.filter((key) => key in conditions),
+		...Object.keys(conditions).filter(
+			(key) => !/^types(@|$)/.test(key) && !CONDITION_PRIORITY.includes(key)
+		)
+	];
+	const key = keys.find((k) => !isCommonjsTarget(conditions[k]!)) ?? keys[0];
+	return key === undefined ? null : [key, conditions[key]!];
 };
 
 /**
@@ -458,8 +461,9 @@ export const discoverFromExports = async (
 };
 
 /**
- * Add the source file of an entry with no wildcard, if it exists. The exclusions are checked by
- * hand here, where a wildcard entry leaves them to the glob.
+ * Add the source file of an entry with no wildcard: the first that exists and isn't excluded, of
+ * the mapped path and its other extensions (`SOURCE_EXTENSION_VARIANTS`). The exclusions are
+ * checked by hand here, where a wildcard entry leaves them to the glob.
  */
 const resolveConcreteExport = async (
 	distPath: string,
@@ -470,30 +474,24 @@ const resolveConcreteExport = async (
 	const sourcePath = mapDistToSource(distPath, condition, mappingOptions);
 	if (!sourcePath) return;
 	// `mapDistToSource` prefixes `sourceDir/`, so the slice is the base-relative
-	// remainder; the extension fallbacks below differ only in the final segment,
+	// remainder; the candidates below differ only in the final segment,
 	// which the baseline never checks, so one check covers them all.
 	const { sourceDir } = mappingOptions;
 	const baseRelative = sourceDir ? sourcePath.slice(sourceDir.length + 1) : sourcePath;
 	if (hasBaselineExcludedSegment(baseRelative)) return;
-	if (excludeMatcher?.(sourcePath)) return;
 
-	const absPath = toPosixPath(resolve(projectRoot, sourcePath));
-	if (discovered.has(absPath)) return;
-
-	if (await fileExists(absPath)) {
-		discovered.set(absPath, sourcePath);
-		return;
-	}
+	const candidates = [sourcePath];
 	const variant = sourceExtensionVariant(sourcePath);
-	if (!variant) return;
-	const stem = sourcePath.slice(0, -variant.extension.length);
-	for (const ext of variant.fallbacks) {
-		const fallbackPath = stem + ext;
-		if (excludeMatcher?.(fallbackPath)) continue;
-		const absFallback = toPosixPath(resolve(projectRoot, fallbackPath));
-		if (discovered.has(absFallback)) return;
-		if (await fileExists(absFallback)) {
-			discovered.set(absFallback, fallbackPath);
+	if (variant) {
+		const stem = sourcePath.slice(0, -variant.extension.length);
+		candidates.push(...variant.fallbacks.map((ext) => stem + ext));
+	}
+	for (const candidate of candidates) {
+		if (excludeMatcher?.(candidate)) continue;
+		const absPath = toPosixPath(resolve(projectRoot, candidate));
+		if (discovered.has(absPath)) return;
+		if (await fileExists(absPath)) {
+			discovered.set(absPath, candidate);
 			return;
 		}
 	}
