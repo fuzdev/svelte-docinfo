@@ -1,8 +1,7 @@
 /**
  * The validation that the public `parse*` helpers share.
  *
- * This module imports only fuz_schema, so that any module that declares a schema can use it without
- * importing another.
+ * It imports only fuz_schema, so any module that declares a schema can import it without a cycle.
  *
  * @module
  */
@@ -22,16 +21,9 @@ const ISSUE_CAP = 100;
  * Validate `value` and return the output, with defaults applied. An object that needed no default
  * is the one in `value`, not a copy.
  *
- * The error's message lists every reported issue, where the message of `s.parse_or_throw` stops at
- * ten. Each is a line written by `s.format_issue_with_value`:
- *
- * - `declarations.0.kind: expected "function" | …, received "funtion"`, or without the path for an
- *   issue at the root.
- * - A string, number, or boolean that failed is shown itself, a long string cut short, and anything
- *   else as its type. So the message can carry pieces of `value`.
- * - The value under an unknown key is never shown, only its type.
- *
- * fuz_schema reports a hundred issues at most. A message with that many ends with a line saying
+ * The error's message lists every reported issue, a line for each, where that of `s.parse_or_throw`
+ * stops at ten. The lines come from `s.format_issue_with_value`, so they can carry pieces of
+ * `value`. fuz_schema reports a hundred issues at most, and a message with that many ends by saying
  * that there may be more.
  *
  * @throws SchemaError when `value` doesn't match. `issues` holds the same issues as objects

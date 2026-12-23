@@ -1,10 +1,9 @@
 /**
  * Builds the `AliasRegistry`: the exported type aliases whose names TypeScript drops, such as
  * `type Foo = z.infer<typeof S>`, each keyed by the type it stands for. The `TypeJson` builder
- * looks up a type that has no name there, so that it documents as `Foo` and not as its structure.
+ * looks a nameless type up in it, so that the type documents as `Foo` and not as its structure.
  *
- * It's built before any declaration is extracted, once for each analysis, and dropped after. The
- * keys are the checker's type objects, which mean nothing to another program.
+ * It's built before any declaration is extracted, once for each analysis, and dropped after.
  *
  * `analyzeCore` does this itself. A direct caller of `analyzeModule` or `analyzeSvelteModule` that
  * passes no registry recovers a name only where an annotation writes it.
@@ -167,8 +166,6 @@ export const buildAliasRegistry = (
 
 			let resolved = exportSymbol;
 			if (exportSymbol.flags & ts.SymbolFlags.Alias) {
-				// a local export clause can carry statement-level @nodocs — the
-				// declaration is excluded from docs, so its name must not register
 				const local = getLocalExportStatement(exportSymbol, sourceFile);
 				if (local && hasNodocs(local.statement)) continue;
 				try {
@@ -180,8 +177,6 @@ export const buildAliasRegistry = (
 
 			const declNode = selectDeclarationNode(resolved);
 			if (!declNode || !isTypeAliasLike(declNode)) continue;
-			// canonical declared elsewhere: its own module's walk registers it (or
-			// deliberately doesn't, when that module is gated from output)
 			if (stripVirtualSuffix(declNode.getSourceFile().fileName) !== currentFileName) continue;
 			if (typeAliasTypeParameters(declNode).length) continue;
 			if (hasNodocs(declNode)) continue;

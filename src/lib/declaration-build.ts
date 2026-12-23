@@ -1,10 +1,10 @@
 /**
  * The shapes that declarations and modules have while they are being built.
  *
- * The extractors create a plain object and set its fields one at a time, so these types are looser
- * than the output's: every field but `kind` is optional, and nothing says which kinds have which
- * fields. The schemas check that when `parseModuleJson` makes the final `ModuleJson`, and reject a
- * field that the kind doesn't have.
+ * The extractors create a plain object and set its fields one at a time, so `DeclarationJsonBuild`
+ * and `MemberJsonBuild` are looser than the output's types: every field but `kind` is optional, and
+ * nothing says which kinds have which fields. The schemas check that when `parseModuleJson` makes
+ * the final `ModuleJson`, and reject a field that the kind doesn't have.
  *
  * What a field means is documented on its namesake in the output.
  *

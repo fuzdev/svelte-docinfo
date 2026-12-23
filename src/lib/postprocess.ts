@@ -81,8 +81,7 @@ const buildDeclarationIndex = (modules: Array<ModuleJson>): DeclarationIndex => 
 };
 
 /**
- * What a declaration is, once its `aliasOf` chain is followed. A chain can be longer than one step,
- * when a module re-exports another's rename.
+ * What a declaration is, once its `aliasOf` chain is followed.
  *
  * It is the last declaration, compared as an object, so two declarations with the same module and
  * name stay distinct. When the chain leaves `modules` it's a key for the missing one, so two aliases
@@ -116,6 +115,9 @@ const resolveCanonicalIdentity = (
  * neither makes a duplicate. But when a name is duplicated, its aliases are listed too. The name
  * `'default'` is skipped, since every module can have its own.
  *
+ * Some exports of one thing aren't recognized, and are reported: a `const` exported as
+ * `export {a as b}` with an alias of it, for example, or two `export * as ns` of the same module.
+ *
  * An analysis runs this only with `onDuplicates`.
  *
  * @example
@@ -129,10 +131,6 @@ export const findDuplicates = (
 ): Map<string, Array<DuplicateDeclaration>> => {
 	const index = buildDeclarationIndex(modules);
 
-	// Collect declaration names with their canonical identities. The default
-	// slot is module-scoped per the JS spec — every module can have its own
-	// `'default'` and they don't collide — so skip `name === 'default'`
-	// entries from this flat-namespace check.
 	const allOccurrences: Map<
 		string,
 		Array<DuplicateDeclaration & { canonical: DeclarationJson | string }>
@@ -151,7 +149,6 @@ export const findDuplicates = (
 		}
 	}
 
-	// A name is duplicated only when its occurrences span >1 canonical identity
 	const duplicates: Map<string, Array<DuplicateDeclaration>> = new Map();
 	for (const [name, occurrences] of allOccurrences) {
 		const identities = new Set(occurrences.map((o) => o.canonical));
@@ -171,7 +168,7 @@ export const findDuplicates = (
  * that differ only in case by code unit, so only equal strings compare equal.
  *
  * Use it, and not `localeCompare`, whose order depends on the machine's locale, or a bare `sort`,
- * which puts every uppercase letter before every lowercase one.
+ * which puts `Z` before `a`.
  */
 export const compareStrings = (a: string, b: string): number => {
 	const af = a.toLowerCase();
@@ -190,8 +187,8 @@ export const sortModules = (modules: Array<ModuleJson>): Array<ModuleJson> => {
  * Fill each declaration's `alsoExportedFrom` from the modules' `reExports`, which hold the same
  * edges from the other side. An edge to a module or declaration that isn't in `modules` is skipped.
  *
- * Entries already there are kept, and the result is sorted without repeats, so running this again
- * changes nothing.
+ * Entries already there are kept. A list that gains one is sorted without repeats. Running this
+ * again changes nothing.
  *
  * @param modules - parsed modules. Pass serialized output through `parseAnalyzeResult` first, since
  *   it leaves out empty arrays
@@ -222,8 +219,6 @@ export const mergeReExports = (modules: Array<ModuleJson>): Array<ModuleJson> =>
 		}
 	}
 
-	// Merge into copies of the canonical declarations; untouched declarations
-	// and modules keep their identity
 	return modules.map((mod) => {
 		const moduleReExports = reExportMap.get(mod.path);
 		if (!moduleReExports) return mod;
@@ -231,8 +226,6 @@ export const mergeReExports = (modules: Array<ModuleJson>): Array<ModuleJson> =>
 		return mapModuleDeclarations(mod, (declaration) => {
 			const reExporters = moduleReExports.get(declaration.name);
 			if (!reExporters?.length) return declaration;
-			// Union with existing entries, dedupe, sort — keeps the merge
-			// idempotent by content when re-run on already-merged output
 			const merged = new Set(declaration.alsoExportedFrom);
 			for (const reExporter of reExporters) merged.add(reExporter);
 			// The set is seeded from the existing entries, so equal size means
@@ -343,11 +336,7 @@ export const resolveComponentAliases = (
 export const computeDependents = (
 	files: ReadonlyArray<SourceFileInfo>
 ): Array<SourceFileInfo & { dependents?: ReadonlyArray<string> }> => {
-	// Posixify ids and dependency lists at the boundary so a power user
-	// supplying a hand-built `SourceFileInfo[]` with mixed-shape paths still
-	// gets correct lookup behavior. Identity-preserving when no normalization
-	// is needed (session callers, who already pass POSIX): both arrays and the
-	// outer `SourceFileInfo` flow through `===`-equal.
+	// files already in POSIX form stay the same objects
 	const posixFiles = files.map((file) => {
 		const posixId = toPosixPath(file.id);
 		const posixDeps = posixifyArray(file.dependencies);
@@ -361,36 +350,27 @@ export const computeDependents = (
 		};
 	});
 
-	// Build a map of file id -> dependents (computed from dependencies)
 	const computedDependents: Map<string, Set<string>> = new Map();
 
-	// Initialize all files in the map
 	for (const file of posixFiles) {
 		computedDependents.set(file.id, new Set());
 	}
 
-	// Compute dependents from dependencies
 	for (const file of posixFiles) {
 		if (!file.dependencies) continue;
 		for (const depId of file.dependencies) {
-			// Only add if the dependency is in our file set
 			if (computedDependents.has(depId)) {
 				computedDependents.get(depId)!.add(file.id);
 			}
 		}
 	}
 
-	// Attach computed dependents to each file. Dependents are derived from
-	// forward edges in the owned set, not from caller input — the public
-	// `SourceFileInfo` carries no `dependents` field.
 	return posixFiles.map((file) => {
 		const computed = computedDependents.get(file.id);
 		if (!computed || computed.size === 0) {
-			// No computed dependents, return as-is
 			return file;
 		}
 
-		// Sort for deterministic output
 		const dependents = Array.from(computed).sort(compareStrings);
 
 		return {
@@ -491,20 +471,22 @@ interface InternalSurface {
  *
  * - A name that the module exports itself wins over one from a star.
  * - A name that two stars bring in is left out when it stands for two different things, and listed
- *   once when it's the same thing.
- * - A default export isn't brought in, a Svelte file's component included.
+ *   once when it's the same thing. The pairs that `findDuplicates` doesn't recognize are left out
+ *   here too. `export {x} from 'pkg'` and `export * as x from 'pkg'` count as the same thing, though
+ *   JS leaves `x` out.
+ * - A default export isn't brought in. But a star over a module that re-exports a component's
+ *   default can list the component's name.
  * - When modules star-export each other in a cycle, the way back adds nothing.
  *
  * What can't be known is reported in `unresolvedStarExports` and `externalStarExports`. Exports
- * that the output doesn't record are missing with no trace. A `@nodocs` export is one, so a star's
- * name that it shadows is listed. `ExternalReExportJson` names some others.
+ * that the output doesn't record are missing with no trace. A `@nodocs` export is one, so a name from
+ * a star that it should hide is listed. `ExternalReExportJson` names some others.
  *
- * A component can share its name here with another export, since it takes its file's name in place
- * of `'default'`. Only one of them gets an entry: over a component, a `<script module>` export of
- * its file, and of two re-exports, the first in `reExports`. So a star can list the name when the
- * module it's from re-exports only the default. A same-name re-export from a Svelte file
- * (`ReExportJson`) doesn't say which of the two it is, so between two stars it counts as the same
- * thing as either.
+ * A component goes by its file's name in place of `'default'`, so another export can have the same
+ * name. The name still gets one entry.
+ *
+ * `ModuleJson.reExports` doesn't record which of a Svelte file's two same-named exports it means
+ * (`ReExportJson`). So between two stars, such a re-export counts as the same thing as either.
  *
  * @param modules - parsed modules (see `mergeReExports`)
  * @param path - the module's `ModuleJson.path`

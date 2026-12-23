@@ -24,6 +24,8 @@ export const MAX_RESOLVE_CONCURRENCY = 100;
  *
  * When a call rejects, the returned promise rejects with that error and no further call starts. The
  * calls already in flight run on, and what they return or reject with is dropped.
+ *
+ * @param concurrency - at least 1. Below that, `fn` is never called and the results are empty slots
  */
 export const mapConcurrent = async <T, R>(
 	items: ReadonlyArray<T>,

@@ -208,10 +208,11 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     uses `DEFAULT_COMPILER_OPTIONS` (strict, since TS's own defaults are non-strict before
     6); it's explicit, never a fallback.
   - `rootFileNames` replaces the program's roots, which otherwise scale cold cost with the
-    project. Narrowing changes output only for ambient types in a file that the session
-    doesn't hold and nothing imports (they become `any`); `declarationFileRoots` keeps the
-    `.d.ts` roots. Every entry point forwards `tsconfig`, `compilerOptions`, and
-    `rootFileNames` (the CLI only `tsconfig`, as `--tsconfig`/`--no-tsconfig`).
+    project. Narrowing can lose the ambient types in a file that the session
+    doesn't hold and nothing imports (what is typed through them can
+    change, often to `any`); `declarationFileRoots` keeps the `.d.ts` roots. Every entry point
+    forwards `tsconfig`, `compilerOptions`, and `rootFileNames` (the CLI only `tsconfig`, as
+    `--tsconfig`/`--no-tsconfig`).
   - `createIsExternalFile`/`createIsExternalPath`: outside the root, under `node_modules`,
     or a `.d.ts` outside the source root. A different axis from `isSource`.
   - `allowJs` is always forced on (`withAllowJs`, in both program paths; `checkJs` stays as
@@ -680,10 +681,10 @@ whole-output pass so a new printing site can't miss it.
   discovery only (glob discovery throws on an unreadable file) and is merged by
   `analyzeFromFiles`; session consumers own it, and the Vite plugin keeps it in a side
   channel.
-- **`commonjs_unsupported`** — a JS file the checker gives no module symbol, assigning
-  `module.exports`/`exports.x` at top level (`findCommonjsExport`; not when a top-level
-  declaration of its own binds the `exports` or `module` it assigns to): the module emits
-  empty, with the warning.
+- **`commonjs_unsupported`** — a JS file the checker gives no module symbol, with a
+  top-level `module.exports`/`exports.x` assignment that `findCommonjsExport` finds (not when a
+  top-level declaration of its own binds the `exports` or `module` it assigns to): the module
+  emits empty, with the warning.
 - **`unknown_cssprop`** — a component's `@cssprop` names a property it never reads
   (`propertyName`, `componentName`, `line` at the tag), mirroring `unknown_param`; the entry
   stays. **`cssprop_default_mismatch`** — its bracketed default differs from the style's
@@ -751,10 +752,12 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   `commonjs_unsupported` warns; under `node16`/`nodenext` or `moduleDetection: 'force'` the
   checker's own CommonJS reading documents `exports.x`, and `module.exports = {a, b}` when
   every property is shorthand, with no warning. Any other object literal, or a function,
-  documents nothing. The warning sees only top-level `module.exports`/`exports.x`
-  assignments, chained ones (`exports = module.exports = …`, `const a = module.exports = …`)
-  included: `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD wrappers, and
-  assignments nested in a block emit an empty module silently. `.cjs`/`.cts` files aren't
+  documents nothing. The warning sees only a `module.exports`/`exports.x`
+  assignment that is a whole top-level statement or variable initializer, chained ones
+  (`exports = module.exports = …`, `const a = module.exports = …`) included. Where TypeScript
+  doesn't bind the file, exports made another way emit an empty module silently, such as
+  `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD wrappers, and
+  assignments nested in a block or a comma expression. `.cjs`/`.cts` files aren't
   analyzed by default.
 - Glob discovery documents same-stem sources side by side (`a.ts` beside `a.tsx` or `a.js`)
   as separate modules, and `generateImport` gives both the one shipped specifier
@@ -782,8 +785,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   lists once, for the first entry to reach its declaration: `extends Box<string>, Box<number> &
   {…}` lists neither, and `extends Box<number> & {…}, Box<string> & {…}` only `(v: number)`,
   where the alias twin lists both.
-- An interface extending an alias of `typeof C`, where `C` writes no constructor, lists no
-  `(construct)` (the synthesized signature has no declaration); the alias twin lists it.
+- An interface extending an alias of `typeof C`, where neither `C` nor a base of it writes a
+  constructor, lists no `(construct)` (the synthesized signature has no declaration); the alias
+  twin lists it.
 - Standalone `namespace Foo {}` documents as a bare `kind: 'variable'` (`export * as ns` is
   supported). Decorators aren't modeled.
 - `@nodocs` on members and component props is ignored with no warning.

@@ -39,15 +39,11 @@ export interface LoadTsconfigOptions {
 	 * no file at that path, it's looked for in each parent directory.
 	 *
 	 * With `false`, the compiler options are `DEFAULT_COMPILER_OPTIONS`, with `compilerOptions`
-	 * over them, and there are no config roots. That is never a fallback: a config that can't be
-	 * found throws.
+	 * over them, and there are no config roots. A config that can't be found throws.
 	 * @default 'tsconfig.json'
 	 */
 	tsconfig?: string | false;
-	/**
-	 * Compiler options that override the tsconfig's one by one. They don't replace the config file:
-	 * without `tsconfig: false`, a missing one still throws.
-	 */
+	/** Compiler options that override the tsconfig's one by one. */
 	compilerOptions?: ts.CompilerOptions;
 	/**
 	 * The program's root files besides the analyzed ones, in place of those that the tsconfig's
@@ -73,8 +69,8 @@ export interface LoadTsconfigOptions {
  *
  * The files that a session holds are always loaded, declaration files included. What fewer roots
  * can lose is an ambient type, such as one in a `declare global`, in any other file that nothing
- * imports. What is typed through it becomes `any`, with no diagnostic. `declarationFileRoots`
- * keeps the `.d.ts` files, where ambient types usually are:
+ * imports. What is typed through it can change, often to `any`, with no diagnostic.
+ * `declarationFileRoots` keeps the `.d.ts` files, where ambient types usually are:
  *
  * ```ts
  * rootFileNames: declarationFileRoots
@@ -84,8 +80,8 @@ export type RootFileNames = Array<string> | ((tsconfigRoots: Array<string>) => A
 
 /**
  * A `RootFileNames` function that keeps the tsconfig's declaration files (`.d.ts`, `.d.mts`,
- * `.d.cts`) and drops its other roots. A `declare global` or `declare module` in a `.ts` file that
- * nothing imports is lost.
+ * `.d.cts`) and drops its other roots. That can lose a `declare global` or `declare module` in a
+ * `.ts` file (`RootFileNames`).
  */
 export const declarationFileRoots = (tsconfigRoots: Array<string>): Array<string> =>
 	tsconfigRoots.filter((file) => DECLARATION_FILE_SUFFIXES.some((suffix) => file.endsWith(suffix)));
@@ -136,7 +132,7 @@ export interface VirtualFileEntry {
  * Each directory has a count of the files below it, so a check is one lookup. Resolving one import
  * can check many directories.
  *
- * @internal Not a stable API.
+ * @internal
  */
 export interface OwnedDirIndex {
 	/**
@@ -146,15 +142,12 @@ export interface OwnedDirIndex {
 	add(path: string): void;
 	/** Undo `add`. A path that wasn't added is ignored. */
 	remove(path: string): void;
-	/**
-	 * Whether `dir` is above an indexed path. It can end with a slash. For the root `/` this is
-	 * always `false`.
-	 */
+	/** Whether `dir` is above an indexed path. It can end with a slash. */
 	has(dir: string): boolean;
 	clear(): void;
 }
 
-/** @internal Not a stable API. */
+/** @internal */
 export const createOwnedDirIndex = (): OwnedDirIndex => {
 	const paths = new Set<string>();
 	const counts = new Map<string, number>();
@@ -198,7 +191,7 @@ export const createOwnedDirIndex = (): OwnedDirIndex => {
  * @mutates host - replaces `getSourceFile`, `fileExists`, `readFile`, and `directoryExists` if the
  *   host has one
  *
- * @internal Not a stable API.
+ * @internal
  */
 export const applyVirtualFiles = (
 	host: ts.CompilerHost,
@@ -207,11 +200,8 @@ export const applyVirtualFiles = (
 	const originalGetSourceFile = host.getSourceFile;
 	const originalFileExists = host.fileExists;
 	const originalReadFile = host.readFile;
-	// A virtual entry may live in a directory that exists nowhere on disk, so
-	// its ancestor chain must report present (see `OwnedDirIndex` for
-	// why resolution never reaches `fileExists` otherwise). A host with no
-	// `directoryExists` assumes all directories exist — nothing to fix there,
-	// and no index to pay for.
+	// TypeScript assumes that every directory exists when the host has no `directoryExists`, so
+	// that needs no index
 	const originalDirectoryExists = host.directoryExists;
 	const virtualDirs = originalDirectoryExists ? createOwnedDirIndex() : undefined;
 
@@ -277,7 +267,7 @@ export interface AnalysisLanguageServiceOptions extends AnalysisProgramOptions {
  * the next `getProgram` applies it, parsing again only what changed.
  *
  * A file that wasn't set is read from disk when the program first needs it. Later edits to it on
- * disk aren't noticed.
+ * disk aren't noticed while the program still uses it.
  *
  * @see `session.ts` for the API that also transforms components and caches their dependencies
  */
@@ -320,18 +310,16 @@ export interface AnalysisLanguageService {
 }
 
 // `ts.Diagnostics` isn't in the public typings, so the codes are literals
-/** An `extends` bare specifier that doesn't resolve. */
+/** An `extends` that doesn't resolve: a bare specifier, or a path without `.json`. */
 const TS_FILE_NOT_FOUND = 6053;
-/** An `extends` path that doesn't exist or can't be read. */
+/** An `extends` path to a `.json` that doesn't exist, or a target that can't be read. */
 const TS_CANNOT_READ_FILE = 5083;
 /** An `extends` target whose root value isn't an object. */
 const TS_ROOT_NOT_OBJECT = 5092;
 
 /**
- * Whether a `parseJsonConfigFileContent` diagnostic means a config in the
- * `extends` chain didn't load: a target that's missing or unreadable, one that
- * fails to parse (a syntax diagnostic, TypeScript's 1xxx range), or one whose
- * root isn't an object.
+ * Whether a diagnostic means that a config in the `extends` chain didn't load. The 1xxx codes that a
+ * config can get are syntax errors.
  */
 const isConfigChainDiagnostic = (diagnostic: ts.Diagnostic): boolean =>
 	diagnostic.category === ts.DiagnosticCategory.Error &&
@@ -363,18 +351,16 @@ const formatConfigDiagnostic = (diagnostic: ts.Diagnostic, configPath: string): 
  * Relative paths inside the config resolve against its own directory, as with `tsc -p`, even when
  * it was found in a parent of `projectRoot`.
  *
- * Other mistakes in the config, such as an unknown option or an `include` that matches nothing, are
- * ignored here without a warning.
+ * Mistakes in a config that does load, such as an unknown option or an `include` that matches
+ * nothing, are ignored without a warning.
  *
  * Each call reads the config and searches the disk for the files, so keep the result.
  *
  * @returns `compilerOptions` as configured, and `rootFileNames` as absolute paths. The programs of
  *   this module turn `allowJs` on afterwards, so it can be off here
  *
- * @throws Error when the config is missing or isn't valid JSON, or one that it `extends` is.
- *   TypeScript itself would go on without the inherited options, and types would become `any` with
- *   no sign of why. A SvelteKit project's generated config is missing until `svelte-kit sync` has
- *   run, and the message then says to run it.
+ * @throws Error when the config, or one that it `extends`, can't be loaded. TypeScript itself would
+ *   go on without the inherited options, and types would become `any` with no sign of why
  */
 export const loadTsconfig = (
 	options?: LoadTsconfigOptions,
@@ -514,7 +500,7 @@ const resolveSvelteShimPaths = (): ReadonlyArray<string> => {
  * installed copy of svelte2tsx isn't.
  *
  * @param fileName - with forward slashes, as `ts.SourceFile.fileName` has it
- * @internal Not a stable API.
+ * @internal
  */
 export const isSvelteShimPath = (fileName: string): boolean =>
 	resolveSvelteShimPaths().includes(fileName);
@@ -532,7 +518,7 @@ export const isSvelteShimPath = (fileName: string): boolean =>
  * component in the program, a file that uses that global can be documented with the shim's meaning,
  * without a warning.
  *
- * @internal Not a stable API.
+ * @internal
  */
 export const getSvelteShimRoots = (paths: Iterable<string>): ReadonlyArray<string> => {
 	for (const path of paths) {
@@ -547,7 +533,7 @@ export const getSvelteShimRoots = (paths: Iterable<string>): ReadonlyArray<strin
  *
  * @param extraRoots - the analyzed files, virtuals included. Their order can change the output,
  *   since it decides the order in which global declarations merge, so pass them sorted
- * @internal Not a stable API.
+ * @internal
  */
 export const buildRootFileNames = (
 	tsconfigRoots: Iterable<string>,
@@ -563,11 +549,6 @@ export const buildRootFileNames = (
  * For files that change, `createAnalysisSession` reuses what it has parsed.
  *
  * @throws Error when the tsconfig can't be loaded (see `loadTsconfig`)
- *
- * @example
- * ```ts
- * const program = createAnalysisProgram({projectRoot: process.cwd()});
- * ```
  */
 export const createAnalysisProgram = (
 	options?: Omit<AnalysisProgramOptions, 'system'>,
@@ -585,8 +566,7 @@ export const createAnalysisProgram = (
 	const allRootFiles = buildRootFileNames(rootFileNames, [...virtualFiles.keys()]);
 
 	const host = ts.createCompilerHost(compilerOptions);
-	// Resolution keys off the copied snapshot, not the caller's map — same
-	// view as the file-serving hooks, and no `SvelteVirtualFile` retention.
+	// the copy, not the caller's map (see `applyVirtualFiles`)
 	const entries = applyVirtualFiles(host, virtualFiles);
 	host.resolveModuleNameLiterals = createResolveModuleNameLiterals((p) => entries.has(p), host);
 
@@ -687,9 +667,7 @@ export const createAnalysisLanguageService = (
 			if (entry) return entry.content;
 			return system.readFile(path);
 		},
-		// Owned files may live in directories that exist nowhere on disk
-		// (virtuals, unsaved buffers) — see `OwnedDirIndex` for why the
-		// answer must come from the owned set as well as the disk.
+		// see `OwnedDirIndex`
 		directoryExists: (path) => ownedDirs.has(path) || system.directoryExists(path),
 		getCurrentDirectory: () => projectRoot,
 		getDirectories: system.getDirectories,
@@ -700,27 +678,15 @@ export const createAnalysisLanguageService = (
 	const host: ts.LanguageServiceHost = {
 		getCompilationSettings: () => compilerOptions,
 		getScriptFileNames: () => {
-			// Combine tsconfig roots with owned roots. Set semantics
-			// dedupe when an owned file was also a tsconfig root. Owned roots
-			// are sorted rather than kept in ingest order: root order sets the
-			// program's file order, and with it the merge order of
-			// `declare global`, module augmentations, and interface merging.
-			// The LS compares root lists by content, so a stable sort keeps
-			// program reuse intact.
-			// Svelte shims lead (see `getSvelteShimRoots`), joining with the
-			// first owned virtual and leaving with the last.
 			if (ownedRoots.size === 0) return [...tsconfigRoots];
+			// sorted, not in the order the files were set, since root order can change the output (see
+			// `buildRootFileNames`)
 			return buildRootFileNames(tsconfigRoots, [...ownedRoots].sort(compareStrings));
 		},
 		getScriptVersion: (fileName) => {
 			const entry = owned.get(fileName);
-			// External / disk-only files: stable version. We don't watch them;
-			// the LS reads them once into the document registry. The sentinel is
-			// non-numeric so it can never collide with an owned version — owned
-			// versions start at 1, and the LS/document registry reparse only on a
-			// version-string *change*, so a colliding constant would make the
-			// first `setFile` of a previously-disk-resolved file a silent no-op
-			// (stale AST served despite new content).
+			// Not a number, so it never equals an owned version. An equal one could hide the first
+			// `setFile` of a file that TypeScript had read from disk.
 			return entry ? String(entry.version) : 'disk';
 		},
 		getScriptSnapshot: (fileName) => {
@@ -733,8 +699,7 @@ export const createAnalysisLanguageService = (
 		},
 		getCurrentDirectory: () => projectRoot,
 		getDefaultLibFileName: ts.getDefaultLibFilePath,
-		// `ScriptKind.Unknown` (0) is falsy, so `ensureScriptKind` falls back to
-		// extension inference for files without an override — the pre-hook default.
+		// `Unknown` lets the extension decide
 		getScriptKind: (fileName) => owned.get(fileName)?.scriptKind ?? ts.ScriptKind.Unknown,
 		fileExists: moduleResolutionHost.fileExists,
 		readFile: moduleResolutionHost.readFile,
@@ -809,7 +774,7 @@ const externalityPrefixes = (
  * (`getSourceRoot`). The last covers generated files such as `.svelte-kit/non-ambient.d.ts`, while
  * a `.d.ts` beside the source is the project's own.
  *
- * `createIsExternalPath` applies the same rule to a path. Change the two together.
+ * `createIsExternalPath` is the twin for a path. Change the two together.
  *
  * @param options - normalized, as `createSourceOptions` returns them
  */
@@ -821,12 +786,13 @@ export const createIsExternalFile = (options: ModuleSourceOptions): IsExternalFi
 		(sf.isDeclarationFile && !sf.fileName.startsWith(sourcePrefix));
 };
 
-/** Declaration-file suffixes — the path-string stand-in for `isDeclarationFile`. */
+/** The endings that mark a declaration file, where there is no `ts.SourceFile` to ask. */
+// TODO `ts.SourceFile.isDeclarationFile` is also `true` for a name like `x.d.css.ts`
 const DECLARATION_FILE_SUFFIXES = ['.d.ts', '.d.mts', '.d.cts'];
 
 /**
- * `createIsExternalFile` for a path with forward slashes, where there is no `ts.SourceFile`. The
- * extension tells whether it's a declaration file.
+ * `createIsExternalFile` for a path with forward slashes, where there is no `ts.SourceFile`. A path
+ * that ends in `.d.ts`, `.d.mts`, or `.d.cts` counts as a declaration file.
  *
  * This isn't the opposite of `isSource`. A file in `src/lib/internal/`, which the default `exclude`
  * leaves out, is neither source nor external, and a re-export from it isn't one from a package.

@@ -139,9 +139,9 @@ const sourceOptions = createSourceOptions(process.cwd(), {
 		<p>
 			Every file the tsconfig includes loads, which makes a cold start scale with the project.
 			<code>rootFileNames</code> narrows that to the source files, their declaration files included,
-			and what they import; an ambient type declared in any other file then resolves to
-			<code>any</code>, unless you keep the declaration files with the
-			<code>declarationFileRoots</code> preset (see <DeclarationLink name="RootFileNames" />).
+			and what they import; an ambient type declared in any other file can then be lost, and what is
+			typed through it is often <code>any</code>. The <code>declarationFileRoots</code> preset keeps
+			the tsconfig's declaration files (see <DeclarationLink name="RootFileNames" />).
 		</p>
 	</TomeSection>
 </TomeContent>
