@@ -462,6 +462,71 @@ export function fn({a, b}: {a: string; b: number}): string { return a + String(b
 			});
 		});
 
+		test('an array pattern’s @param documents by position, or warns by its text', async () => {
+			const { modules, diagnostics } = await analyzeTestProject({
+				'src/lib/a.js': `/**
+ * @param {any} [[a, b], c] - x
+ * @param {any} [d = 1, e] - y
+ */
+export const f = ([[a, b], c], [d = 1, e]) => {};
+/** @param {any} [[a, b], c] - z */
+export const g = () => {};
+`
+			});
+			const f = modules[0]?.declarations.find((d) => d.name === 'f');
+			assert(f?.kind === 'function', 'expected a function declaration');
+			assert.deepStrictEqual(
+				f.parameters.map((p) => [p.docName, p.description, p.defaultValue]),
+				[
+					[undefined, 'x', undefined],
+					[undefined, 'y', undefined]
+				]
+			);
+			assert.deepStrictEqual(
+				unknownParam(diagnostics).map((d) => [d.functionName, d.paramName]),
+				[['g', '[[a, b], c]']]
+			);
+		});
+
+		test('a comma in the default of a named @param is part of the default', async () => {
+			const { modules } = await analyzeTestProject({
+				'src/lib/a.js': `/**
+ * @param {string} [names=John, Jane] - x
+ * @param {Map<string, number>} [m=new Map<string, number>()] - y
+ * @param {any} [opts=new Map<string, number>()] - z
+ */
+export const f = (names, m, {size}) => {};
+`
+			});
+			const f = modules[0]?.declarations.find((d) => d.name === 'f');
+			assert(f?.kind === 'function', 'expected a function declaration');
+			assert.deepStrictEqual(
+				f.parameters.map((p) => [p.docName, p.description, p.defaultValue]),
+				[
+					[undefined, 'x', 'John, Jane'],
+					[undefined, 'y', 'new Map<string, number>()'],
+					['opts', 'z', 'new Map<string, number>()']
+				]
+			);
+		});
+
+		test('the text of an array pattern is no property description of a nameless tag', async () => {
+			const { modules } = await analyzeTestProject({
+				'src/lib/a.js': `/**
+ * @param {any} [[a, b], c] - x
+ * @param {any} - y
+ */
+export const f = ([[a, b], c], {d}) => {};
+`
+			});
+			const f = modules[0]?.declarations.find((d) => d.name === 'f');
+			assert(f?.kind === 'function', 'expected a function declaration');
+			assert.deepStrictEqual(
+				f.parameters.map((p) => p.propertyDescriptions),
+				[undefined, undefined]
+			);
+		});
+
 		test('dotted @param key whose root is not a real parameter emits a warning', async () => {
 			const files = {
 				'src/lib/fn.ts': `

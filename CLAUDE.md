@@ -107,8 +107,8 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   entry contributes (`z.infer<typeof S>`, `Omit<Base, 'a'>`), projected as the alias path
   projects the same type; a named interface or class base keeps its members
   (`extractComputedHeritageMembers`). Literal member names are unquoted
-  (`memberNameText`); a property with a computed name is skipped, and a method keeps its
-  source text.
+  (`memberNameText`), in brackets too (`['a']`); a property with any other computed name is
+  skipped, and a method keeps its source text.
   - **JS classes** read as the checker does: JSDoc modifiers (`extractModifiers`),
     `@implements`/`@extends {Base<T>}` heritage, and `this.x = …` assignments as `variable`
     members (`collectThisAssignedMembers`, whose TSDoc owns typing, modifier, and doc
@@ -149,8 +149,8 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     in its position, as TS does (`destructuredParamTag`), with its dotted keys, and carries
     the tag's name in `docName`; a callable property's function type, which TS gives no
     JSDoc, takes the property's tag in that position (`callablePropertyParamTag`). An
-    array pattern's `@param [a, b] - x` (`isArrayPatternParamTag`) documents by position
-    with no `docName`.
+    array pattern's `@param [a, b] - x` (`isArrayPatternParamTag`) documents an array
+    parameter by position with no `docName`.
   - A parameter is `optional` whenever a caller may omit it (`checker.isOptionalParameter`:
     `?`, an initializer, JS `@param {T} [b]` or `{T=}`), in TS and JS alike. A bracketed
     `[b=0]` supplies `defaultValue` when there's no initializer (`jsdocParamTagDefault`).

@@ -31,7 +31,8 @@
 							"description": "Description 4"
 						}
 					],
-					"returnType": "boolean"
+					"returnType": "boolean",
+					"returnDescription": "Description 5"
 				}
 			]
 		},

@@ -213,7 +213,7 @@
 			</p>
 			<p>
 				Props and members a package contributes (like <code>HTMLButtonAttributes</code> extended by
-				a component's props) are left out, and the package type is named in
+				a component's props) are left out, and the package type is usually named in
 				<code>externalTypes</code>, unless the <code>$props()</code> destructuring names them.
 			</p>
 			<p>
@@ -406,8 +406,8 @@
 					<code>docName</code>: the name a destructured parameter's <code>@param</code> tag gives it
 					(<code>options</code> under <code>@param options</code>), the tag TypeScript matches by
 					position, or on a callable property's function type the property's tag in that position;
-					absent when there's none and for an array pattern's tag (<code>@param [a, b]</code>),
-					whose name is no name
+					absent when there's none and for an array parameter's bracketed tag
+					(<code>@param [a, b]</code>), whose name is an element's
 				</li>
 				<li><code>type</code>: resolved TypeScript type as a string</li>
 				<li>

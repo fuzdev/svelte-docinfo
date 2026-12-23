@@ -591,6 +591,67 @@ describe('jsdocParamTagDefault', () => {
 		assert.strictEqual(defaultOf('@param {number} a - d'), undefined);
 		assert.strictEqual(defaultOf('@param {number} [a=] - d'), undefined);
 	});
+
+	test('keeps a default with a comma', () => {
+		assert.strictEqual(defaultOf('@param {any} [a=John, Jane] - d'), 'John, Jane');
+	});
+});
+
+describe('parseComment array pattern @param tags', () => {
+	test.each([
+		['[a, b]', 'a'],
+		['[a, [b, c]]', 'a'],
+		['[a, b = "]"]', 'a'],
+		['[a = 1, b]', 'a'],
+		['[a = foo bar, b]', 'a'],
+		['[[a, b], c]', '[[a, b], c]'],
+		['[[a, b] = [1], c]', '[[a, b] = [1], c]'],
+		['[[a,\n *  b], c]', '[[a, b], c]'],
+		['[[a, b]]', '[[a, b]]'],
+		['[{a}, b]', '[{a}, b]'],
+		['[{a, b}, c]', '[{a, b}, c]'],
+		['[{a: x}, b]', '[{a: x}, b]'],
+		['[{a = 1, b}, c]', '[{a = 1, b}, c]'],
+		['[{a, b}]', '[{a, b}]'],
+		['[[{a, b}], c]', '[[{a, b}], c]'],
+		['[{a,\n *  b}, c]', '[{a, b}, c]'],
+		['[, b]', '[, b]'],
+		['[\n *  a,\n *  b\n * ]', '[ a, b ]']
+	])('`%s` is recorded as `%s`, without the pattern in its description', (pattern, name) => {
+		const result = parseFirstStatement(
+			`/**\n * @param ${pattern} - Description [1]\n */\nfunction fn() {}\n`
+		);
+		assert.deepStrictEqual({ ...result?.params }, { [name]: 'Description [1]' });
+	});
+});
+
+describe('parseComment array pattern descriptions', () => {
+	test('keep their own lines, blank ones and lists included', () => {
+		const result = parseFirstStatement(
+			'/**\n * @param [{a, b}, c] - one\n *\n * - two\n *   - three\n */\nfunction fn() {}\n'
+		);
+		const plain = parseFirstStatement(
+			'/**\n * @param a - one\n *\n * - two\n *   - three\n */\nfunction fn() {}\n'
+		);
+		assert.strictEqual(result?.params?.['[{a, b}, c]'], plain?.params?.a);
+		assert.include(plain?.params?.a, '\n\n- two\n- three');
+	});
+});
+
+describe('parseComment @see lines', () => {
+	test('text that starts on a later line has no `*`', () => {
+		const result = parseFirstStatement(
+			'/**\n * @see\n *\n * foo\n * @see\n * bar\n * @see baz\n * **bold** x\n */\nconst a = 1;\n'
+		);
+		assert.deepStrictEqual(result?.seeAlso, ['foo', 'bar', 'baz **bold** x']);
+	});
+
+	test('a blank line joins like any other', () => {
+		const result = parseFirstStatement(
+			'/**\n * @see a\n *\n * b\n *\n *\n * c * d\n */\nconst a = 1;\n'
+		);
+		assert.deepStrictEqual(result?.seeAlso, ['a b c * d']);
+	});
 });
 
 describe('parseComment nested @param tags', () => {

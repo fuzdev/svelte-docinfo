@@ -413,14 +413,12 @@ const collectParamTag = (
 	params: Record<string, string>,
 	sourceFile: ts.SourceFile
 ): void => {
-	const paramName = ts.isIdentifier(tag.name) ? tag.name.text : tag.name.getText(sourceFile);
+	const paramName = paramTagName(tag, sourceFile);
 	const tagText = jsdocCommentText(tag.comment, sourceFile);
 	if (paramName && tagText) {
-		// an array pattern's rest (`, b]` of `@param [a, b] - x`) isn't description
-		const description = isArrayPatternParamTag(tag, sourceFile)
-			? tagText.slice(tagText.indexOf(']') + 1)
-			: tagText;
-		params[paramName] = cleanTagDescription(description);
+		params[paramName] = cleanTagDescription(
+			isArrayPatternParamTag(tag, sourceFile) ? dropPatternRest(tagText, tag, sourceFile) : tagText
+		);
 	}
 	const typeNode = tag.typeExpression?.type;
 	if (typeNode && ts.isJSDocTypeLiteral(typeNode)) {
@@ -431,20 +429,116 @@ const collectParamTag = (
 };
 
 /**
+ * The description in the comment of an array pattern's tag, which can start with the rest of the
+ * pattern (`, b]` of `@param [a, b] - x`).
+ */
+const dropPatternRest = (
+	comment: string,
+	tag: ts.JSDocPropertyLikeTag,
+	sourceFile: ts.SourceFile
+): string => {
+	const { open, close } = tagBracket(tag, sourceFile)!;
+	const pattern = unmaskText(sourceFile.text.slice(open + 1, close + 1), sourceFile)
+		.replace(/\n[ \t]*\*/g, '\n')
+		.replace(/\s+/g, '');
+	// how much of the pattern TypeScript reads before the comment starts varies, so drop the
+	// longest end of the pattern that the comment starts with, whitespace and margin `*`s aside
+	for (let start = 0; start < pattern.length; start++) {
+		let i = 0;
+		let matched = start;
+		while (i < comment.length && matched < pattern.length) {
+			if (comment[i] === pattern[matched]) matched++;
+			else if (!/[\s*]/.test(comment[i]!)) break;
+			i++;
+		}
+		if (matched === pattern.length) return comment.slice(i);
+	}
+	return comment;
+};
+
+/**
+ * The name that a `@param` tag's description is recorded under: the written one, dots included. An
+ * array pattern whose first element has no name of its own (`[[a, b], c]`, `[{a}, b]`) gives its
+ * whole text.
+ */
+export const paramTagName = (
+	tag: ts.JSDocPropertyLikeTag,
+	sourceFile: ts.SourceFile = tag.getSourceFile()
+): string => {
+	const name = ts.isIdentifier(tag.name) ? tag.name.text : tag.name.getText(sourceFile);
+	if (name || !isArrayPatternParamTag(tag, sourceFile)) return name;
+	const { open, close } = tagBracket(tag, sourceFile)!;
+	return unmaskText(
+		sourceFile.text.slice(open, close + 1).replace(/\s*\n[ \t]*\*?[ \t]*/g, ' '),
+		sourceFile
+	);
+};
+
+/**
  * Whether a `@param` tag names an array pattern: `@param [a, b] - the pair`, for a parameter
  * written `[a, b]`.
  *
  * TypeScript reads the bracket as JSDoc's optional parameter, so the tag's name is `a` and its
- * comment starts with the rest of the pattern (`, b] - the pair`). Match such a tag to its
- * parameter by position, not by that name. It is `false` for a pattern it can't tell from an
- * optional parameter: one of a single element (`[a]`), or one whose first element has a default or
- * is a pattern itself.
+ * comment usually starts with the rest of the pattern (`, b] - the pair`). Match such a tag to its
+ * parameter by position, not by that name. It is `false` for a pattern of a single name (`[a]`),
+ * which it can't tell from an optional parameter. It is `true` for an optional parameter whose
+ * default has a comma outside inner brackets and quotes (`[a=x, y]`).
  */
 export const isArrayPatternParamTag = (
 	tag: ts.JSDocPropertyLikeTag,
 	sourceFile: ts.SourceFile = tag.getSourceFile()
-): boolean =>
-	tag.isBracketed && /^\s*,[^\]]*\]/.test(jsdocCommentText(tag.comment, sourceFile) ?? '');
+): boolean => {
+	const bracket = tagBracket(tag, sourceFile);
+	// a comma can also be in an optional parameter's default (`[a=x, y]`), so a caller that must
+	// tell them apart checks the parameter too
+	return !!bracket && (bracket.comma || (ts.isIdentifier(tag.name) && !tag.name.text));
+};
+
+/** The brackets around a `@param` tag's name, when it has them and they close. */
+const tagBracket = (
+	tag: ts.JSDocPropertyLikeTag,
+	sourceFile: ts.SourceFile
+): { open: number; close: number; comma: boolean } | undefined => {
+	if (!tag.isBracketed) return undefined;
+	const { text } = sourceFile;
+	// the type can come before the name or after it
+	const type = tag.typeExpression;
+	const open = text.indexOf('[', type && type.pos < tag.name.pos ? type.end : tag.tagName.end);
+	const inner = scanBracket(text, open + 1, tag.end);
+	return inner && { open, ...inner };
+};
+
+/**
+ * Find the `]` that closes a bracket opened before `start`, and whether a comma comes before it
+ * outside any inner bracket. Inner brackets and quoted strings are skipped, but a regex literal
+ * isn't recognized. The result is `undefined` when nothing closes it before `end`.
+ */
+const scanBracket = (
+	text: string,
+	start: number,
+	end: number
+): { close: number; comma: boolean } | undefined => {
+	let comma = false;
+	let depth = 0;
+	let quote: string | undefined;
+	for (let i = start; i < end; i++) {
+		const char = text[i]!;
+		if (quote) {
+			if (char === '\\') i++;
+			else if (char === quote) quote = undefined;
+		} else if (char === "'" || char === '"' || char === '`') {
+			quote = char;
+		} else if (char === '[' || char === '{' || char === '(') {
+			depth++;
+		} else if (char === ']' || char === '}' || char === ')') {
+			if (depth === 0) return char === ']' ? { close: i, comma } : undefined;
+			depth--;
+		} else if (char === ',' && depth === 0) {
+			comma = true;
+		}
+	}
+	return undefined;
+};
 
 /**
  * The default that a bracketed `@param` tag writes, as source text with its quotes: `0` in
@@ -455,7 +549,8 @@ export const isArrayPatternParamTag = (
  * literal isn't recognized: `[c=/]/]` gives `/`.
  *
  * This reads the tag alone. A bracket on a parameter that can't be omitted (`b: number` in
- * TypeScript) gives it no default, which is for the caller to check.
+ * TypeScript) gives it no default, which is for the caller to check. Nor does it tell an array
+ * pattern (`[a = 1, b]`) from a default with a comma.
  */
 export const jsdocParamTagDefault = (
 	tag: ts.JSDocParameterTag,
@@ -467,26 +562,10 @@ export const jsdocParamTagDefault = (
 	while (i < tag.end && /\s/.test(text[i]!)) i++;
 	if (text[i] !== '=') return undefined;
 	const start = i + 1;
-	let depth = 0;
-	let quote: string | undefined;
-	for (i = start; i < tag.end; i++) {
-		const char = text[i]!;
-		if (quote) {
-			if (char === '\\') i++;
-			else if (char === quote) quote = undefined;
-		} else if (char === "'" || char === '"' || char === '`') {
-			quote = char;
-		} else if (char === '[' || char === '{' || char === '(') {
-			depth++;
-		} else if (char === ']' || char === '}' || char === ')') {
-			if (depth === 0) break;
-			depth--;
-		}
-	}
-	// an unclosed bracket leaves `i` at the tag's end — no recoverable default
-	if (text[i] !== ']') return undefined;
+	const bracket = scanBracket(text, start, tag.end);
+	if (!bracket) return undefined;
 	const value = text
-		.slice(start, i)
+		.slice(start, bracket.close)
 		.replace(/\n[ \t]*\*[ \t]?/g, '\n')
 		.trim();
 	return value ? unmaskText(value, sourceFile) : undefined;
@@ -569,8 +648,7 @@ export const parseCsspropTagText = (text: string): TsdocCssProperty | undefined 
  * These JSDoc nodes have docs of their own:
  *
  * - a `@typedef` or `@callback` tag: the alias's docs (`parseTypedefComment`)
- * - a `@callback`'s signature: its `@param` and `@returns` descriptions, though the output drops
- *   the `@returns` one
+ * - a `@callback`'s signature: its `@param` and `@returns` descriptions
  * - an `@overload`'s signature: that overload's docs
  * - a `@property` or `@param` tag that declares a member: its description, as `text`
  *
@@ -933,8 +1011,8 @@ const parseCommentParts = (
 			const fullTagText = unmaskText(tag.getText(sourceFile), sourceFile);
 			// Extract content after @see, handling JSDoc formatting artifacts
 			const seeContent = fullTagText
-				.replace(/^@see\s+/, '') // remove @see prefix
-				.replace(/\n\s*\*\s*/g, ' ') // remove JSDoc line continuations
+				.replace(/^@see(?:[ \t]|\r?\n[ \t]*\*?)*/, '') // remove @see prefix, and blank lines after it
+				.replace(/(?:\r?\n[ \t]*\*?[ \t]*)+/g, ' ') // join lines, blank ones included
 				.replace(/\s*\*\s*$/, '') // remove trailing asterisk artifacts
 				.trim();
 

@@ -61,6 +61,59 @@ export class C {
 	});
 });
 
+describe('literal member names in brackets', () => {
+	test('document as the name they give, on every container kind', async () => {
+		const { modules, diagnostics } = await analyzeSource(`export interface I {
+	['a']: string;
+	[1]?: boolean;
+	['b'](): void;
+	[\`d\`]: string;
+}
+export type T = {
+	['a']: string;
+	[1]?: boolean;
+	['b'](): void;
+	[\`d\`]: string;
+};
+export class C {
+	['a'] = '';
+	[1]?: boolean;
+	['b'](): void {}
+	get ['c'](): number {
+		return 1;
+	}
+}`);
+		const namesOf = (name: string): Array<string> | undefined => {
+			const declaration = modules[0]?.declarations.find((d) => d.name === name);
+			assert(declaration && 'members' in declaration, `expected members on ${name}`);
+			return declaration.members.map((m) => m.name);
+		};
+		assert.deepStrictEqual(namesOf('I'), ['a', '1', 'b', 'd']);
+		assert.deepStrictEqual(namesOf('T'), ['a', '1', 'b', 'd']);
+		assert.deepStrictEqual(namesOf('C'), ['a', '1', 'b', 'c']);
+		assert.deepStrictEqual(diagnostics, []);
+	});
+});
+
+describe('`(call)` members', () => {
+	test('a single signature keeps its `@returns` text', async () => {
+		const module = await analyzeFile(`export interface I {
+	/** @returns Description 1 */
+	(): number;
+}
+export type T = {
+	/** @returns Description 2 */
+	(): number;
+};`);
+		const described = module.declarations.map((d) => {
+			const member = 'members' in d ? d.members[0] : undefined;
+			assert(member?.kind === 'function', 'expected a (call) member');
+			return member.returnDescription;
+		});
+		assert.deepStrictEqual(described, ['Description 1', 'Description 2']);
+	});
+});
+
 describe('readonly index signatures', () => {
 	test('the readonly modifier survives on both container kinds', async () => {
 		const module = await analyzeFile(`export interface I {

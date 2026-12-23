@@ -95,6 +95,7 @@ const EXT = {
 		export interface ExtIdx { [key: string]: number }
 		export interface ExtBags { div: Ext; span: Ext2 }
 		export default interface ExtDefault { d1: string }
+		export type ExtOmit<T, K> = { [P in keyof T as P extends K ? never : P]: T[P] };
 	`
 };
 
@@ -1098,6 +1099,108 @@ describe('filterDocumentedProperties: composition behind a local name', () => {
 		);
 		assert.deepEqual(propNames, ['own']);
 		assert.deepEqual(externalTypes, ['Ext']);
+	});
+
+	test.each([
+		// a package's utility type over a mix gives the bags in its arguments
+		["ExtOmit<Ext & { own: 1 }, 'e2'>", ['Ext']],
+		["ExtOmit<Props, 'e2'>", ['Ext']],
+		["ExtOmit<WithRef<Ext> & { own: 1 }, 'e2'>", ['Ext']],
+		["ExtOmit<ExtOmit<Ext & Ext2 & { own: 1 }, 'e2'> & { b: 1 }, 'e1'>", ['Ext2']],
+		// a type parameter gives what its argument does
+		['WithRef<Ext>', ['Ext']],
+		['WithRef<WithRef<ExtG<string>>>', ['ExtG<string>']],
+		['WithRef<Mask<Ext>>', ['Mask<Ext>']],
+		['WithRef<ExtIdx>', ['ExtIdx']],
+		['WithDefault', ['Ext']],
+		['Both<Ext>', ['Ext', 'Ext2']],
+		['Both<Both<Ext>>', ['Ext', 'Ext2']],
+		['Mask<(Ext & { a: 1 }) | (Ext2 & { b: 1 })>', ['Ext', 'Ext2']],
+		// an argument whose members the type doesn't have isn't listed
+		["ExtOmit<Ext & Ext2 & { own: 1 }, 'e1' | 'e2'>", ['Ext2']],
+		["ExtOmit<Ext & { own: 1 }, 'e1' | 'e2'>", []],
+		['Item<Ext>', ['Ext2']],
+		['WithRef<{ own: 1 }>', []],
+		['WithDefaultOfItself', []],
+		// a type error, but walking back in through each default would take exponential time
+		['WithDefaultsOfItself<Ext>', ['Ext']],
+		['Loop<Ext>', ['Ext']],
+		// inside a generic, `Omit<A, …>` has no members until `A` is known
+		['Merge<Ext, Ext2>', ['Ext', 'Ext2']],
+		['Merge<Merge<Ext, Ext2>, { own: 1 }>', ['Ext', 'Ext2']],
+		['Holder<Ext>', ['Ext2']],
+		['Rest<Ext>', ['Ext', 'Ext2']]
+	])('`%s`, with members of the project and a package, records %j', (written, expected) => {
+		const { externalTypes } = runFilter(
+			[
+				EXT,
+				{
+					path: '/src/lib/test.ts',
+					content: `
+						import type {Ext, Ext2, ExtG, ExtIdx, ExtOmit} from './external/ext.js';
+						interface Props extends Ext { own: 1 }
+						type Mask<T> = { [K in keyof T]: T[K] };
+						type WithRef<T> = T & { ref: 1 };
+						type WithDefault<T = Ext> = T & { ref: 1 };
+						type WithDefaultOfItself<T = WithDefaultOfItself<1>> = T & { ref: 1 };
+						type WithDefaultsOfItself<
+							T,
+							A = WithDefaultsOfItself<T, 1>,
+							B = WithDefaultsOfItself<T, 2>,
+							C = WithDefaultsOfItself<T, 3>,
+							D = WithDefaultsOfItself<T, 4>,
+							E = WithDefaultsOfItself<T, 5>
+						> = T & { ref: [A, B, C, D, E] } & A & B & C & D & E;
+						type Both<T> = T & Ext2;
+						type Item<T> = { item: T } & Ext2;
+						type Loop<T> = T & { next: Loop<Loop<T>> };
+						type Merge<A, B> = ExtOmit<A, keyof B> & B;
+						type Rest<T> = ExtOmit<T, 'e1'> & Ext2;
+						type Holder<T> = ExtOmit<{ item: T }, 'b'> & Ext2;
+						export type P = ${written};
+					`
+				}
+			],
+			'P',
+			isExternal
+		);
+		assert.deepEqual(externalTypes, expected);
+	});
+
+	test.each([
+		['T[]', 'string | number', '(string | number)[]'],
+		['T[]', '() => void', '(() => void)[]'],
+		['T[]', 'keyof Ext', '(keyof Ext)[]'],
+		['T[]', 'string[]', 'string[][]'],
+		["T['length']", 'string | string[]', "(string | string[])['length']"],
+		['keyof T', 'Ext | Ext2', 'keyof (Ext | Ext2)'],
+		['T & Ext', 'Ext | Ext2', '(Ext | Ext2) & Ext'],
+		['T | null', '() => void', '(() => void) | null'],
+		['T | null', 'string | number', 'string | number | null'],
+		['[T?]', 'string | number', '[(string | number)?]'],
+		['T extends 1 ? T : 2', '() => void', '(() => void) extends 1 ? () => void : 2'],
+		['Ext2 | T', 'string', 'Ext2 | string'],
+		['null | T', "\n| 'a'\n| 'b'", "null | 'a'\n| 'b'"],
+		['T[]', '& Ext & Ext2', '(Ext & Ext2)[]']
+	])('`ExtG<%s>` for the argument `%s` is `ExtG<%s>`', (param, arg, expected) => {
+		// through a second generic, so that the argument is known by what it stands for
+		const { externalTypes } = runFilter(
+			[
+				EXT,
+				{
+					path: '/src/lib/test.ts',
+					content: `
+						import type {Ext, Ext2, ExtG} from './external/ext.js';
+						type A<T> = ExtG<${param}> & { own: 1 };
+						type B<U> = A<U>;
+						export type P = B<${arg}>;
+					`
+				}
+			],
+			'P',
+			isExternal
+		);
+		assert.deepEqual(externalTypes, [`ExtG<${expected}>`]);
 	});
 
 	test('past the depth cap the deepest reference reached is what gets recorded', () => {

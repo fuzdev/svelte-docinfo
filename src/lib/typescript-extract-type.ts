@@ -117,8 +117,8 @@ export const extractTypeInfo = (
 		for (const member of node.members) {
 			if (ts.isPropertySignature(member)) {
 				// `memberNameText` covers identifier and string/numeric-literal names
-				// (`'data-foo': string`, `42: boolean`) like the symbol-based type-alias
-				// path; computed names stay skipped (runtime-dependent)
+				// (`'data-foo': string`, `42: boolean`, `['a']: string`) like the
+				// symbol-based type-alias path; other computed names stay skipped
 				const propName = memberNameText(member.name);
 				if (propName === undefined) continue;
 				const propDeclaration: MemberJsonBuild = {

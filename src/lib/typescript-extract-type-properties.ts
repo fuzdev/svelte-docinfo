@@ -391,7 +391,8 @@ export const extractComputedHeritageMembers = (
  * declares is left out, and named in `externalTypes`.
  *
  * A JSDoc typedef reads the same way. The `@property` tags of a `@typedef {object}` are its
- * properties, and a `@callback` has a `(call)` member that carries its `@param` text.
+ * properties, and a `@callback` has a `(call)` member that carries its `@param` and `@returns`
+ * text.
  */
 export const extractTypeAliasProperties = (
 	node: TypeAliasLike,

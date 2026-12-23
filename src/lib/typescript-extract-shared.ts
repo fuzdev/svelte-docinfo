@@ -42,6 +42,7 @@ import {
 	hasDocContent,
 	isArrayPatternParamTag,
 	jsdocParamTagDefault,
+	paramTagName,
 	parseComment,
 	parseHiddenJSDocImplementationComment,
 	readParameterTags,
@@ -443,8 +444,9 @@ export const extractSignatureParameters = (
 			!ts.isIdentifier(paramDecl.name)
 				? paramDecl.name
 				: undefined;
+		const isArrayBinding = !!pattern && ts.isArrayBindingPattern(pattern);
 		const docTag = pattern && destructuredParamTag(paramDecl as ts.ParameterDeclaration);
-		const docName = pattern ? (docTag?.name as ts.Identifier | undefined)?.text : param.name;
+		const docName = pattern ? docTag && paramTagName(docTag) : param.name;
 		const description = docName === undefined ? undefined : tsdocParams?.[docName];
 
 		// Collect dotted `@param obj.prop` descriptions for object/destructured
@@ -452,7 +454,7 @@ export const extractSignatureParameters = (
 		// (`obj.prop` → `prop`, `obj.a.b` → `a.b`, an array element's
 		// `arr[].prop` → `[].prop`).
 		let propertyDescriptions: Record<string, string> | undefined;
-		if (tsdocParams && docName !== undefined) {
+		if (tsdocParams && docName) {
 			for (const [key, value] of Object.entries(tsdocParams)) {
 				if (paramKeyRoot(key) === docName && key !== docName) {
 					// Null-prototype map: the sliced sub-path is source-derived and is
@@ -477,7 +479,9 @@ export const extractSignatureParameters = (
 				defaultValue = paramDecl.initializer.getText();
 			} else if (optional) {
 				defaultValue = readParameterTags(paramDecl)
-					.filter((tag) => ts.isIdentifier(tag.name))
+					.filter(
+						(tag) => ts.isIdentifier(tag.name) && !(isArrayBinding && isArrayPatternParamTag(tag))
+					)
 					.map((tag) => jsdocParamTagDefault(tag))
 					.find((value) => value !== undefined);
 			}
@@ -488,14 +492,9 @@ export const extractSignatureParameters = (
 			// a destructured parameter has no name but the positional one
 			// TypeScript gives it, so its pattern rides beside that
 			pattern: pattern && printBindingPattern(pattern),
-			// the tag's name, unless an array pattern's, whose name is no name
-			// (`[a, b]`, or a bracketed `[a]` over an array binding)
-			docName:
-				docTag &&
-				!isArrayPatternParamTag(docTag) &&
-				!(docTag.isBracketed && pattern && ts.isArrayBindingPattern(pattern))
-					? docName
-					: undefined,
+			// the tag's name, unless it is bracketed over an array binding (`[a, b]`),
+			// where it is an element's
+			docName: docTag && !(docTag.isBracketed && isArrayBinding) ? docName : undefined,
 			type: typeString,
 			optional,
 			rest,
@@ -941,12 +940,13 @@ const ownsSignatureDeclarations = (
 
 /**
  * The text of a member's name written as an identifier or as a string or numeric literal, without
- * quotes. It is `undefined` for any other name, a literal in brackets (`['a']`) included.
+ * quotes or brackets (`['a']` is `a`). It is `undefined` for any other name.
  */
-export const memberNameText = (name: ts.PropertyName): string | undefined =>
-	ts.isIdentifier(name) || ts.isStringLiteral(name) || ts.isNumericLiteral(name)
-		? name.text
-		: undefined;
+export const memberNameText = (name: ts.PropertyName): string | undefined => {
+	if (ts.isIdentifier(name)) return name.text;
+	const literal = ts.isComputedPropertyName(name) ? name.expression : name;
+	return ts.isStringLiteralLike(literal) || ts.isNumericLiteral(literal) ? literal.text : undefined;
+};
 
 /**
  * Fill in a property of an interface or type alias from its type, and apply its docs. With a call
@@ -1142,10 +1142,33 @@ const typeContributesOnlyExternal = (
 	return hasExternal;
 };
 
-/** Whether the type that a node refers to is an external bag (`typeContributesOnlyExternal`). */
+/**
+ * Whether the type that a node refers to is an external bag (`typeContributesOnlyExternal`) that
+ * the walk is after (`ExternalTypeWalk.wanted`).
+ */
 const isExternalTypeRefNode = (node: ts.TypeNode, walk: ExternalTypeWalk): boolean => {
-	const { checker, isExternalFile } = walk;
-	return typeContributesOnlyExternal(checker.getTypeAtLocation(node), checker, isExternalFile);
+	const { checker, isExternalFile, wanted } = walk;
+	if (!typeContributesOnlyExternal(checker.getTypeAtLocation(node), checker, isExternalFile)) {
+		return false;
+	}
+	return !wanted || externalDeclarations(node, walk).size > 0;
+};
+
+/**
+ * The external declarations of the parts of the type that a node refers to, or of each member of a
+ * union. Under `ExternalTypeWalk.wanted`, only the ones in it.
+ */
+const externalDeclarations = (node: ts.TypeNode, walk: ExternalTypeWalk): Set<ts.Declaration> => {
+	const { checker, isExternalFile, wanted } = walk;
+	const type = checker.getTypeAtLocation(node);
+	const found: Set<ts.Declaration> = new Set();
+	for (const part of type.isUnion() ? type.types : [type]) {
+		for (const origin of contributionOrigins(part, checker)) {
+			if (!originIsExternal(origin, isExternalFile)) continue;
+			for (const decl of origin) if (!wanted || wanted.has(decl)) found.add(decl);
+		}
+	}
+	return found;
 };
 
 /**
@@ -1166,13 +1189,21 @@ const importedNameOf = (symbol: ts.Symbol, writtenText: string): string | undefi
 	return name === undefined || name === writtenText ? undefined : name;
 };
 
-/**
- * The type arguments, as text, for the type parameters of the declaration being walked. The text is
- * final: import renames and outer type parameters are already replaced in it.
- */
-type TypeParamSubstitutions = ReadonlyMap<ts.TypeParameterDeclaration, string>;
+/** The type argument for a type parameter of the declaration being walked. */
+interface TypeParamSubstitution {
+	/** Its text, with import renames and outer type parameters already replaced. */
+	text: string;
+	/** The argument as written, which is never itself a type parameter with a substitution. */
+	node: ts.TypeNode;
+	/** The substitutions in scope at `node`. */
+	subst: TypeParamSubstitutions | undefined;
+	/** The declarations on the path at `node` (`ExternalTypeWalk.seen`), which a walk of it needs. */
+	seen: ReadonlySet<ts.Declaration>;
+}
 
-/** What stays the same through one walk for `externalTypes` (`collectExternalTypeRefs`). */
+type TypeParamSubstitutions = ReadonlyMap<ts.TypeParameterDeclaration, TypeParamSubstitution>;
+
+/** What a walk for `externalTypes` carries (`collectExternalTypeRefs`). */
 interface ExternalTypeWalk {
 	checker: ts.TypeChecker;
 	isExternalFile: IsExternalFile;
@@ -1181,12 +1212,24 @@ interface ExternalTypeWalk {
 	 * so that two branches can both go through it.
 	 */
 	seen: Set<ts.Declaration>;
+	/**
+	 * Set while walking the type arguments of a reference: the external declarations that its type
+	 * has. An argument that gives it none of them isn't listed.
+	 */
+	wanted?: ReadonlySet<ts.Declaration>;
+	/**
+	 * The external declarations that the last reference outside any generic declaration has. They
+	 * stand in for `wanted` at a reference inside one, like `Omit<T, 'a'>`, whose own type has none
+	 * until `T` is known.
+	 */
+	reached?: ReadonlySet<ts.Declaration>;
 }
 
 /**
  * The source text of a reference, made to read right outside the file it is written in. An import
  * rename becomes the exported name (`importedNameOf`). A type parameter of the declaration being
- * walked becomes its argument, so `ExtG<T>` behind `A<string>` is `ExtG<string>`.
+ * walked becomes its argument, so `ExtG<T>` behind `A<string>` is `ExtG<string>`, in parentheses
+ * where it needs them (`T[]` as `(string | number)[]`).
  *
  * It edits the text instead of printing the type, since the checker loses the written arguments and
  * forms like `X['k']`.
@@ -1206,9 +1249,12 @@ const externalTypeRefText = (
 			// one symbol lookup decides both edit kinds — an identifier is either
 			// a type-parameter reference or an import binding, never both
 			const symbol = walk.checker.getSymbolAtLocation(n);
-			const name = symbol
-				? (substitutionFor(symbol, subst) ?? importedNameOf(symbol, n.text))
-				: undefined;
+			const arg = symbol && substitutionFor(symbol, subst);
+			const name = arg
+				? needsParentheses(arg.node, n.parent)
+					? `(${arg.text})`
+					: arg.text
+				: symbol && importedNameOf(symbol, n.text);
 			if (name !== undefined) {
 				edits.push({ start: n.getStart() - offset, end: n.getEnd() - offset, name });
 			}
@@ -1225,14 +1271,58 @@ const externalTypeRefText = (
 	return out;
 };
 
-/** The argument text for a symbol that is a type parameter in `subst`, else `undefined`. */
+/** The argument for a symbol that is a type parameter in `subst`, else `undefined`. */
 const substitutionFor = (
 	symbol: ts.Symbol,
 	subst: TypeParamSubstitutions | undefined
-): string | undefined => {
+): TypeParamSubstitution | undefined => {
 	if (!subst?.size) return undefined;
 	const paramDecl = symbol.getDeclarations()?.find(ts.isTypeParameterDeclaration);
 	return paramDecl && subst.get(paramDecl);
+};
+
+/** The argument for a node that is only the name of a type parameter in `subst`. */
+const substitutionForNode = (
+	node: ts.TypeNode,
+	checker: ts.TypeChecker,
+	subst: TypeParamSubstitutions | undefined
+): TypeParamSubstitution | undefined => {
+	if (!subst?.size || !ts.isTypeReferenceNode(node)) return undefined;
+	const symbol = checker.getSymbolAtLocation(node.typeName);
+	return symbol && substitutionFor(symbol, subst);
+};
+
+/** Whether a type needs parentheses to stand where the reference `ref` is written. */
+const needsParentheses = (type: ts.TypeNode, ref: ts.Node): boolean =>
+	bindingStrength(type) < requiredStrength(ref);
+
+/** How tightly a type's own syntax binds, from a function type (0) to a name or `A[]` (4). */
+const bindingStrength = (type: ts.TypeNode): number => {
+	if (
+		ts.isFunctionTypeNode(type) ||
+		ts.isConstructorTypeNode(type) ||
+		ts.isConditionalTypeNode(type)
+	) {
+		return 0;
+	}
+	if (ts.isUnionTypeNode(type)) return 1;
+	if (ts.isIntersectionTypeNode(type)) return 2;
+	if (ts.isTypeOperatorNode(type)) return 3;
+	return 4;
+};
+
+/** The least `bindingStrength` that reads as one type in the position of `ref`. */
+const requiredStrength = (ref: ts.Node): number => {
+	const { parent } = ref;
+	if (ts.isArrayTypeNode(parent) || ts.isOptionalTypeNode(parent)) return 4;
+	if (ts.isIndexedAccessTypeNode(parent)) return parent.objectType === ref ? 4 : 0;
+	if (ts.isTypeOperatorNode(parent)) return 3;
+	if (ts.isIntersectionTypeNode(parent)) return 2;
+	if (ts.isUnionTypeNode(parent)) return 1;
+	if (ts.isConditionalTypeNode(parent)) {
+		return parent.checkType === ref || parent.extendsType === ref ? 1 : 0;
+	}
+	return 0;
 };
 
 /**
@@ -1240,22 +1330,41 @@ const substitutionFor = (
  * text is taken with the outer substitutions applied, so that a chain of generics composes. A
  * parameter without an argument takes its default, which can name the parameters before it. One
  * with neither is left out (`referencesTypeParamBoundInDescent`).
+ *
+ * Call it before adding `owner`, the declaration, to `walk.seen`, since an argument is outside it.
  */
 const buildParamSubstitutions = (
+	owner: ts.Declaration | undefined,
 	typeParams: ReadonlyArray<ts.TypeParameterDeclaration> | undefined,
 	typeArgs: ReadonlyArray<ts.TypeNode> | undefined,
 	walk: ExternalTypeWalk,
 	outerSubst: TypeParamSubstitutions | undefined
 ): TypeParamSubstitutions | undefined => {
 	if (!typeParams?.length) return undefined;
-	const map: Map<ts.TypeParameterDeclaration, string> = new Map();
+	const map: Map<ts.TypeParameterDeclaration, TypeParamSubstitution> = new Map();
+	const substitution = (
+		node: ts.TypeNode,
+		subst: TypeParamSubstitutions | undefined,
+		seen: ReadonlySet<ts.Declaration>
+	): TypeParamSubstitution =>
+		substitutionForNode(node, walk.checker, subst) ?? {
+			// a union over several lines can start with a `|`, which reads only at its own start
+			text: externalTypeRefText(node, walk, subst).replace(/^[|&]\s*/, ''),
+			node,
+			subst,
+			seen
+		};
+	const outerSeen: ReadonlySet<ts.Declaration> = new Set(walk.seen);
 	for (let i = 0; i < typeParams.length; i++) {
 		const param = typeParams[i]!;
 		const arg = typeArgs?.[i];
 		if (arg) {
-			map.set(param, externalTypeRefText(arg, walk, outerSubst));
+			map.set(param, substitution(arg, outerSubst, outerSeen));
 		} else if (param.default) {
-			map.set(param, externalTypeRefText(param.default, walk, map));
+			// a default is inside the declaration, and can name it. TypeScript rejects two that do so
+			// through each other, but walking back in through them would take exponential time
+			const seen = owner ? new Set([...outerSeen, owner]) : outerSeen;
+			map.set(param, substitution(param.default, map, seen));
 		}
 	}
 	return map;
@@ -1374,11 +1483,11 @@ const collectFromLocalComposition = (
 		) {
 			continue;
 		}
-		seen.add(decl);
 		const typeParams = isTypeAliasLike(decl)
 			? typeAliasTypeParameters(decl)
 			: ts.getEffectiveTypeParameterDeclarations(decl);
-		const inner = buildParamSubstitutions(typeParams, typeArgs, walk, subst);
+		const inner = buildParamSubstitutions(decl, typeParams, typeArgs, walk, subst);
+		seen.add(decl);
 		if (isTypeAliasLike(decl)) {
 			const rhs = typeAliasTypeNode(decl);
 			if (rhs) collectExternalTypeRefs(rhs, walk, out, depth + 1, inner);
@@ -1446,6 +1555,7 @@ const collectFromLocalIndexedAccess = (
 						? typeAliasTypeParameters(container)
 						: undefined;
 			const inner = buildParamSubstitutions(
+				container,
 				containerParams,
 				node.objectType.typeArguments,
 				walk,
@@ -1476,6 +1586,12 @@ const collectFromLocalIndexedAccess = (
  * nothing, the reference gives its own text, provided that everything it declares is external
  * (`typeContributesOnlyExternal`). So a package's type is named as written, and so is a project's
  * mapped or conditional type over one, which the walk can't see into.
+ *
+ * A reference that also declares something in the project gives what its type arguments do, so
+ * `Omit<Bag & {a: 1}, 'b'>` gives `Bag`. An argument whose members it doesn't have is left out.
+ *
+ * A type parameter of a declaration being walked gives what its argument does, so `WithRef<Bag>`
+ * gives `Bag` where `WithRef<T>` is `T & {ref: 1}`.
  */
 const collectExternalTypeRefs = (
 	node: ts.TypeNode,
@@ -1495,17 +1611,30 @@ const collectExternalTypeRefs = (
 		ts.isIndexedAccessTypeNode(node) ||
 		ts.isExpressionWithTypeArguments(node)
 	) {
+		const arg = substitutionForNode(node, walk.checker, subst);
+		if (arg) {
+			const outer = { ...walk, seen: new Set(arg.seen) };
+			collectExternalTypeRefs(arg.node, outer, out, depth, arg.subst);
+			return;
+		}
 		// collected apart from `out` so "the descent found nothing" stays
 		// distinguishable from "it found only what a sibling branch already did"
 		const descended: Array<string> = [];
-		collectFromLocalComposition(node, walk, descended, depth, subst);
+		const reached = subst?.size ? walk.reached : externalDeclarations(node, walk);
+		collectFromLocalComposition(node, { ...walk, reached }, descended, depth, subst);
 		if (descended.length) {
 			for (const text of descended) pushExternalTypeRef(out, text);
-		} else if (
-			!referencesTypeParamBoundInDescent(node, walk, subst) &&
-			isExternalTypeRefNode(node, walk)
-		) {
-			pushExternalTypeRef(out, externalTypeRefText(node, walk, subst));
+		} else if (isExternalTypeRefNode(node, walk)) {
+			if (!referencesTypeParamBoundInDescent(node, walk, subst)) {
+				pushExternalTypeRef(out, externalTypeRefText(node, walk, subst));
+			}
+		} else if (!ts.isIndexedAccessTypeNode(node) && node.typeArguments) {
+			let wanted: ReadonlySet<ts.Declaration> | undefined = externalDeclarations(node, walk);
+			if (!wanted.size) wanted = reached;
+			if (!wanted?.size) return;
+			for (const typeArg of node.typeArguments) {
+				collectExternalTypeRefs(typeArg, { ...walk, wanted }, out, depth, subst);
+			}
 		}
 	}
 };
@@ -1775,6 +1904,7 @@ export const emitCallOrConstructSignature = (
 		const tsdocNode = resolveTsdocNode(sig);
 		const tsdoc = tsdocNode ? parseComment(tsdocNode, tsdocNode.getSourceFile()) : undefined;
 		applyToDeclaration(member, tsdoc, true);
+		if (signatureKind === 'call' && tsdoc?.returns) member.returnDescription = tsdoc.returns;
 
 		member.parameters = extractSignatureParameters(sig, ctx, tsdoc?.params);
 		validateParamKeys(

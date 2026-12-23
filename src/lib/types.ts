@@ -1051,9 +1051,7 @@ const TypeDeclarationJsonEntries = {
 	 * They are found in an intersection, inside a utility type
 	 * (`Omit<HTMLButtonAttributes, 'type'>`), and through the project types the alias names.
 	 * Some are missed where one type gives both project and package members, such as the
-	 * `HTMLButtonAttributes` in `Omit<HTMLButtonAttributes & {a: 1}, 'type'>`, in
-	 * `Omit<Props, 'type'>` where `Props` adds members to it, or in
-	 * `WithRef<HTMLButtonAttributes>` where `WithRef<T>` is `T & {ref: 1}`.
+	 * `HTMLButtonAttributes` in `Awaited<Promise<Props>>` where `Props` adds members to it.
 	 *
 	 * An alias of a union lists none, and neither do some aliases that are just a package type
 	 * (`type A = HTMLButtonAttributes`): `typeSignature` or `typeInfo` names the types.
