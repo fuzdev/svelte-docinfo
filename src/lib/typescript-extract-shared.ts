@@ -734,6 +734,15 @@ export const signatureTypeParameters = (
 };
 
 /**
+ * The type parameters a signature still has, as its declaration writes them. A signature whose type
+ * gives them arguments (`typeof f<string>`) has none, though its declaration does.
+ */
+export const openTypeParameters = (
+	sig: ts.Signature
+): ReadonlyArray<ts.TypeParameterDeclaration> | undefined =>
+	sig.getTypeParameters()?.length ? signatureTypeParameters(sig.getDeclaration()) : undefined;
+
+/**
  * A function's, method's, or constructor's public signatures, each with its own JSDoc: the prose,
  * and the `@param` and `@returns` texts.
  *
@@ -775,7 +784,7 @@ const extractOverloads = (
 			overload.returnDescription = tsdoc.returns;
 		}
 
-		const typeParams = signatureTypeParameters(decl);
+		const typeParams = openTypeParameters(sig);
 		if (typeParams?.length)
 			overload.genericParams = typeParams.map((param) => parseGenericParam(param, ctx));
 
@@ -811,8 +820,9 @@ const extractOverloads = (
 /**
  * Fill in a function, method, or constructor from its signatures. The first supplies the
  * `typeSignature`, the parameters, and the return type. When there are several, `overloads` lists
- * them all. `genericParams` is left to the caller (`signatureTypeParameters`). With no signatures it
- * does nothing. An error the checker throws is left to the caller.
+ * them all. `genericParams` is left to the caller (`openTypeParameters`, or
+ * `signatureTypeParameters` for a declaration's own). With no signatures it does nothing. An error
+ * the checker throws is left to the caller.
  *
  * @param tsdoc - read here only for its `@param` and `@returns` texts. The caller applies the rest
  *   (`applyToDeclaration`)
@@ -974,7 +984,7 @@ export const populatePropertyMember = (
 		populateCallableMember(member, callSigs, ctx, tsdoc, paramValidationNode, name);
 		// generic signatures carry genericParams like method signatures and
 		// (call) members do — read from the primary signature's declaration
-		const typeParams = signatureTypeParameters(callSigs[0]!.getDeclaration());
+		const typeParams = openTypeParameters(callSigs[0]!);
 		if (typeParams?.length)
 			member.genericParams = typeParams.map((param) => parseGenericParam(param, ctx));
 		// a property typed by a named function type (`handler: Handler`) keeps
@@ -997,7 +1007,8 @@ export const populatePropertyMember = (
  * Whether part of a type (a property, an index signature, a call or construct signature) comes from
  * an external file: it has declarations, and all of them are external.
  *
- * A part with no declaration, which the checker synthesized, counts as local.
+ * A part the checker synthesized has no declaration and counts as local, except on a package's
+ * class (`externalClassOrigin`).
  */
 const originIsExternal = (
 	decls: ReadonlyArray<ts.Declaration> | undefined,
@@ -1009,18 +1020,52 @@ const indexInfoOrigin = (info: ts.IndexInfo): ReadonlyArray<ts.Declaration> =>
 	info.declaration ? [info.declaration] : [];
 
 /**
- * Origin declarations of a call/construct signature — empty when the checker
- * synthesized it. `getDeclaration()` is typed non-optional by the TypeScript
- * API but is absent on synthesized signatures, so the widening lives here
- * rather than at each call site.
+ * The declarations of a package's class, which stand in for what the checker synthesizes on the
+ * class's value with no declaration: its `prototype`, and its construct signature when neither it
+ * nor a base writes a constructor. Empty for a class of the project.
  */
-const signatureOrigin = (sig: ts.Signature): ReadonlyArray<ts.Declaration> => {
-	const decl: ts.SignatureDeclaration | undefined = sig.getDeclaration();
-	return decl ? [decl] : [];
+const externalClassOrigin = (
+	instanceType: ts.Type,
+	isExternalFile: IsExternalFile
+): ReadonlyArray<ts.Declaration> => {
+	// absent on a type with no symbol, though typed non-optional
+	const symbol: ts.Symbol | undefined = instanceType.symbol;
+	const decls = symbol?.declarations?.filter(ts.isClassLike) ?? [];
+	return originIsExternal(decls, isExternalFile) ? decls : [];
 };
 
-const isExternalProperty = (prop: ts.Symbol, isExternalFile: IsExternalFile): boolean =>
-	originIsExternal(prop.getDeclarations(), isExternalFile);
+/** Origin declarations of a property, empty when the checker synthesized it (`externalClassOrigin`). */
+const propertyOrigin = (
+	prop: ts.Symbol,
+	checker: ts.TypeChecker,
+	isExternalFile: IsExternalFile
+): ReadonlyArray<ts.Declaration> => {
+	const decls = prop.getDeclarations();
+	if (decls?.length) return decls;
+	// a mapped type's `prototype` has no `Prototype` flag, and under `Partial` an `undefined`
+	return prop.name === 'prototype'
+		? externalClassOrigin(checker.getNonNullableType(checker.getTypeOfSymbol(prop)), isExternalFile)
+		: [];
+};
+
+/**
+ * Origin declarations of a call or construct signature, empty when the checker synthesized it
+ * (`externalClassOrigin`). `getDeclaration()` is typed non-optional by the TypeScript API but is
+ * absent on synthesized signatures, so the widening lives here rather than at each call site.
+ */
+const signatureOrigin = (
+	sig: ts.Signature,
+	isExternalFile: IsExternalFile
+): ReadonlyArray<ts.Declaration> => {
+	const decl: ts.SignatureDeclaration | undefined = sig.getDeclaration();
+	return decl ? [decl] : externalClassOrigin(sig.getReturnType(), isExternalFile);
+};
+
+const isExternalProperty = (
+	prop: ts.Symbol,
+	checker: ts.TypeChecker,
+	isExternalFile: IsExternalFile
+): boolean => originIsExternal(propertyOrigin(prop, checker, isExternalFile), isExternalFile);
 
 /**
  * Whether a declaration makes a class member private: a `#` name, a `private` modifier, or in JS a
@@ -1034,31 +1079,35 @@ const isExternalProperty = (prop: ts.Symbol, isExternalFile: IsExternalFile): bo
 export const isPrivateMemberDeclaration = (decl: ts.Declaration): boolean => {
 	const { name } = decl as ts.NamedDeclaration;
 	if (name !== undefined && ts.isPrivateIdentifier(name)) return true;
-	// TODO: in JS, `/** @private */ this.a;` with no assignment declares a member through a
-	// `PropertyAccessExpression`, which isn't taken here, so a type alias over the class lists it
 	const isClassMember = ts.isClassElement(decl)
 		? ts.isClassLike(decl.parent)
-		: ts.isParameter(decl) || ts.isBinaryExpression(decl);
+		: ts.isParameter(decl) || ts.isBinaryExpression(decl) || isThisAccess(decl);
 	if (!isClassMember) return false;
 	return (ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Private) !== 0;
 };
+
+/**
+ * Whether a node is `this.a`, which in JS declares a member with no assignment when its statement
+ * has a `@type` tag. So does `this['a']`, but TypeScript reads no `@private` tag there.
+ */
+const isThisAccess = (node: ts.Node): boolean =>
+	ts.isPropertyAccessExpression(node) && node.expression.kind === ts.SyntaxKind.ThisKeyword;
 
 /**
  * Whether a property is private to its class, from its symbol (`isPrivateMemberDeclaration`).
  *
  * In JS the checker takes a property's modifiers from its `valueDeclaration` alone, so that one
  * decides. Of several `this.x = …` assignments it is the first in the source. An accessor pair is
- * private when either side is, though not always (the `TODO` in the body).
+ * private when either side is.
  */
 const isPrivateProperty = (prop: ts.Symbol, checker: ts.TypeChecker): boolean => {
 	const declarations = prop.getDeclarations();
 	// a synthetic property (`Readonly<A>`'s) has no `valueDeclaration`, so read
 	// the source property's through its first declaration
 	const declared = prop.valueDeclaration ?? sourceValueDeclaration(declarations?.[0], checker);
-	// TODO: in JS a pair with a `@private` setter can be listed, as in `Readonly<A>` when the setter is
-	// written after the getter
+	// a mapped or intersection property has no `Accessor` flag, so a pair shows in its declarations
 	const decls =
-		declared && isJavaScriptNode(declared) && !(prop.flags & ts.SymbolFlags.Accessor)
+		declared && isJavaScriptNode(declared) && !declarations?.some(ts.isAccessor)
 			? [declared]
 			: declarations;
 	return decls?.some(isPrivateMemberDeclaration) ?? false;
@@ -1087,23 +1136,24 @@ export const isExternalIndexInfo = (info: ts.IndexInfo, isExternalFile: IsExtern
 /**
  * Whether a call or construct signature comes from an external file (`originIsExternal`). A class
  * has a construct signature with no declaration when neither it nor a base writes a constructor.
- * That counts as local, a package's class included.
+ * It comes from where the class does.
  */
 export const isExternalSignature = (sig: ts.Signature, isExternalFile: IsExternalFile): boolean =>
-	originIsExternal(signatureOrigin(sig), isExternalFile);
+	originIsExternal(signatureOrigin(sig, isExternalFile), isExternalFile);
 
 /**
  * The declarations of each property, index signature, and call or construct signature of a type. An
- * empty entry is one the checker synthesized.
+ * empty entry is one the checker synthesized, unless on a package's class (`externalClassOrigin`).
  */
 const contributionOrigins = (
 	type: ts.Type,
-	checker: ts.TypeChecker
+	checker: ts.TypeChecker,
+	isExternalFile: IsExternalFile
 ): Array<ReadonlyArray<ts.Declaration>> => [
-	...type.getProperties().map((prop) => prop.getDeclarations() ?? []),
+	...type.getProperties().map((prop) => propertyOrigin(prop, checker, isExternalFile)),
 	...checker.getIndexInfosOfType(type).map(indexInfoOrigin),
-	...type.getCallSignatures().map(signatureOrigin),
-	...type.getConstructSignatures().map(signatureOrigin)
+	...type.getCallSignatures().map((sig) => signatureOrigin(sig, isExternalFile)),
+	...type.getConstructSignatures().map((sig) => signatureOrigin(sig, isExternalFile))
 ];
 
 /**
@@ -1112,8 +1162,8 @@ const contributionOrigins = (
  *
  * The filters of `members` drop exactly those parts (`isExternalProperty`, `isExternalIndexInfo`,
  * `isExternalSignature`), so `externalTypes` names the type in their place. A part with no
- * declaration is kept by the filters and doesn't count here: `Partial<Bag>` is a bag even when its
- * index signature is synthesized.
+ * declaration is kept by the filters and doesn't count here, unless it is on a package's class
+ * (`externalClassOrigin`): `Partial<Bag>` is a bag even when its index signature is synthesized.
  */
 const typeContributesOnlyExternal = (
 	type: ts.Type,
@@ -1121,7 +1171,7 @@ const typeContributesOnlyExternal = (
 	isExternalFile: IsExternalFile
 ): boolean => {
 	let hasExternal = false;
-	for (const origin of contributionOrigins(type, checker)) {
+	for (const origin of contributionOrigins(type, checker, isExternalFile)) {
 		if (!origin.length) continue; // synthesized — membership keeps it, so it is neutral
 		if (originIsExternal(origin, isExternalFile)) hasExternal = true;
 		else return false;
@@ -1150,7 +1200,7 @@ const externalDeclarations = (node: ts.TypeNode, walk: ExternalTypeWalk): Set<ts
 	const type = checker.getTypeAtLocation(node);
 	const found: Set<ts.Declaration> = new Set();
 	for (const part of type.isUnion() ? type.types : [type]) {
-		for (const origin of contributionOrigins(part, checker)) {
+		for (const origin of contributionOrigins(part, checker, isExternalFile)) {
 			if (!originIsExternal(origin, isExternalFile)) continue;
 			for (const decl of origin) if (!wanted || wanted.has(decl)) found.add(decl);
 		}
@@ -1279,6 +1329,53 @@ const substitutionForNode = (
 	return symbol && substitutionFor(symbol, subst);
 };
 
+/**
+ * Whether the type arguments of `ref` name a type parameter in `subst` that gives `ref` external
+ * members through its constraint, while its argument declares something in the project. The checker
+ * reads the parameter as its constraint, so the reference's own type can look external.
+ *
+ * When that argument names an outer type parameter, the same test applies to that one inside the
+ * argument.
+ */
+const hasLocalSubstitution = (
+	ref: ts.TypeNode,
+	typeArgs: ReadonlyArray<ts.TypeNode>,
+	walk: ExternalTypeWalk,
+	subst: TypeParamSubstitutions | undefined
+): boolean => {
+	const { checker, isExternalFile } = walk;
+	const all: ExternalTypeWalk = { ...walk, wanted: undefined };
+	const isLocal = (node: ts.TypeNode): boolean => {
+		const type = checker.getTypeAtLocation(node);
+		return (type.isUnion() ? type.types : [type]).some((part) =>
+			contributionOrigins(part, checker, isExternalFile).some(
+				(origin) => origin.length > 0 && !originIsExternal(origin, isExternalFile)
+			)
+		);
+	};
+	// `within` has the external declarations of the type that `n` is written in
+	// TODO: a parameter with no package type in its constraint isn't seen, so `Omit<T & Bag, 'x'>` is
+	// named with the argument of `T` in it
+	const visit = (
+		n: ts.Node,
+		scope: TypeParamSubstitutions | undefined,
+		within: ReadonlySet<ts.Declaration>
+	): boolean => {
+		if (!scope?.size) return false;
+		if (ts.isTypeNode(n)) {
+			const arg = substitutionForNode(n, checker, scope);
+			if (arg) {
+				// `T` gives `Omit<Attrs<T>, 'id'>` no members, so that type reads right as it is
+				if (![...externalDeclarations(n, all)].some((decl) => within.has(decl))) return false;
+				return isLocal(arg.node) || visit(arg.node, arg.subst, externalDeclarations(arg.node, all));
+			}
+		}
+		return ts.forEachChild(n, (child) => visit(child, scope, within)) ?? false;
+	};
+	const refDecls = externalDeclarations(ref, all);
+	return typeArgs.some((typeArg) => visit(typeArg, subst, refDecls));
+};
+
 /** Whether a type needs parentheses to stand where the reference `ref` is written. */
 const needsParentheses = (type: ts.TypeNode, ref: ts.Node): boolean =>
 	bindingStrength(type) < requiredStrength(ref);
@@ -1351,7 +1448,8 @@ const buildParamSubstitutions = (
 			// a default is inside the declaration, and can name it. TypeScript rejects two that do so
 			// through each other, but walking back in through them would take exponential time
 			const seen = owner ? new Set([...outerSeen, owner]) : outerSeen;
-			map.set(param, substitution(param.default, map, seen));
+			// a copy, so that a default naming itself or a later parameter, which is an error, ends
+			map.set(param, substitution(param.default, new Map(map), seen));
 		}
 	}
 	return map;
@@ -1494,8 +1592,8 @@ const collectFromLocalComposition = (
  * Collect the external types behind an indexed access into a project type. For `LocalMap['a']` they
  * are the ones in the written type of the property `a`, which can be inherited.
  *
- * It collects nothing when the container is external or isn't a type's name, when the index isn't a
- * single string or number literal, or when the property is declared in an external file.
+ * It collects nothing when the container is external or isn't a type's name, when the index's type
+ * isn't a single string or number literal, or when the property is declared in an external file.
  */
 const collectFromLocalIndexedAccess = (
 	node: ts.IndexedAccessTypeNode,
@@ -1506,10 +1604,11 @@ const collectFromLocalIndexedAccess = (
 ): void => {
 	const { checker, isExternalFile, seen } = walk;
 	if (!ts.isTypeReferenceNode(node.objectType)) return;
-	if (!ts.isLiteralTypeNode(node.indexType)) return;
-	const literal = node.indexType.literal;
-	if (!ts.isStringLiteral(literal) && !ts.isNumericLiteral(literal)) return;
-	const propName = literal.text;
+	const indexType = checker.getTypeAtLocation(
+		substitutionForNode(node.indexType, checker, subst)?.node ?? node.indexType
+	);
+	if (!indexType.isStringLiteral() && !indexType.isNumberLiteral()) return;
+	const propName = String(indexType.value);
 
 	let containerSymbol = checker.getSymbolAtLocation(node.objectType.typeName);
 	if (containerSymbol && containerSymbol.flags & ts.SymbolFlags.Alias) {
@@ -1577,6 +1676,12 @@ const collectFromLocalIndexedAccess = (
  * A reference that also declares something in the project gives what its type arguments do, so
  * `Omit<Bag & {a: 1}, 'b'>` gives `Bag`. An argument whose members it doesn't have is left out.
  *
+ * Inside a generic declaration the checker reads a type parameter as its constraint, so `Partial<T>`
+ * with `T extends Bag` looks external whatever `T` is given. When the constraint of `T` gives the
+ * reference external members, and the argument declares something in the project, the reference
+ * gives what its type arguments do there too. It is then named itself only when it looks external
+ * and either has external members that its type arguments lack, or they give nothing.
+ *
  * A type parameter of a declaration being walked gives what its argument does, so `WithRef<Bag>`
  * gives `Bag` where `WithRef<T>` is `T & {ref: 1}`.
  */
@@ -1611,6 +1716,32 @@ const collectExternalTypeRefs = (
 		collectFromLocalComposition(node, { ...walk, reached }, descended, depth, subst);
 		if (descended.length) {
 			for (const text of descended) pushExternalTypeRef(out, text);
+		} else if (
+			!ts.isIndexedAccessTypeNode(node) &&
+			node.typeArguments &&
+			hasLocalSubstitution(node, node.typeArguments, walk, subst)
+		) {
+			// outside the generics, the type has nothing external, so there is nothing to name
+			if (!reached?.size) return;
+			const inArgs: Array<string> = [];
+			// the external declarations of the reference that no type argument has
+			const own = externalDeclarations(node, { ...walk, wanted: walk.wanted ?? reached });
+			for (const typeArg of node.typeArguments) {
+				for (const decl of externalDeclarations(typeArg, walk)) {
+					own.delete(decl);
+				}
+				collectExternalTypeRefs(typeArg, { ...walk, wanted: reached }, inArgs, depth, subst);
+			}
+			if (
+				(own.size || !inArgs.length) &&
+				isExternalTypeRefNode(node, { ...walk, wanted: walk.wanted ?? reached }) &&
+				!referencesTypeParamBoundInDescent(node, walk, subst)
+			) {
+				// a package's type that has members of its own beside those `T` gives it, like `T & {a: 1}`
+				pushExternalTypeRef(out, externalTypeRefText(node, walk, subst));
+			} else {
+				for (const text of inArgs) pushExternalTypeRef(out, text);
+			}
 		} else if (isExternalTypeRefNode(node, walk)) {
 			if (!referencesTypeParamBoundInDescent(node, walk, subst)) {
 				pushExternalTypeRef(out, externalTypeRefText(node, walk, subst));
@@ -1664,7 +1795,7 @@ export const filterDocumentedProperties = (
 	const admitted: Array<ts.Symbol> = [];
 	for (const prop of type.getProperties()) {
 		if (isPrivateProperty(prop, checker)) continue;
-		if (!isExternalProperty(prop, isExternalFile)) properties.push(prop);
+		if (!isExternalProperty(prop, checker, isExternalFile)) properties.push(prop);
 		else if (admitNames?.has(prop.name)) admitted.push(prop);
 	}
 
@@ -1905,7 +2036,7 @@ export const emitCallOrConstructSignature = (
 			diagnostics
 		);
 
-		const typeParams = signatureTypeParameters(sig.getDeclaration());
+		const typeParams = openTypeParameters(sig);
 		if (typeParams?.length)
 			member.genericParams = typeParams.map((param) => parseGenericParam(param, ctx));
 

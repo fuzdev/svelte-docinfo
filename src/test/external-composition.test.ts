@@ -37,6 +37,7 @@ const EXT = {
 		export interface ExtCtor { new (): { z: number } }
 		export interface ExtMixed { x: string; [key: string]: unknown }
 		export interface ExtGen<T> { attr?: T }
+		export type ExtMixin<T> = T & { mixed: 1 };
 		export class ExtBase { p = 1; m(): void {} }
 		export declare class ExtGBase<T> { attr: T }
 	`
@@ -1105,6 +1106,28 @@ describe('an interface enumerates what its computed heritage contributes', () =>
 		assert.deepEqual(declaration.externalTypes, ['ExtNamed']);
 	});
 
+	test('an own index signature with a union or aliased key hides the inherited one', () => {
+		const files = [
+			{
+				path: '/src/lib/test.ts',
+				content: `
+					type K = string;
+					// the test program has no lib
+					type Record<P extends string, V> = { [Key in P]: V };
+					export interface Union extends Record<string, number> { [k: string | number]: number }
+					export interface Aliased extends Record<string, number> { [k: K]: number }
+					export interface Template extends Record<string, number> { [k: \`a\${string}\`]: number }
+				`
+			}
+		];
+		const names = (name: string) =>
+			memberNames(run(files, name, ts.isInterfaceDeclaration).declaration);
+		assert.deepEqual(names('Union'), ['[k: string | number]']);
+		assert.deepEqual(names('Aliased'), ['[k: K]']);
+		// a template key is another kind, so the string one is still inherited
+		assert.deepEqual(names('Template'), ['[k: `a${string}`]', '[key: string]']);
+	});
+
 	test('an alias of a named interface is a named base', () => {
 		const { declaration } = run(
 			[
@@ -1121,5 +1144,275 @@ describe('an interface enumerates what its computed heritage contributes', () =>
 			ts.isInterfaceDeclaration
 		);
 		assert.deepEqual(memberNames(declaration), ['c']);
+	});
+});
+
+describe('a package class’s value side has the class’s origin', () => {
+	const files = [
+		EXT,
+		{
+			path: '/src/lib/test.ts',
+			content: `
+				import type {ExtBase} from './external/ext.js';
+				class Local { p = 1 }
+				type C = typeof ExtBase;
+				// the test program has no lib
+				type Partial<T> = { [K in keyof T]?: T[K] };
+				type Omit<T, D> = { [K in keyof T as K extends D ? never : K]: T[K] };
+				export type T = typeof ExtBase & { k: 1 };
+				export type Named = C & { k: 1 };
+				export interface I extends C { k: 1 }
+				export type Omitted = Omit<typeof ExtBase, 's'> & { k: 1 };
+				export type Optional = Partial<typeof ExtBase> & { k: 1 };
+				export type L = typeof Local & { k: 1 };
+				export type OmittedLocal = Omit<typeof Local, 's'> & { k: 1 };
+			`
+		}
+	];
+
+	test('its `prototype` and implicit constructor drop', () => {
+		assert.deepEqual(memberNames(run(files, 'T', ts.isTypeAliasDeclaration).declaration), ['k']);
+		assert.deepEqual(memberNames(run(files, 'I', ts.isInterfaceDeclaration).declaration), ['k']);
+	});
+
+	test('they are attributed to the reference they come through', () => {
+		const { declaration } = run(files, 'Named', ts.isTypeAliasDeclaration);
+		assert.deepEqual(memberNames(declaration), ['k']);
+		assert.deepEqual(declaration.externalTypes, ['C']);
+	});
+
+	test('its `prototype` drops through a mapped type', () => {
+		const omitted = run(files, 'Omitted', ts.isTypeAliasDeclaration).declaration;
+		assert.deepEqual(memberNames(omitted), ['k']);
+		assert.deepEqual(omitted.externalTypes, ["Omit<typeof ExtBase, 's'>"]);
+		const optional = run(files, 'Optional', ts.isTypeAliasDeclaration).declaration;
+		assert.deepEqual(memberNames(optional), ['k']);
+		assert.deepEqual(optional.externalTypes, ['Partial<typeof ExtBase>']);
+	});
+
+	test('a project class keeps them', () => {
+		assert.deepEqual(
+			memberNames(run(files, 'OmittedLocal', ts.isTypeAliasDeclaration).declaration),
+			['prototype', 'k']
+		);
+		assert.deepEqual(memberNames(run(files, 'L', ts.isTypeAliasDeclaration).declaration), [
+			'prototype',
+			'k',
+			'(construct)'
+		]);
+	});
+});
+
+describe('indexed access by a name for a literal type', () => {
+	const externalTypes = (alias: string): Array<string> | undefined =>
+		run(
+			[
+				EXT,
+				{
+					path: '/src/lib/test.ts',
+					content: `
+						import type {ExtNamed} from './external/ext.js';
+						interface Rec { a: ExtNamed & { l: 1 }; 0: ExtNamed }
+						type A = 'a';
+						type Zero = 0;
+						type Get<K extends 'a'> = Rec[K] & { g: 1 };
+						export type Aliased = Rec[A] & { k: 1 };
+						export type Numeric = Rec[Zero];
+						export type Param = Get<'a'>;
+					`
+				}
+			],
+			alias,
+			ts.isTypeAliasDeclaration
+		).declaration.externalTypes;
+
+	test('an alias of the literal records the bag', () => {
+		assert.deepEqual(externalTypes('Aliased'), ['ExtNamed']);
+		assert.deepEqual(externalTypes('Numeric'), ['ExtNamed']);
+	});
+
+	test('a type parameter records the bag of its argument', () => {
+		assert.deepEqual(externalTypes('Param'), ['ExtNamed']);
+	});
+});
+
+describe('a type parameter constrained to a package type', () => {
+	const externalTypes = (alias: string): Array<string> | undefined =>
+		run(
+			[
+				EXT,
+				{
+					path: '/src/lib/test.ts',
+					content: `
+						import type {ExtNamed, ExtGen, ExtMixin, ExtBase} from './external/ext.js';
+						// the test program has no lib
+						type Partial<T> = { [K in keyof T]?: T[K] };
+						type Omit<T, D> = { [K in keyof T as K extends D ? never : K]: T[K] };
+						interface Props extends ExtNamed { own: 1 }
+						interface Both extends ExtNamed, ExtBase { own: 1 }
+						interface Own { x: string; y: number }
+						type P<T extends ExtNamed> = Partial<T>;
+						type O<T extends ExtNamed> = Omit<T, 'x'> & { k: 1 };
+						type M<T extends ExtNamed> = Omit<T & { l: 1 }, 'x'>;
+						type N<T extends ExtNamed> = P<Partial<T>>;
+						type G<T extends ExtNamed> = ExtGen<T> & { k: 1 };
+						type Beside<T extends ExtNamed> = ExtGen<T> & T;
+						type BesideMapped<T extends ExtNamed> = ExtGen<T> & Partial<T>;
+						type W<T extends ExtNamed> = ExtMixin<T & { l: 1 }> & { k: 1 };
+						type Q<T extends ExtNamed> = Partial<{ [K in keyof T]: T[K] }> & ExtBase;
+						type Without<T extends ExtNamed> = Omit<T, keyof ExtNamed> & { k: 1 };
+						type Pair<A, B> = { [K in keyof A]?: A[K] };
+						type SelfDefault<T extends ExtNamed, U extends ExtNamed = U> = Pair<T, U> & { k: 1 };
+						type LaterDefault<
+							T extends ExtNamed,
+							U extends ExtNamed = V,
+							V extends ExtNamed = U
+						> = Pair<T, U> & { k: 1 };
+						type EarlierDefault<T extends ExtNamed, U extends ExtNamed = T> = Partial<U>;
+						type R0<T extends Partial<ExtNamed>, U extends Partial<ExtNamed>> = Partial<T> & Partial<U>;
+						type R1<T extends Partial<ExtNamed>, U extends Partial<ExtNamed>> = R0<R0<T, U>, R0<U, T>>;
+						type R2<T extends Partial<ExtNamed>, U extends Partial<ExtNamed>> = R1<R1<T, U>, R1<U, T>>;
+						type R3<T extends Partial<ExtNamed>, U extends Partial<ExtNamed>> = R2<R2<T, U>, R2<U, T>>;
+						type R4<T extends Partial<ExtNamed>, U extends Partial<ExtNamed>> = R3<R3<T, U>, R3<U, T>>;
+						interface OwnOptional { x?: string; y?: number }
+						type InMapped<T> = Omit<ExtGen<T>, 'x'> & { k: 1 };
+						type InMappedConstrained<T extends ExtNamed> = Partial<ExtGen<T>> & { k: 1 };
+						type OfGen<T extends ExtGen<any>> = Partial<T> & { k: 1 };
+						type InArgument<T> = OfGen<ExtGen<T>>;
+						type InArgumentConstrained<T extends ExtNamed> = OfGen<Partial<ExtGen<T>>>;
+						type MixOf<T extends ExtNamed> = ExtMixin<T>;
+						type NoBase<T extends ExtNamed> = Omit<T, 'p' | 'm'> & { k: 1 };
+						type BesideLocal<T extends ExtNamed> = ExtGen<1> & Partial<T>;
+						export type Partially = P<Props>;
+						export type Omitted = O<Props>;
+						export type Nested = N<Props>;
+						export type Two = P<Both>;
+						export type TwoMixed = M<Both>;
+						export type AllLocal = P<Own>;
+						export type External = P<ExtNamed>;
+						export type Generic = G<Props>;
+						export type GenericBeside = Beside<Props>;
+						export type GenericBesideMapped = BesideMapped<Props>;
+						export type LocalInArgument = W<Props>;
+						export type InlineMapped = Q<Props>;
+						export type Removed = Without<Both>;
+						export type NamesItself = SelfDefault<Props>;
+						export type NamesLater = LaterDefault<Props>;
+						export type NamesEarlier = EarlierDefault<Props>;
+						export type Deep = R4<OwnOptional, OwnOptional>;
+						export type Wrapped = InMapped<Own>;
+						export type WrappedConstrained = InMappedConstrained<Props>;
+						export type WrappedInArgument = InArgument<Own>;
+						export type WrappedInArgumentConstrained = InArgumentConstrained<Props>;
+						export type Mixed = MixOf<Props>;
+						export type BaseRemoved = NoBase<Both>;
+						export type LocalBeside = BesideLocal<Own>;
+						interface OwnGen extends ExtGen<Own> { x: string; y: number }
+						type Narrowed<T extends ExtNamed & { y: number }> = Partial<ExtGen<1> & ExtMixin<T>>;
+						export type NarrowedInArgument = Narrowed<OwnGen>;
+					`
+				}
+			],
+			alias,
+			ts.isTypeAliasDeclaration
+		).declaration.externalTypes;
+
+	test('records the bag behind the argument, as an unconstrained one does', () => {
+		assert.deepEqual(externalTypes('Partially'), ['ExtNamed']);
+		assert.deepEqual(externalTypes('Omitted'), ['ExtNamed']);
+		assert.deepEqual(externalTypes('Nested'), ['ExtNamed']);
+	});
+
+	test('records a bag that the constraint lacks', () => {
+		assert.deepEqual(externalTypes('Two'), ['ExtNamed', 'ExtBase']);
+		assert.deepEqual(externalTypes('TwoMixed'), ['ExtNamed', 'ExtBase']);
+	});
+
+	test('records nothing for an argument that only the project declares', () => {
+		assert.strictEqual(externalTypes('AllLocal'), undefined);
+	});
+
+	test('keeps the reference where the package’s own members are what dropped', () => {
+		assert.deepEqual(externalTypes('External'), ['Partial<ExtNamed>']);
+		assert.deepEqual(externalTypes('Generic'), ['ExtGen<Props>']);
+		assert.deepEqual(externalTypes('GenericBeside'), ['ExtGen<Props>', 'ExtNamed']);
+		assert.deepEqual(externalTypes('GenericBesideMapped'), ['ExtGen<Props>', 'ExtNamed']);
+	});
+
+	test('keeps the reference when the parameter gives it no members', () => {
+		assert.deepEqual(externalTypes('Wrapped'), ["Omit<ExtGen<Own>, 'x'>"]);
+		assert.deepEqual(externalTypes('WrappedConstrained'), ['Partial<ExtGen<Props>>']);
+	});
+
+	test('keeps the reference when an outer parameter gives its argument no members', () => {
+		assert.deepEqual(externalTypes('WrappedInArgument'), ['Partial<ExtGen<Own>>']);
+		assert.deepEqual(externalTypes('WrappedInArgumentConstrained'), [
+			'Partial<Partial<ExtGen<Props>>>'
+		]);
+	});
+
+	test('records the argument’s bag when the reference has project members too', () => {
+		assert.deepEqual(externalTypes('LocalInArgument'), ['ExtNamed']);
+	});
+
+	test('keeps the reference when its argument gives nothing', () => {
+		assert.deepEqual(externalTypes('InlineMapped'), [
+			'Partial<{ [K in keyof Props]: Props[K] }>',
+			'ExtBase'
+		]);
+	});
+
+	test('leaves out a bag whose members the reference removed', () => {
+		assert.deepEqual(externalTypes('Removed'), ['ExtBase']);
+	});
+
+	test('keeps a package type that adds members to the ones its argument gives', () => {
+		assert.deepEqual(externalTypes('Mixed'), ['ExtMixin<Props>']);
+	});
+
+	test('leaves out a bag that the constraint lacks and the reference removed', () => {
+		assert.deepEqual(externalTypes('BaseRemoved'), ['ExtNamed']);
+	});
+
+	test('leaves out a project argument beside a package type', () => {
+		assert.deepEqual(externalTypes('LocalBeside'), ['ExtGen<1>']);
+	});
+
+	test('records the argument’s bag inside another reference’s argument', () => {
+		assert.deepEqual(externalTypes('NarrowedInArgument'), ['ExtGen<1>', 'ExtGen<Own>']);
+	});
+
+	test('a default can name an earlier parameter', () => {
+		assert.deepEqual(externalTypes('NamesEarlier'), ['ExtNamed']);
+	});
+
+	test('finishes on a default that names itself or a later parameter', () => {
+		assert.deepEqual(externalTypes('NamesItself'), ['ExtNamed']);
+		assert.deepEqual(externalTypes('NamesLater'), ['ExtNamed']);
+	});
+
+	test('finishes on nested generics over an argument that only the project declares', () => {
+		assert.strictEqual(externalTypes('Deep'), undefined);
+	});
+
+	test('finishes on two defaults that name each other', () => {
+		const { declaration } = run(
+			[
+				EXT,
+				{
+					path: '/src/lib/test.ts',
+					content: `
+						import type {ExtNamed} from './external/ext.js';
+						// the test program has no lib
+						type Partial<T> = { [K in keyof T]?: T[K] };
+						interface X<T extends ExtNamed = U, U extends ExtNamed = T> extends Partial<T> { k: 1 }
+						export interface Y extends X { z: 1 }
+					`
+				}
+			],
+			'Y',
+			ts.isInterfaceDeclaration
+		);
+		assert.deepEqual(memberNames(declaration), ['z']);
 	});
 });

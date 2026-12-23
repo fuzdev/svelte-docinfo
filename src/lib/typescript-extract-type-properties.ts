@@ -258,15 +258,23 @@ const isNamedHeritageType = (type: ts.Type): boolean => {
 
 /**
  * The key kinds, `string` and `number`, that an interface declares index signatures for in any of
- * its blocks. It doesn't inherit one for a kind that it declares.
+ * its blocks, a union or aliased key (`[k: string | number]`) included. It doesn't inherit one for a
+ * kind that it declares.
  */
-const ownIndexKinds = (symbol: ts.Symbol | undefined): Set<ts.IndexKind> => {
+const ownIndexKinds = (
+	symbol: ts.Symbol | undefined,
+	checker: ts.TypeChecker
+): Set<ts.IndexKind> => {
 	const kinds: Set<ts.IndexKind> = new Set();
 	for (const decl of symbol?.members?.get(ts.InternalSymbolName.Index)?.getDeclarations() ?? []) {
 		if (!ts.isIndexSignatureDeclaration(decl)) continue;
-		const keyKind = decl.parameters[0]?.type?.kind;
-		if (keyKind === ts.SyntaxKind.StringKeyword) kinds.add(ts.IndexKind.String);
-		else if (keyKind === ts.SyntaxKind.NumberKeyword) kinds.add(ts.IndexKind.Number);
+		const keyNode = decl.parameters[0]?.type;
+		if (!keyNode) continue;
+		const keyType = checker.getTypeFromTypeNode(keyNode);
+		for (const part of keyType.isUnion() ? keyType.types : [keyType]) {
+			if (part.flags & ts.TypeFlags.String) kinds.add(ts.IndexKind.String);
+			else if (part.flags & ts.TypeFlags.Number) kinds.add(ts.IndexKind.Number);
+		}
 	}
 	return kinds;
 };
@@ -294,8 +302,8 @@ export interface ContributedSignatures {
  *   package's type, the name isn't listed here.
  *
  * Index signatures follow the same rule by key kind, and call and construct signatures by their
- * declaration. A construct signature with no declaration is left out, though the alias lists it,
- * such as the constructor of a class when neither it nor a base writes one.
+ * declaration. A construct signature with no declaration is left out, though the alias lists it: the
+ * constructor of a project's class when neither it nor a base writes one.
  *
  * Properties come entry by entry, and the index signatures of all entries after them.
  *
@@ -314,7 +322,7 @@ export const extractComputedHeritageMembers = (
 	const { checker, isExternalFile } = ctx;
 	const symbol = checker.getSymbolAtLocation(node.name);
 	const claimed: Set<ts.__String> = new Set(symbol?.members?.keys() ?? []);
-	const claimedIndexKinds = ownIndexKinds(symbol);
+	let claimedIndexKinds: Set<ts.IndexKind> | undefined;
 	const claimedSignatures: Set<ts.Node> = new Set();
 	const contributed = { call: new Set<ts.Node>(), construct: new Set<ts.Node>() };
 	const indexContributions: Array<{ entryType: ts.Type; entry: ts.Node; kind: ts.IndexKind }> = [];
@@ -340,6 +348,8 @@ export const extractComputedHeritageMembers = (
 			// claim every name the entry has, dropped ones included, so a later entry
 			// can't supply what TypeScript took from this one
 			for (const prop of entryType.getProperties()) claimed.add(prop.escapedName);
+			// in the `try`, since it asks the checker
+			claimedIndexKinds ??= ownIndexKinds(symbol, checker);
 			for (const kind of [ts.IndexKind.String, ts.IndexKind.Number]) {
 				if (claimedIndexKinds.has(kind) || !checker.getIndexInfoOfType(entryType, kind)) continue;
 				claimedIndexKinds.add(kind);

@@ -301,8 +301,10 @@ export const extractTypeInfo = (
 		// its declaration. The declaration of each one kept is the source
 		// for its docs, and is listed once, though two entries can reach it.
 		// Distinct instantiations of one generic declaration collapse too (see Not
-		// Supported in CLAUDE.md).
-		const interfaceType = nodeType ?? checker.getTypeAtLocation(node);
+		// Supported in CLAUDE.md). With no type there is nothing to ask, and the
+		// failure is already reported.
+		if (!nodeType) return;
+		const interfaceType = nodeType;
 		const ownDecls: Set<ts.Node> = new Set(
 			checker.getSymbolAtLocation(node.name)?.getDeclarations() ?? [node]
 		);
@@ -386,11 +388,7 @@ export const extractEnumInfo = (
 	if (!ts.isEnumDeclaration(node)) return;
 
 	for (const member of node.members) {
-		const memberName = ts.isIdentifier(member.name)
-			? member.name.text
-			: ts.isStringLiteral(member.name)
-				? member.name.text
-				: member.name.getText();
+		const memberName = memberNameText(member.name) ?? member.name.getText();
 		if (!memberName) continue;
 
 		const memberDeclaration: MemberJsonBuild = {

@@ -99,6 +99,16 @@ export class C {
 	});
 });
 
+test('an enum member with a literal name in brackets is unquoted', async () => {
+	const module = await analyzeFile("export enum E { ['d'] = 3, [`f`] = 4, 'g-h' = 5, i }");
+	const [declaration] = module.declarations;
+	assert(declaration?.kind === 'enum', 'expected an enum');
+	assert.deepStrictEqual(
+		declaration.members.map((m) => m.name),
+		['d', 'f', 'g-h', 'i']
+	);
+});
+
 describe('`(call)` members', () => {
 	test('a single signature keeps its `@returns` text', async () => {
 		const module = await analyzeFile(`export interface I {
@@ -245,6 +255,101 @@ export function declaredFn(): void {}`);
 				`expected no defaultValue on top-level function ${name}`
 			);
 		}
+	});
+});
+
+test("an annotated variable's genericParams are its type's, not its initializer's", async () => {
+	const module = await analyzeFile(`type G = <U>(x: U) => U;
+type H = (x: number) => number;
+export const generic: G = <T>(x: T): T => x;
+export const plain: H = <T>(x: T): T => x;
+export const literal: <V>(x: V) => V = <T>(x: T): T => x;
+export const query: typeof bare = (x) => x;
+export const instantiated: typeof bare<string> = (x) => x;
+export const bare = <T>(x: T): T => x;`);
+	assert.deepStrictEqual(
+		module.declarations.map((d) => [
+			d.name,
+			d.kind === 'function' && d.genericParams.map((p) => p.name)
+		]),
+		[
+			['generic', ['U']],
+			['plain', []],
+			['literal', ['V']],
+			['query', ['T']],
+			['instantiated', []],
+			['bare', ['T']]
+		]
+	);
+});
+
+test('a member typed by an instantiated generic function has no genericParams', async () => {
+	const module = await analyzeFile(`export declare function bare<T>(x: T): T;
+export declare function over<T>(x: T): T;
+export declare function over<T>(x: T, y: T): T;
+export interface I { generic: typeof bare; plain: typeof bare<string>; overloaded: typeof over<string> }
+export type Call = typeof bare<string> & { k: 1 };`);
+	const members = module.declarations.flatMap((d) =>
+		d.kind === 'interface' || d.kind === 'type' ? d.members : []
+	);
+	assert.deepStrictEqual(
+		members.map((m) => [m.name, m.genericParams.map((p) => p.name)]),
+		[
+			['generic', ['T']],
+			['plain', []],
+			['overloaded', []],
+			['k', []],
+			['(call)', []]
+		]
+	);
+	const overloaded = members.find((m) => m.name === 'overloaded');
+	assert(overloaded?.kind === 'function', 'expected a function');
+	assert.deepStrictEqual(
+		overloaded.overloads.map((o) => o.genericParams),
+		[[], []]
+	);
+});
+
+describe('`@private` members of a JS class under a type alias', () => {
+	const analyzeAliases = async (content: string): Promise<Record<string, Array<string>>> => {
+		const { modules } = await analyzeTestProject({ 'src/lib/a.js': content });
+		return Object.fromEntries(
+			modules[0]!.declarations.flatMap((d) =>
+				d.kind === 'type' ? [[d.name, d.members.map((m) => m.name)]] : []
+			)
+		);
+	};
+
+	test('one declared without an assignment stays out', async () => {
+		const aliases = await analyzeAliases(`export class A {
+	constructor() {
+		/** @private @type {string} */
+		this.hidden;
+		/** @type {string} */
+		this.shown;
+	}
+}
+/** @typedef {A} Alias */`);
+		assert.deepStrictEqual(aliases, { Alias: ['shown'] });
+	});
+
+	test('an accessor pair with a private setter stays out of a computed type', async () => {
+		const aliases = await analyzeAliases(`export class After {
+	get a() { return 1; }
+	/** @private */
+	set a(v) {}
+	get b() { return 1; }
+	set b(v) {}
+}
+export class Before {
+	/** @private */
+	set a(v) {}
+	get a() { return 1; }
+}
+/** @typedef {Readonly<After>} Mapped */
+/** @typedef {After & {a: number}} First */
+/** @typedef {{a: number} & Before} Last */`);
+		assert.deepStrictEqual(aliases, { Mapped: ['b'], First: ['b'], Last: [] });
 	});
 });
 
@@ -533,5 +638,36 @@ describe('a member the checker throws on', () => {
 		const [diagnostic] = diagnostics;
 		assert(diagnostic?.kind === 'class_member_failed', 'expected class_member_failed');
 		assert.strictEqual(diagnostic.memberName, 'bad');
+	});
+
+	test("an interface's own type leaves the declaration `partial`, with its members", () => {
+		const { sourceFile, checker } = createSourceAndChecker(
+			`export interface I { a: string; (): void }`
+		);
+		const throwing = new Proxy(checker, {
+			get(target, key, receiver) {
+				if (key === 'getTypeAtLocation') {
+					return (node: ts.Node) => {
+						if (ts.isInterfaceDeclaration(node)) throw new Error('synthetic failure');
+						return target.getTypeAtLocation(node);
+					};
+				}
+				const value = Reflect.get(target, key, receiver);
+				return typeof value === 'function' ? value.bind(target) : value;
+			}
+		});
+		const ctx = mockExtractContext(throwing);
+		const { declarations } = analyzeExports(sourceFile, ctx, testSourceOptions());
+		const declaration = declarations[0]?.declaration;
+		assert(declaration, 'expected a declaration');
+		assert.strictEqual(declaration.partial, true);
+		assert.deepStrictEqual(
+			declaration.members?.map((m) => m.name),
+			['a']
+		);
+		assert.deepStrictEqual(
+			ctx.diagnostics.map((d) => d.kind),
+			['type_extraction_failed']
+		);
 	});
 });

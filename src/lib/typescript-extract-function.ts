@@ -16,6 +16,7 @@ import { resolveTypeInfo, writtenTypeAnnotation } from './typescript-extract-typ
 import {
 	detectReactivity,
 	getNodeLocation,
+	openTypeParameters,
 	parseGenericParam,
 	populateCallableMember,
 	signatureTypeParameters,
@@ -37,9 +38,10 @@ export const extractFunctionInfo = (
 	tsdoc: TsdocParsedComment | undefined,
 	ctx: ExtractContext
 ): void => {
+	let signatures: ReadonlyArray<ts.Signature> | undefined;
 	try {
 		const type = ctx.checker.getTypeOfSymbolAtLocation(symbol, node);
-		const signatures = type.getCallSignatures();
+		signatures = type.getCallSignatures();
 		populateCallableMember(declaration, signatures, ctx, tsdoc, node, symbol.name);
 	} catch (err) {
 		declaration.partial = true;
@@ -65,11 +67,14 @@ export const extractFunctionInfo = (
 		typeParameters = signatureTypeParameters(node);
 	} else if (ts.isVariableDeclaration(node)) {
 		const annotation = writtenTypeAnnotation(node);
-		if (annotation && ts.isFunctionTypeNode(annotation)) {
-			// `export const fn: <T>(x: T) => T = (x) => x` (or a JS `@type` writing
-			// it) — generics on the type annotation. Annotation wins over
-			// initializer when both carry generics: it's the public type.
-			typeParameters = annotation.typeParameters;
+		if (annotation) {
+			// `export const fn: <T>(x: T) => T = (x) => x`, a named function type, or
+			// a JS `@type`. The annotation wins over the initializer, generic or not:
+			// it's the public type. The first signature's declaration has its generics,
+			// unless the type gives them arguments (`typeof f<string>`), and the
+			// annotation stands in when the checker failed
+			const primary = signatures?.[0];
+			typeParameters = primary ? openTypeParameters(primary) : signatureTypeParameters(annotation);
 		} else {
 			// `export const foo = <T>(x: T) => x` — generics live on the initializer,
 			// not the variable. In JS the statement's `@template` tags are the
