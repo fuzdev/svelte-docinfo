@@ -48,10 +48,8 @@ export type DiagnosticSeverity = s.Infer<typeof DiagnosticSeverity>;
 // Kind
 
 /**
- * Discriminant for `Diagnostic` variant types.
- *
- * Severity is a stable per-kind property: `transform_failed` and
- * `module_unreadable` are always `error`, every other kind always `warning`.
+ * What a diagnostic reports, which also fixes its severity: `transform_failed` and
+ * `module_unreadable` are always an `error`, and every other kind a `warning`.
  */
 export const DiagnosticKind = s.literals([
 	'type_extraction_failed',
@@ -107,10 +105,6 @@ type BaseDiagnosticEntries = {
 	 * It names a file and not a module: `ModuleJson.path` is relative to `sourceRoot`, so `file`
 	 * isn't a key into `modules`.
 	 *
-	 * `discoverSourceFiles` and `discoverFromExports` return diagnostics whose `message` can still
-	 * hold an absolute path. A caller that runs discovery itself passes them through
-	 * `normalizeDiagnosticPaths`.
-	 *
 	 * Code that adds a diagnostic during analysis writes the absolute path, which is made relative
 	 * at the end. A path that is already relative is left alone, so a `ModuleJson.path` written
 	 * here would come out as the path of another file.
@@ -123,7 +117,12 @@ type BaseDiagnosticEntries = {
 	line: (typeof baseDiagnosticFields)['line'];
 	/** The 1-based column. It can be absent when `line` is present. */
 	column: (typeof baseDiagnosticFields)['column'];
-	/** What went wrong, for a person to read. It can hold line breaks. */
+	/**
+	 * What went wrong, for a person to read. It can hold line breaks.
+	 *
+	 * From `discoverSourceFiles` and `discoverFromExports` it can still hold an absolute path, which
+	 * `normalizeDiagnosticPaths` makes relative.
+	 */
 	message: (typeof baseDiagnosticFields)['message'];
 	severity: (typeof baseDiagnosticFields)['severity'];
 };
@@ -161,7 +160,6 @@ export const TypeExtractionDiagnostic: TypeExtractionDiagnosticSchema = s.object
 export interface TypeExtractionDiagnostic extends s.SchemaObjectOutput<
 	typeof TypeExtractionDiagnosticEntries
 > {}
-/** The input `TypeExtractionDiagnostic` parses, with any field it defaults optional. */
 export interface TypeExtractionDiagnosticInput extends s.SchemaObjectInput<
 	typeof TypeExtractionDiagnosticEntries
 > {}
@@ -189,7 +187,6 @@ export const SignatureAnalysisDiagnostic: SignatureAnalysisDiagnosticSchema = s.
 export interface SignatureAnalysisDiagnostic extends s.SchemaObjectOutput<
 	typeof SignatureAnalysisDiagnosticEntries
 > {}
-/** The input `SignatureAnalysisDiagnostic` parses, with any field it defaults optional. */
 export interface SignatureAnalysisDiagnosticInput extends s.SchemaObjectInput<
 	typeof SignatureAnalysisDiagnosticEntries
 > {}
@@ -217,7 +214,6 @@ export const ClassMemberDiagnostic: ClassMemberDiagnosticSchema = s.object(
 export interface ClassMemberDiagnostic extends s.SchemaObjectOutput<
 	typeof ClassMemberDiagnosticEntries
 > {}
-/** The input `ClassMemberDiagnostic` parses, with any field it defaults optional. */
 export interface ClassMemberDiagnosticInput extends s.SchemaObjectInput<
 	typeof ClassMemberDiagnosticEntries
 > {}
@@ -262,7 +258,6 @@ export const SveltePropDiagnostic: SveltePropDiagnosticSchema = s.object(
 export interface SveltePropDiagnostic extends s.SchemaObjectOutput<
 	typeof SveltePropDiagnosticEntries
 > {}
-/** The input `SveltePropDiagnostic` parses, with any field it defaults optional. */
 export interface SveltePropDiagnosticInput extends s.SchemaObjectInput<
 	typeof SveltePropDiagnosticEntries
 > {}
@@ -287,8 +282,6 @@ export interface ModuleSkippedDiagnosticSchema extends s.Schema<
  * - `no_analyzer`: `getAnalyzerType` gave the file no analyzer.
  * - `requires_program`: a Svelte file was passed to `analyzeModule` or `analyzeCore` without its
  *   transformed code. Use `analyze` or a session, which transform it.
- *
- * A file that discovery couldn't read is a `module_unreadable` instead.
  */
 export const ModuleSkippedDiagnostic: ModuleSkippedDiagnosticSchema = s.object(
 	ModuleSkippedDiagnosticEntries
@@ -296,7 +289,6 @@ export const ModuleSkippedDiagnostic: ModuleSkippedDiagnosticSchema = s.object(
 export interface ModuleSkippedDiagnostic extends s.SchemaObjectOutput<
 	typeof ModuleSkippedDiagnosticEntries
 > {}
-/** The input `ModuleSkippedDiagnostic` parses, with any field it defaults optional. */
 export interface ModuleSkippedDiagnosticInput extends s.SchemaObjectInput<
 	typeof ModuleSkippedDiagnosticEntries
 > {}
@@ -324,7 +316,6 @@ export const ModuleUnreadableDiagnostic: ModuleUnreadableDiagnosticSchema = s.ob
 export interface ModuleUnreadableDiagnostic extends s.SchemaObjectOutput<
 	typeof ModuleUnreadableDiagnosticEntries
 > {}
-/** The input `ModuleUnreadableDiagnostic` parses, with any field it defaults optional. */
 export interface ModuleUnreadableDiagnosticInput extends s.SchemaObjectInput<
 	typeof ModuleUnreadableDiagnosticEntries
 > {}
@@ -347,7 +338,6 @@ export const ImportParseDiagnostic: ImportParseDiagnosticSchema = s.object(
 export interface ImportParseDiagnostic extends s.SchemaObjectOutput<
 	typeof ImportParseDiagnosticEntries
 > {}
-/** The input `ImportParseDiagnostic` parses, with any field it defaults optional. */
 export interface ImportParseDiagnosticInput extends s.SchemaObjectInput<
 	typeof ImportParseDiagnosticEntries
 > {}
@@ -381,7 +371,6 @@ export const DuplicateCommentDiagnostic: DuplicateCommentDiagnosticSchema = s.ob
 export interface DuplicateCommentDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateCommentDiagnosticEntries
 > {}
-/** The input `DuplicateCommentDiagnostic` parses, with any field it defaults optional. */
 export interface DuplicateCommentDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateCommentDiagnosticEntries
 > {}
@@ -412,7 +401,6 @@ export const ComponentCommentMismatchDiagnostic: ComponentCommentMismatchDiagnos
 export interface ComponentCommentMismatchDiagnostic extends s.SchemaObjectOutput<
 	typeof ComponentCommentMismatchDiagnosticEntries
 > {}
-/** The input `ComponentCommentMismatchDiagnostic` parses, with any field it defaults optional. */
 export interface ComponentCommentMismatchDiagnosticInput extends s.SchemaObjectInput<
 	typeof ComponentCommentMismatchDiagnosticEntries
 > {}
@@ -439,8 +427,9 @@ const MisplacedTagDiagnosticEntries = diagnosticEntries({
 		'cssprop'
 	]),
 	/**
-	 * Name of the function or method that has the overload, or of the declaration that has the
-	 * `@cssprop`. Absent for a tag in a module comment.
+	 * Name of the function or method that has the overload (`(call)` or `(construct)` for a
+	 * signature of a type), or of the declaration that has the `@cssprop`. Absent for a tag in a
+	 * module comment.
 	 */
 	functionName: s.optional(s.string)
 });
@@ -457,6 +446,8 @@ export interface MisplacedTagDiagnosticSchema extends s.Schema<
  * - **On an overload after the first**: a tag that describes the function as a whole (`@example`,
  *   `@deprecated`, `@internal`, `@since`, `@see`, `@throws`, `@mutates`, `@default`, `@nodocs`).
  *   Move it to the first overload's comment. There is one diagnostic per tag name, at the overload.
+ *   On any overload written in the type of a `const` or a member (`const f: {…}`), such a tag is
+ *   dropped with no warning.
  * - **In a module comment**: a tag that only describes a declaration (`@param`, `@returns`,
  *   `@throws`, `@mutates`, `@default`, `@nodocs`, `@cssprop`). There is one diagnostic per tag
  *   name, with no line or column. To leave a module out of the output, use the `exclude` patterns
@@ -471,7 +462,6 @@ export const MisplacedTagDiagnostic: MisplacedTagDiagnosticSchema = s.object(
 export interface MisplacedTagDiagnostic extends s.SchemaObjectOutput<
 	typeof MisplacedTagDiagnosticEntries
 > {}
-/** The input `MisplacedTagDiagnostic` parses, with any field it defaults optional. */
 export interface MisplacedTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof MisplacedTagDiagnosticEntries
 > {}
@@ -491,9 +481,9 @@ export interface ImplementationDocHiddenDiagnosticSchema extends s.Schema<
  * The implementation of an overloaded function, method, or constructor has a doc comment, which is
  * dropped from the output, tags included. Move what it says to the first overload's comment.
  *
- * Only the overloads are public, so TypeScript's hover hides the comment too. In JS the
- * implementation's comment is a JSDoc block of the function with no `@overload` tag. A comment of
- * types alone (`@param {string} a`) isn't reported.
+ * Only the overloads are public, so TypeScript's hover hides the comment too. In JS, a block with an
+ * `@overload` tag isn't the implementation's, and of several blocks in a row only the last is
+ * checked. A comment of types alone (`@param {string} a`) isn't reported.
  *
  * The position is the implementation's.
  */
@@ -503,7 +493,6 @@ export const ImplementationDocHiddenDiagnostic: ImplementationDocHiddenDiagnosti
 export interface ImplementationDocHiddenDiagnostic extends s.SchemaObjectOutput<
 	typeof ImplementationDocHiddenDiagnosticEntries
 > {}
-/** The input `ImplementationDocHiddenDiagnostic` parses, with any field it defaults optional. */
 export interface ImplementationDocHiddenDiagnosticInput extends s.SchemaObjectInput<
 	typeof ImplementationDocHiddenDiagnosticEntries
 > {}
@@ -534,7 +523,6 @@ export const UnknownParamDiagnostic: UnknownParamDiagnosticSchema = s.object(
 export interface UnknownParamDiagnostic extends s.SchemaObjectOutput<
 	typeof UnknownParamDiagnosticEntries
 > {}
-/** The input `UnknownParamDiagnostic` parses, with any field it defaults optional. */
 export interface UnknownParamDiagnosticInput extends s.SchemaObjectInput<
 	typeof UnknownParamDiagnosticEntries
 > {}
@@ -568,7 +556,6 @@ export const UnknownCsspropDiagnostic: UnknownCsspropDiagnosticSchema = s.object
 export interface UnknownCsspropDiagnostic extends s.SchemaObjectOutput<
 	typeof UnknownCsspropDiagnosticEntries
 > {}
-/** The input `UnknownCsspropDiagnostic` parses, with any field it defaults optional. */
 export interface UnknownCsspropDiagnosticInput extends s.SchemaObjectInput<
 	typeof UnknownCsspropDiagnosticEntries
 > {}
@@ -601,7 +588,6 @@ export const MalformedTagDiagnostic: MalformedTagDiagnosticSchema = s.object(
 export interface MalformedTagDiagnostic extends s.SchemaObjectOutput<
 	typeof MalformedTagDiagnosticEntries
 > {}
-/** The input `MalformedTagDiagnostic` parses, with any field it defaults optional. */
 export interface MalformedTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof MalformedTagDiagnosticEntries
 > {}
@@ -634,7 +620,6 @@ export const DuplicateTagDiagnostic: DuplicateTagDiagnosticSchema = s.object(
 export interface DuplicateTagDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateTagDiagnosticEntries
 > {}
-/** The input `DuplicateTagDiagnostic` parses, with any field it defaults optional. */
 export interface DuplicateTagDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateTagDiagnosticEntries
 > {}
@@ -671,7 +656,6 @@ export const CsspropDefaultMismatchDiagnostic: CsspropDefaultMismatchDiagnosticS
 export interface CsspropDefaultMismatchDiagnostic extends s.SchemaObjectOutput<
 	typeof CsspropDefaultMismatchDiagnosticEntries
 > {}
-/** The input `CsspropDefaultMismatchDiagnostic` parses, with any field it defaults optional. */
 export interface CsspropDefaultMismatchDiagnosticInput extends s.SchemaObjectInput<
 	typeof CsspropDefaultMismatchDiagnosticEntries
 > {}
@@ -698,8 +682,9 @@ export interface DuplicateDeclarationDiagnosticSchema extends s.Schema<
  * `onDuplicates` is set, for a package whose exports have to be unique across its modules
  * (`OnDuplicates`).
  *
- * Rename one of them, or leave it out with `@nodocs`. A re-export isn't a duplicate of what it
- * re-exports, and `default` exports aren't compared. `file` and `line` are the first declaration's.
+ * Rename one of them, or leave it out with `@nodocs`. A re-export usually isn't a duplicate of
+ * what it re-exports (`findDuplicates` has the exceptions), and `default` exports aren't compared.
+ * `file` and `line` are the first declaration's.
  */
 export const DuplicateDeclarationDiagnostic: DuplicateDeclarationDiagnosticSchema = s.object(
 	DuplicateDeclarationDiagnosticEntries
@@ -707,7 +692,6 @@ export const DuplicateDeclarationDiagnostic: DuplicateDeclarationDiagnosticSchem
 export interface DuplicateDeclarationDiagnostic extends s.SchemaObjectOutput<
 	typeof DuplicateDeclarationDiagnosticEntries
 > {}
-/** The input `DuplicateDeclarationDiagnostic` parses, with any field it defaults optional. */
 export interface DuplicateDeclarationDiagnosticInput extends s.SchemaObjectInput<
 	typeof DuplicateDeclarationDiagnosticEntries
 > {}
@@ -736,7 +720,6 @@ export const SourceMapFailedDiagnostic: SourceMapFailedDiagnosticSchema = s.obje
 export interface SourceMapFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof SourceMapFailedDiagnosticEntries
 > {}
-/** The input `SourceMapFailedDiagnostic` parses, with any field it defaults optional. */
 export interface SourceMapFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof SourceMapFailedDiagnosticEntries
 > {}
@@ -760,7 +743,6 @@ export const TransformFailedDiagnostic: TransformFailedDiagnosticSchema = s.obje
 export interface TransformFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof TransformFailedDiagnosticEntries
 > {}
-/** The input `TransformFailedDiagnostic` parses, with any field it defaults optional. */
 export interface TransformFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof TransformFailedDiagnosticEntries
 > {}
@@ -782,9 +764,8 @@ export interface ResolverFailedDiagnosticSchema extends s.Schema<
  * bug in the resolver, which should return `null` for a specifier it can't resolve. That isn't
  * reported.
  *
- * In a session, a later `setFiles` that adds files tries the specifier again, if it uses the same
- * resolver. A bare function passed to each call is a new one each time. If the specifier resolves
- * then, the dependency is added and this diagnostic goes away.
+ * In a session, it goes away when a later call that adds files resolves the specifier
+ * (`AnalysisSession`).
  */
 export const ResolverFailedDiagnostic: ResolverFailedDiagnosticSchema = s.object(
 	ResolverFailedDiagnosticEntries
@@ -792,7 +773,6 @@ export const ResolverFailedDiagnostic: ResolverFailedDiagnosticSchema = s.object
 export interface ResolverFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof ResolverFailedDiagnosticEntries
 > {}
-/** The input `ResolverFailedDiagnostic` parses, with any field it defaults optional. */
 export interface ResolverFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof ResolverFailedDiagnosticEntries
 > {}
@@ -812,7 +792,7 @@ export interface AliasLostDiagnosticSchema extends s.Schema<
  * TypeScript drops the name of an exported type alias, so a place whose type is inferred documents
  * the expanded type and not the alias.
  *
- * This happens to an alias of an indexed access, a conditional type (`z.infer<typeof S>` is one),
+ * This can happen to an alias of an indexed access, a conditional type (`z.infer<typeof S>` is one),
  * or a `typeof`. It isn't reported for a union of literals, a brand, or an alias whose name
  * `typeInfo` recovers, as it does for most object types.
  *
@@ -824,7 +804,6 @@ export const AliasLostDiagnostic: AliasLostDiagnosticSchema = s.object(AliasLost
 export interface AliasLostDiagnostic extends s.SchemaObjectOutput<
 	typeof AliasLostDiagnosticEntries
 > {}
-/** The input `AliasLostDiagnostic` parses, with any field it defaults optional. */
 export interface AliasLostDiagnosticInput extends s.SchemaObjectInput<
 	typeof AliasLostDiagnosticEntries
 > {}
@@ -858,7 +837,6 @@ export const CommonjsUnsupportedDiagnostic: CommonjsUnsupportedDiagnosticSchema 
 export interface CommonjsUnsupportedDiagnostic extends s.SchemaObjectOutput<
 	typeof CommonjsUnsupportedDiagnosticEntries
 > {}
-/** The input `CommonjsUnsupportedDiagnostic` parses, with any field it defaults optional. */
 export interface CommonjsUnsupportedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CommonjsUnsupportedDiagnosticEntries
 > {}
@@ -883,7 +861,6 @@ export const CssParseFailedDiagnostic: CssParseFailedDiagnosticSchema = s.object
 export interface CssParseFailedDiagnostic extends s.SchemaObjectOutput<
 	typeof CssParseFailedDiagnosticEntries
 > {}
-/** The input `CssParseFailedDiagnostic` parses, with any field it defaults optional. */
 export interface CssParseFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CssParseFailedDiagnosticEntries
 > {}
@@ -912,7 +889,6 @@ export const CssLangUnsupportedDiagnostic: CssLangUnsupportedDiagnosticSchema = 
 export interface CssLangUnsupportedDiagnostic extends s.SchemaObjectOutput<
 	typeof CssLangUnsupportedDiagnosticEntries
 > {}
-/** The input `CssLangUnsupportedDiagnostic` parses, with any field it defaults optional. */
 export interface CssLangUnsupportedDiagnosticInput extends s.SchemaObjectInput<
 	typeof CssLangUnsupportedDiagnosticEntries
 > {}
@@ -924,9 +900,9 @@ export interface CssLangUnsupportedDiagnosticInput extends s.SchemaObjectInput<
  * In a session, the kind also decides how long a diagnostic lasts:
  *
  * - `transform_failed`, `source_map_failed`, `import_parse_failed`, and `resolver_failed` come from
- *   `setFile` and `setFiles`. They stay with the file until it changes or is deleted, and `query`
- *   doesn't return them. `AnalysisSession.allIngestDiagnostics` does. A `resolver_failed` also goes
- *   when its specifier resolves later.
+ *   `setFile` and `setFiles`. They stay with the file until it is set again with something
+ *   different, or deleted, and `query` doesn't return them. `AnalysisSession.allIngestDiagnostics`
+ *   does. A `resolver_failed` also goes when its specifier resolves later.
  * - `module_unreadable` comes from discovery, which a session doesn't run.
  * - Every other kind comes from `query`, which finds them anew each time.
  *

@@ -247,12 +247,12 @@
 						<td><code>implementation_doc_hidden</code></td>
 						<td>
 							<strong>Trigger:</strong> an overloaded function, method, or constructor documents its
-							implementation: a TS implementation's JSDoc, or in JS a last block with no
-							<code>@overload</code> tag, carrying prose or doc tags (a block of types alone doesn't
-							fire). <strong>Consequence:</strong> the implementation's docs are hidden, as
-							TypeScript's hover hides them, and an implementation <code>@nodocs</code> hides
-							nothing. Move the docs to the first overload. <code>functionName</code> names the
-							function.
+							implementation: a TS implementation's JSDoc, or in JS a block with no
+							<code>@overload</code> tag (of several in a row, only the last), carrying prose or doc
+							tags (a block of types alone doesn't fire). <strong>Consequence:</strong> the
+							implementation's docs are hidden, as TypeScript's hover hides them, and an
+							implementation <code>@nodocs</code> hides nothing. Move the docs to the first
+							overload. <code>functionName</code> names the function.
 						</td>
 					</tr>
 					<tr>

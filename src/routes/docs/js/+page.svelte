@@ -107,10 +107,10 @@ export const ORIGIN = {x: 0, y: 0};`}
 			Each <code>@overload</code> tag declares a signature, documented by the block it sits in and
 			the <code>@param</code> and <code>@returns</code> tags after it. The first overload documents
 			the function, and the implementation's own block is hidden, as in a TS overload set, so put
-			the prose and tags like <code>@example</code> on the first overload; a documented
-			implementation warns <code>implementation_doc_hidden</code>. Write <code>@template</code>
-			before <code>@overload</code>, since TypeScript rejects one between <code>@overload</code> and
-			its <code>@param</code>s.
+			the prose and tags like <code>@example</code> on the first overload; an implementation
+			documented in the last block warns <code>implementation_doc_hidden</code>. Write
+			<code>@template</code> before <code>@overload</code>, since TypeScript rejects one between
+			<code>@overload</code> and its <code>@param</code>s.
 		</p>
 		<Code
 			lang="js"
