@@ -12,6 +12,7 @@
  * - A failed restart leaves the plugin on the old server, which Vite keeps running
  * - Only the files discovery selects emit modules: an edit to a context file
  *   refreshes it in place, and a new file is an input only if discovery says so
+ * - Source files outside Vite's `root` are watched
  */
 
 import { test, assert, describe } from 'vitest';
@@ -23,7 +24,7 @@ import {
 	type Plugin,
 	type ViteDevServer
 } from 'vite';
-import { rm, writeFile } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -259,6 +260,50 @@ const waitForInvalidation = (server: ViteDevServer): Promise<void> =>
 			null,
 		'the ssr invalidation'
 	);
+
+describe('svelteDocinfo dev watching', () => {
+	test(
+		"source files outside Vite's root are watched",
+		async () => {
+			await withTestProject(PROJECT_FILES, async (projectRoot) => {
+				const root = join(projectRoot, 'site');
+				await mkdir(root);
+				let server: ViteDevServer | null = null;
+				try {
+					server = await createServer({
+						root,
+						configFile: false,
+						logLevel: 'silent',
+						// polling, so it doesn't depend on the machine's inotify watches
+						server: {
+							middlewareMode: true,
+							ws: false,
+							watch: { usePolling: true, interval: 20 }
+						},
+						optimizeDeps: { noDiscovery: true },
+						plugins: [
+							svelteDocinfo({ projectRoot, discovery: 'glob', hmrDebounceMs: 10, cache: false })
+						]
+					});
+					const { watcher } = server;
+					assert.notInclude(await loadVirtual(server, 'ssr'), 'changedExport');
+					const dir = join(projectRoot, 'src/lib');
+					await waitFor(() => watcher.getWatched()[dir]?.includes('b.ts') ?? false, 'the watch');
+
+					await writeFile(
+						join(dir, 'b.ts'),
+						'export const b = 1;\nexport const changedExport = 2;\n'
+					);
+					await waitForInvalidation(server);
+					assert.include(await loadVirtual(server, 'ssr'), 'changedExport');
+				} finally {
+					await server?.close();
+				}
+			});
+		},
+		TEST_TIMEOUT
+	);
+});
 
 describe('svelteDocinfo dev inputs across debounce windows', () => {
 	test(

@@ -32,9 +32,8 @@ import type { SourceFileInfo } from './source.ts';
 
 export interface AnalyzeOptions {
 	/**
-	 * The files to analyze, with their content. The checker uses it in place of the file on disk,
-	 * except for a `.d.ts` or `.json`, which it reads from disk. A file that fails `isSource` emits
-	 * no module, but other files still get their types from it.
+	 * The files to analyze, with their content. The checker uses it in place of the file on disk. A
+	 * file that fails `isSource` emits no module, but other files still get their types from it.
 	 *
 	 * Include each component that the others import, those in `internal/` too. TypeScript and JS
 	 * files that are missing here are read from disk, but components aren't. Types taken from a

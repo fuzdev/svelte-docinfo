@@ -330,7 +330,7 @@ describe('transformSvelteSource — defensive posixification at direct-call boun
 		// through a session. The session normally posixifies ids at ingest, but
 		// a direct caller bypasses that seam — the function must defend itself
 		// or its `virtualPath` would key a backslash entry into the LS owned
-		// map and never match `resolveSvelteVirtualSpecifier`'s POSIX lookup.
+		// map and never match the import hook's POSIX lookup.
 		const winId = 'C:\\proj\\src\\lib\\Button.svelte';
 		const content = '<script lang="ts">let { label }: { label: string } = $props();</script>\n';
 		const result = transformSvelteSource({ id: winId, content });
@@ -510,14 +510,11 @@ describe(
 			});
 		});
 
-		test('Svelte-to-Svelte import via resolveSvelteVirtualSpecifier resolves under backslash ids', async () => {
+		test('Svelte-to-Svelte import resolves to the virtual under backslash ids', async () => {
 			// Cross-Svelte type re-export: Parent.svelte imports Other.svelte's
-			// component type. svelte-docinfo's `resolveSvelteVirtualSpecifier`
-			// resolves `./Other.svelte` to its `.__svelte2tsx__.ts` virtual.
-			// `containingFile` is Parent's posixified virtualPath; `dirname` and
-			// `join` produce native separators on Windows but the function
-			// posixifies before `hasVirtual` lookup. Without that posixify, the
-			// lookup would miss and Other's component type would fail to resolve.
+			// component type. The import hook looks up Other's `.__svelte2tsx__.ts`
+			// virtual by its POSIX path. A native separator in the virtual's key
+			// would miss the lookup, and Other's component type would fail to resolve.
 			const otherContent =
 				'<script lang="ts">let { msg }: { msg: string } = $props();</script>{msg}';
 			const parentContent =

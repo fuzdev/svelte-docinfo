@@ -208,10 +208,10 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     uses `DEFAULT_COMPILER_OPTIONS` (strict, since TS's own defaults are non-strict before
     6); it's explicit, never a fallback.
   - `rootFileNames` replaces the program's roots, which otherwise scale cold cost with the
-    project. Narrowing changes output only for ambient types in a file nothing imports
-    (they become `any`); `declarationFileRoots` keeps the `.d.ts` roots. Every entry point
-    forwards `tsconfig`, `compilerOptions`, and `rootFileNames` (the CLI only `tsconfig`, as
-    `--tsconfig`/`--no-tsconfig`).
+    project. Narrowing changes output only for ambient types in a file that the session
+    doesn't hold and nothing imports (they become `any`); `declarationFileRoots` keeps the
+    `.d.ts` roots. Every entry point forwards `tsconfig`, `compilerOptions`, and
+    `rootFileNames` (the CLI only `tsconfig`, as `--tsconfig`/`--no-tsconfig`).
   - `createIsExternalFile`/`createIsExternalPath`: outside the root, under `node_modules`,
     or a `.d.ts` outside the source root. A different axis from `isSource`.
   - `allowJs` is always forced on (`withAllowJs`, in both program paths; `checkJs` stays as
@@ -277,8 +277,9 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
 - `paths.ts` — `toPosixPath`, `isAbsolutePosixPath`. Every stored, compared, or keyed path
   is POSIX; native paths are accepted at public boundaries.
 - `dep-resolver.ts` — `ImportResolver` (`{resolve, identity, invalidate?}`),
-  `ResolveImport`, `normalizeResolveImport`, `createDefaultResolver` (TS resolution plus a
-  `.svelte` fallback), `lexImports` (syntax-only parse, TSX for a `.tsx`/`.jsx` path),
+  `ResolveImport`, `normalizeResolveImport`, `createDefaultResolver` (TS resolution,
+  extended to `.svelte`, `.css`, and other files TS doesn't read by `resolveModuleOrFile`, which
+  the checker's hook shares), `lexImports` (syntax-only parse, TSX for a `.tsx`/`.jsx` path),
   `noDepsResolver`.
 - `concurrency.ts` — `MAX_FILE_CONCURRENCY`, `MAX_RESOLVE_CONCURRENCY`, `mapConcurrent`.
 - `error.ts` — `toErrorMessage`.
@@ -385,8 +386,7 @@ expose every module's full API.
   package, an out-of-root file, or a `.d.ts` outside the source root — a separate axis
   from gating.
 - **`SourceFileInfo`** — `{id, content, dependencies?}`, from disk, memory, or a build
-  pipeline. Owned content is served to the checker before the disk fallback (not a `.d.ts`'s or
-  `.json`'s, which it reads from disk); `query()`
+  pipeline. Owned content is served to the checker before the disk fallback; `query()`
   gates emission through `isSource` (under `sourcePaths`, not matching `exclude`).
 - **Reverse edges** — `dependents` come from `computeDependents` over the emitted set's
   forward edges, never from the caller.
@@ -422,10 +422,10 @@ Svelte 5+ only, enforced at runtime (svelte2tsx output changed too much across v
 The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
 
 - **Virtuals** — each `.svelte` file becomes a `.__svelte2tsx__.ts` virtual the checker
-  sees; the raw `.svelte` never reaches the LS. `.svelte` imports map to virtuals via
-  `resolveSvelteVirtualSpecifier`. `<script module>` exports analyze through the virtual,
-  with svelte2tsx internals filtered (`isSvelte2tsxGeneratedExport`) and positions
-  remapped to the original source.
+  sees; the raw `.svelte` never reaches the LS. `.svelte` imports, by a relative or absolute
+  path, `paths`, or package.json `imports`, map to virtuals via `resolveModuleOrFile`.
+  `<script module>` exports analyze through the virtual, with svelte2tsx internals filtered
+  (`isSvelte2tsxGeneratedExport`) and positions remapped to the original source.
 - **Script tags** — only a top-level `<script>` is the instance or module script, as in
   Svelte. `findScriptTags` (`svelte-scripts.ts` TSDoc) settles the scripts-first case by
   regex (`provenTopLevel`) and otherwise asks Svelte's parser. It runs once at transform;
@@ -541,8 +541,8 @@ plugin, a future LSP); `analyze()`/`analyzeFromFiles()` wrap single-use sessions
   `internal/` edits live and is the only way an unsupplied Svelte dependency gets a virtual
   (else its types are `any`). Each ingest call sets the role (`SetFileOptions.context`):
   inputs by default, so supplying a context file promotes it.
-- **Deferred resolutions** — a specifier that resolved to nothing isn't final. Before the
-  next lex+resolve batch after the owned set changes, the session calls the resolver's
+- **Deferred resolutions** — a specifier that resolved to nothing isn't final. Before it
+  next uses a resolver after the owned set changes, the session calls the resolver's
   `invalidate()`; a `setFiles` that adds paths retries earlier null slots
   (`healUnresolvedEdges`).
 

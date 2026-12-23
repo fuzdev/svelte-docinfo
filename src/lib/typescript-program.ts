@@ -6,8 +6,10 @@
  * - `createAnalysisProgram` builds a program once, for callers that run `analyzeModule` or
  *   `analyzeSvelteModule` themselves.
  *
- * Both read the tsconfig with `loadTsconfig` and turn `allowJs` on. In both, a relative import of a
- * component resolves to its generated TypeScript, when that is among the files in memory.
+ * Both read the tsconfig with `loadTsconfig` and turn `allowJs` on. In both, an import of a
+ * component resolves to its generated TypeScript, when that is among the files in memory. A relative
+ * path that leaves off `.svelte`, like `./Foo`, doesn't, and neither does an import from a package
+ * that is linked into `node_modules`.
  *
  * @see `session.ts` for the API that most callers want
  *
@@ -18,6 +20,7 @@ import { createRequire } from 'node:module';
 import { join, dirname, resolve } from 'node:path';
 import ts from 'typescript';
 
+import { resolveModuleOrFile } from './dep-resolver.ts';
 import type { AnalysisLog } from './log.ts';
 import { SVELTE_VIRTUAL_SUFFIX, isSvelteVirtualPath } from './source.ts';
 import { type ModuleSourceOptions, getSourceRoot } from './source-config.ts';
@@ -68,10 +71,10 @@ export interface LoadTsconfigOptions {
  * tsconfig includes is a root, so tests and routes are loaded too, however few files are analyzed.
  * Fewer roots make a faster start, and `[]` the fastest.
  *
- * The files that a session analyzes are always loaded. What fewer roots can lose is an ambient
- * type, such as one in a `declare global`, whose file nothing imports. What is typed through it
- * becomes `any`, with no diagnostic. `declarationFileRoots` keeps the `.d.ts` files, where ambient
- * types usually are:
+ * The files that a session holds are always loaded, declaration files included. What fewer roots
+ * can lose is an ambient type, such as one in a `declare global`, in any other file that nothing
+ * imports. What is typed through it becomes `any`, with no diagnostic. `declarationFileRoots`
+ * keeps the `.d.ts` files, where ambient types usually are:
  *
  * ```ts
  * rootFileNames: declarationFileRoots
@@ -307,9 +310,6 @@ export interface AnalysisLanguageService {
 	 * Stop serving a file. If it's also on disk, and the program still needs it, it is read from
 	 * there.
 	 *
-	 * To replace a file, set it without deleting it. After a delete, call `getProgram` before
-	 * setting the same path again, or the program can keep the deleted content.
-	 *
 	 * @returns `false` when the file wasn't set
 	 */
 	deleteFile(path: string): boolean;
@@ -455,34 +455,10 @@ const resolveRootFileNames = (
 };
 
 /**
- * The generated TypeScript that a relative import of a `.svelte` file stands for. `undefined`
- * leaves the import to TypeScript, for any other specifier and for a component that has no virtual.
- *
- * A component imported through an alias, like `$lib/Foo.svelte`, isn't matched, even when it has a
- * virtual. Its importers don't get its types.
- */
-const resolveSvelteVirtualSpecifier = (
-	specifier: string,
-	containingFile: string,
-	hasVirtual: (path: string) => boolean
-): ts.ResolvedModuleFull | undefined => {
-	if (!specifier.startsWith('.') || !specifier.endsWith('.svelte')) return undefined;
-	// `join`/`dirname` return native separators on Windows. Posixify so the
-	// `hasVirtual` lookup hits the POSIX-keyed virtual map populated by
-	// session ingest.
-	const resolved = toPosixPath(join(dirname(containingFile), specifier)) + SVELTE_VIRTUAL_SUFFIX;
-	if (!hasVirtual(resolved)) return undefined;
-	return {
-		resolvedFileName: resolved,
-		isExternalLibraryImport: false,
-		extension: ts.Extension.Ts
-	};
-};
-
-/**
- * Build the `resolveModuleNameLiterals` hook that both programs use. A relative `.svelte` specifier
- * resolves to its virtual (`resolveSvelteVirtualSpecifier`), and every other one with
- * `ts.resolveModuleName` against `resolutionHost`.
+ * Build the `resolveModuleNameLiterals` hook that both programs use. An import of a component
+ * resolves to its virtual, by any specifier that TypeScript maps to the component's full path
+ * (`resolveModuleOrFile`). Every other one, and that of a component without a virtual, resolves as
+ * `ts.resolveModuleName` does against `resolutionHost`.
  */
 const createResolveModuleNameLiterals =
 	(
@@ -491,9 +467,21 @@ const createResolveModuleNameLiterals =
 	): NonNullable<ts.LanguageServiceHost['resolveModuleNameLiterals']> =>
 	(literals, containingFile, _redirected, options) =>
 		literals.map((literal) => {
-			const resolved = resolveSvelteVirtualSpecifier(literal.text, containingFile, hasVirtual);
-			if (resolved) return { resolvedModule: resolved };
-			return ts.resolveModuleName(literal.text, containingFile, options, resolutionHost);
+			const resolved = resolveModuleOrFile(
+				literal.text,
+				containingFile,
+				options,
+				resolutionHost,
+				(path) => hasVirtual(path + SVELTE_VIRTUAL_SUFFIX)
+			);
+			if (typeof resolved !== 'string') return resolved;
+			return {
+				resolvedModule: {
+					resolvedFileName: resolved + SVELTE_VIRTUAL_SUFFIX,
+					isExternalLibraryImport: false,
+					extension: ts.Extension.Ts
+				}
+			};
 		});
 
 /**
@@ -640,6 +628,11 @@ export const createAnalysisLanguageService = (
 	}
 	const owned = new Map<string, OwnedFile>();
 	/**
+	 * The last version of each path, kept after a delete. TypeScript compares only versions, so one
+	 * that started over could match that of the deleted content.
+	 */
+	const versions = new Map<string, number>();
+	/**
 	 * The directories above the owned files, for `directoryExists`. Every change to `owned` has to
 	 * be made here too.
 	 */
@@ -663,10 +656,12 @@ export const createAnalysisLanguageService = (
 		) {
 			return false;
 		}
+		const version = (versions.get(path) ?? 0) + 1;
+		versions.set(path, version);
 		ownedDirs.add(path);
 		owned.set(path, {
 			content: entry.content,
-			version: existing ? existing.version + 1 : 1,
+			version,
 			snapshot: ts.ScriptSnapshot.fromString(entry.content),
 			scriptKind: entry.scriptKind
 		});
@@ -780,6 +775,7 @@ export const createAnalysisLanguageService = (
 	const dispose = (): void => {
 		ls.dispose();
 		owned.clear();
+		versions.clear();
 		ownedDirs.clear();
 		ownedRoots.clear();
 	};

@@ -48,10 +48,9 @@ export interface ImportResolver {
 	 * Drop what the resolver has cached. One that remembers failed lookups needs this, or an import
 	 * stays unresolved after its file is added.
 	 *
-	 * A session calls it before it first uses the resolver. After the session has gained or lost a
-	 * file, it calls it again at the next call that sets a file without `dependencies`. A file that
-	 * is only added on disk doesn't count, so a resolver that remembers failed lookups there has to
-	 * notice those itself.
+	 * A session calls it before it first uses the resolver, and before the first use after it has
+	 * gained or lost a file. A file that is only added on disk doesn't count, so a resolver that
+	 * remembers failed lookups there has to notice those itself.
 	 */
 	invalidate?: () => void;
 }
@@ -120,7 +119,7 @@ export const lexImports = (content: string, path?: string): Array<string> => {
 	}
 	// dynamic imports and import types can sit at any depth, so the full walk
 	// runs only when the text could contain one
-	if (content.includes('import(') || content.includes('import (')) {
+	if (/\bimport\s*[(/]/.test(content)) {
 		const visit = (node: ts.Node): void => {
 			if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
 				add(node.arguments[0]);
@@ -145,12 +144,52 @@ export const lexImports = (content: string, path?: string): Array<string> => {
 export const isNodeBuiltin = (specifier: string): boolean => isBuiltin(specifier);
 
 /**
- * Create the resolver that a session uses when it's given none: TypeScript's module resolution with
- * the tsconfig's options, and for a relative or absolute specifier, a `.svelte` file at that path.
- * The `.svelte` can be left off.
+ * `ts.resolveModuleName`, extended to files of types that TypeScript doesn't read, such as
+ * `$lib/Foo.svelte` or `./foo.css`. They're found wherever TypeScript would look for the specifier:
+ * through `paths`, package.json `imports`, or as an absolute path.
  *
- * A component imported through a tsconfig path or from a package, like `$lib/Foo.svelte`, isn't
- * found. The result is `null`, or a `.svelte.ts` or `.svelte.d.ts` file beside it.
+ * For `./Foo.svelte` TypeScript looks for a declaration file, `Foo.d.svelte.ts`, before it tries to
+ * add an extension. The lookup is answered for the file itself, so `Foo.svelte` also wins over a
+ * `Foo.svelte.ts` beside it.
+ *
+ * @param fileExists - whether a file that a specifier names in full is there, and wins over a
+ *   declaration file for it, like `foo.d.css.ts`
+ * @returns the path of that file, or TypeScript's own result when `fileExists` accepts none
+ *
+ * @internal Not a stable API.
+ */
+export const resolveModuleOrFile = (
+	specifier: string,
+	fromFile: string,
+	compilerOptions: ts.CompilerOptions,
+	host: ts.ModuleResolutionHost,
+	fileExists: (path: string) => boolean,
+	cache?: ts.ModuleResolutionCache
+): string | ts.ResolvedModuleWithFailedLookupLocations => {
+	/** The file that a declaration file stands for, when it's there. */
+	const declaredFile = (path: string): string | undefined => {
+		const file = path.replace(/\.d(\.[^./]+)\.ts$/, '$1');
+		return file !== path && fileExists(file) ? file : undefined;
+	};
+	const result = ts.resolveModuleName(
+		specifier,
+		fromFile,
+		compilerOptions,
+		{
+			...host,
+			fileExists: (path) => declaredFile(path) !== undefined || host.fileExists(path)
+		},
+		cache
+	);
+	return (result.resolvedModule && declaredFile(result.resolvedModule.resolvedFileName)) ?? result;
+};
+
+/**
+ * Create the resolver that a session uses when it's given none: TypeScript's module resolution with
+ * the tsconfig's options, extended to components and other files that TypeScript doesn't read
+ * (`resolveModuleOrFile`). In a relative or absolute specifier, `.svelte` can be left off. A
+ * declaration file such as `icon.d.svg.ts` wins over the `icon.svg` it declares, but not over a
+ * `.svelte` file.
  *
  * TypeScript's results are cached, failed lookups too, until `invalidate`.
  *
@@ -178,11 +217,23 @@ export const createDefaultResolver = (
 		compilerOptions
 	);
 	const resolve = (specifier: string, fromFile: string): string | null => {
-		const result = ts.resolveModuleName(specifier, fromFile, compilerOptions, host, cache);
-		if (result.resolvedModule) return result.resolvedModule.resolvedFileName;
-		// ts.resolveModuleName never resolves real .svelte files — no compiler
-		// option teaches it the extension — so resolve relative/absolute
-		// specifiers manually, appending .svelte when it isn't written.
+		const result = resolveModuleOrFile(
+			specifier,
+			fromFile,
+			compilerOptions,
+			host,
+			// a declaration file that is there wins, except over a `.svelte`. The checker
+			// prefers a component of any extension
+			(path) =>
+				host.fileExists(path) &&
+				(path.endsWith('.svelte') || !host.fileExists(path.replace(/\.[^./]+$/, '.d$&.ts'))),
+			cache
+		);
+		if (typeof result === 'string') return result;
+		// the cache can answer with a file that has left the disk
+		const resolved = result.resolvedModule?.resolvedFileName;
+		if (resolved !== undefined && host.fileExists(resolved)) return resolved;
+		// TypeScript never tries to add `.svelte`
 		if (specifier.startsWith('./') || specifier.startsWith('../') || isAbsolute(specifier)) {
 			const withExt = specifier.endsWith('.svelte') ? specifier : specifier + '.svelte';
 			// posixified for parity with ts.resolveModuleName, which always

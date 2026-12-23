@@ -93,11 +93,7 @@ const session = createAnalysisSession({
 				</tr>
 				<tr>
 					<td class="white-space:nowrap"><code>deleteFile(id)</code></td>
-					<td>
-						Remove a file from the session. To replace a file, set it without deleting it: after a
-						delete, call <code>query</code> before setting the same path again, or its old types can
-						stay
-					</td>
+					<td>Remove a file from the session</td>
 				</tr>
 				<tr>
 					<td class="white-space:nowrap"><code>has(id)</code></td>
@@ -111,9 +107,8 @@ const session = createAnalysisSession({
 					<td class="white-space:nowrap"><code>query(opts?)</code></td>
 					<td>
 						Analyze the owned set. Files outside <code>sourcePaths</code>, matching
-						<code>exclude</code>, or held as context inform type resolution but emit no module (a
-						<code>.d.ts</code> or <code>.json</code> from its content on disk). Returns
-						<DeclarationLink name="AnalyzeResultJson" />
+						<code>exclude</code>, or held as context inform type resolution but emit no module.
+						Returns <DeclarationLink name="AnalyzeResultJson" />
 					</td>
 				</tr>
 				<tr>
@@ -167,9 +162,9 @@ const session = createAnalysisSession({
 			a <code>setFile</code> / <code>setFiles</code> call adds files, the session retries specifiers
 			that previously resolved to <code>null</code> in lex+resolve files (with the same resolver),
 			updates their edges, and clears stale <code>resolver_failed</code> diagnostics. It also calls
-			the resolver's optional <code>invalidate()</code> before the next batch whenever files were
-			added or removed since it last ran, so cached failed lookups don't stick. Pre-resolved files
-			are untouched.
+			the resolver's optional <code>invalidate()</code> before it next resolves an import whenever
+			files were added or removed since it last did, so cached failed lookups don't stick.
+			Pre-resolved files are untouched.
 		</p>
 		<p>
 			On a hit, <code>SetFileResult.changed</code> is <code>false</code> and the cached ingest

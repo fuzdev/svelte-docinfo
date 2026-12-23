@@ -100,7 +100,8 @@ export interface VitePluginSvelteDocinfoOptions {
 	 * The project's root directory, which every other path and pattern here is relative to. A
 	 * relative one resolves against the working directory.
 	 *
-	 * In dev, Vite watches its own `root`, so an edit to a source file outside it can go unnoticed.
+	 * In dev, the source paths are watched even outside Vite's `root`. An edit to an imported file
+	 * that is outside both can go unnoticed.
 	 *
 	 * @default Vite's `root`
 	 */
@@ -798,6 +799,13 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			// for good if its creation fails, its watcher's events are dropped
 			// (see `adoptedServers`)
 			pendingServer = devServer;
+
+			// a source path can be outside Vite's root, where Vite may not watch
+			const viteRoot = `${toPosixPath(devServer.config.root).replace(/\/$/, '')}/`;
+			for (const sourcePath of resolvedSourceOptions.sourcePaths) {
+				const dir = toPosixPath(join(resolvedSourceOptions.projectRoot, sourcePath));
+				if (!`${dir}/`.startsWith(viteRoot)) devServer.watcher.add(dir);
+			}
 
 			devServer.watcher.on('change', (rawFile) => {
 				if (!adoptedServers.has(devServer)) return;

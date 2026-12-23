@@ -57,6 +57,18 @@ describe('lexImports', () => {
 		assert.deepEqual(lexImports(content), ['./a.ts', './b.ts', './c.ts']);
 	});
 
+	test('keeps dynamic imports and import types with any trivia before the paren', () => {
+		const content = [
+			"const a = import  ('./a.ts');",
+			"const b = import\n('./b.ts');",
+			"const c = import/* c */('./c.ts');",
+			"type D = typeof import\t('./d.ts');"
+		];
+		for (const [i, line] of content.entries()) {
+			assert.deepEqual(lexImports(line), [`./${'abcd'[i]}.ts`], line);
+		}
+	});
+
 	test('keeps literal dynamic imports, omits non-literal ones and require calls', () => {
 		const content = [
 			"const a = await import('./a.ts');",

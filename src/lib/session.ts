@@ -141,8 +141,8 @@ export interface QueryOptions {
  *   in the order it first met the members, and `typeInfo` can follow that (see `TypeJson`). An edit
  *   to an unrelated file can reorder such a union. So can using the checker of `getProgram` before
  *   the first `query`.
- * - An import that resolved to a file on disk (`dep.js`) before the file that should win (`dep.ts`)
- *   was set.
+ * - An import that resolved to one file (`dep.js`) before the file that should win (`dep.ts`, or
+ *   `Foo.svelte` over `Foo.svelte.ts`) was set.
  */
 export interface AnalysisSession {
 	/**
@@ -157,19 +157,12 @@ export interface AnalysisSession {
 	 *
 	 * A problem in a file doesn't throw. It is reported in `diagnostics`.
 	 *
-	 * The checker gets the content of components and of the TypeScript and JS files that are
-	 * analyzed. It reads any other file, such as a `.d.ts` or `.json`, from disk once, so types
-	 * from one don't follow what is set here.
-	 *
 	 * @throws Error when a component is among the files and Svelte is older than 5
 	 */
 	setFiles(files: ReadonlyArray<SourceFileInfo>, opts?: SetFileOptions): Promise<SetFilesResult>;
 	/**
 	 * Remove a file. Its module goes, and so do the dependencies on it. If it's still on disk,
 	 * files that import it still get their types from there, unless it's a component.
-	 *
-	 * To replace a file, set it without deleting it. After a delete, call `query` before setting
-	 * the same path again, or its types can stay those of the deleted content.
 	 *
 	 * An id that isn't held is ignored.
 	 */
@@ -263,6 +256,9 @@ const arraysShallowEqual = (a: ReadonlyArray<string>, b: ReadonlyArray<string>):
 	}
 	return true;
 };
+
+/** Whether TypeScript reads a file of this type itself, declaration files and JSON included. */
+const isCheckerFile = (path: string): boolean => /\.(?:[cm]?[jt]s|[jt]sx|json)$/.test(path);
 
 /**
  * What both kinds of `OwnedEntry` hold. `mode` says which field, besides `content`, decides whether
@@ -414,6 +410,16 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	 * one for a single call doesn't count for the session's own.
 	 */
 	const resolverGenerations = new WeakMap<ImportResolver, number>();
+
+	/**
+	 * Drop what the resolver cached before `owned` last gained or lost a path. One that has never
+	 * run here counts as stale, which costs a clear of an empty cache.
+	 */
+	const refreshResolver = (resolver: ImportResolver): void => {
+		if (resolverGenerations.get(resolver) === ownedGeneration) return;
+		resolver.invalidate?.();
+		resolverGenerations.set(resolver, ownedGeneration);
+	};
 
 	/** The number of the current `setFiles` call. The batches of its context closure share it. */
 	let ingestSeq = 0;
@@ -680,12 +686,12 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		owned.set(pending.file.id, entry);
 
 		// LS push — virtual path for successful Svelte transforms, real path
-		// for TS/JS. Any other type is skipped, and the checker reads it from disk.
+		// for every other file TypeScript reads, analyzed or not (`.d.ts`, `.json`).
 		// Transform-failed Svelte: no virtual; skip.
 		const analyzer = sourceOptions.getAnalyzerType(pending.file.id);
 		if (pending.virtual) {
 			ls.setFile(pending.virtual.virtualPath, pending.virtual);
-		} else if (analyzer === 'typescript') {
+		} else if (analyzer === 'typescript' || isCheckerFile(pending.file.id)) {
 			ls.setFile(pending.file.id, pending.file);
 		} else if (pending.previousVirtualPath) {
 			// Transform regressed (had virtual → now transform_failed). Evict the
@@ -720,17 +726,10 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			? pickResolver(normalizeResolveImport(opts?.resolveImport))
 			: null;
 
-		// Drop resolution state cached before the owned set last changed shape.
-		// The default resolver caches `ts.resolveModuleName` results for its
-		// lifetime, failed lookups included — without this, a dep ingested
-		// after an importer already failed to resolve it would never produce an
-		// edge, however many times the importer changed afterwards. A resolver
-		// that has never run here counts as stale (no entry ≠ current
-		// generation), which costs one no-op clear on a cold cache.
-		if (resolver !== null && resolverGenerations.get(resolver) !== ownedGeneration) {
-			resolver.invalidate?.();
-			resolverGenerations.set(resolver, ownedGeneration);
-		}
+		// The default resolver caches failed lookups too — without this, a dep
+		// ingested after an importer already failed to resolve it would never
+		// produce an edge, however many times the importer changed afterwards.
+		if (resolver !== null) refreshResolver(resolver);
 
 		// Posixify ids at ingest — the internal contract is forward-slash
 		// everywhere. Skip the clone when the input is already POSIX (common
@@ -944,8 +943,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	 * resolver throws here, the import stays unresolved for the next call that adds a file.
 	 *
 	 * Two cases are left until the importer itself changes. A file that is found this way isn't
-	 * read as context if the session doesn't hold it. And an import that resolved to a file on disk
-	 * isn't tried again when a new file would now come first (`dep.ts` before `dep.js`).
+	 * read as context if the session doesn't hold it. And an import that already resolved isn't
+	 * tried again when a new file would now come first (`dep.ts` before `dep.js`).
 	 */
 	const healUnresolvedEdges = async (opts: SetFileOptions | undefined): Promise<void> => {
 		// A scan of the owned set rather than a side index of deferred entries:
@@ -970,6 +969,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			}
 		}
 		if (retries.length === 0) return;
+		// the call's own batch doesn't, when its files all have `dependencies`
+		refreshResolver(resolver);
 
 		const results = await mapConcurrent(retries, MAX_RESOLVE_CONCURRENCY, async (r) => {
 			try {

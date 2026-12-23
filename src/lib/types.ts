@@ -1448,8 +1448,7 @@ const ModuleJsonEntries = {
 	/**
 	 * The project's modules this one imports or re-exports from, type-only and dynamic imports
 	 * included, as sorted `ModuleJson.path`s. Packages and modules the output leaves out aren't
-	 * listed. With the default resolver some others are missing too, such as `.css` imports and
-	 * components imported through an alias (`$lib/Foo.svelte`).
+	 * listed.
 	 */
 	dependencies: s.with_default_fn(s.array(s.string), () => []),
 	/** The modules that have this one in their `dependencies`, as sorted `ModuleJson.path`s. */
