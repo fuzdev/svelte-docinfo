@@ -223,10 +223,10 @@ export function double(n: number | bigint): number | bigint {
 			<p>
 				A non-standard tag for documenting mutations to parameters or external state:
 				<code>@mutates target - description</code>. The target is everything before the first
-				<code>{` - `}</code> (space-hyphen-space), so unlike <code>@param</code> it can be a
-				hyphenated name or a phrase. Targets are <strong>not validated</strong> against the
-				parameters, and backticks are stripped, so <code>`options`</code> and <code>options</code>
-				are the same key:
+				<code>{` - `}</code> (space-hyphen-space) on its first line, so unlike <code>@param</code>
+				it can be a hyphenated name or a phrase. Targets are <strong>not validated</strong> against
+				the parameters, and backticks are stripped, so <code>`options`</code> and
+				<code>options</code> are the same key:
 			</p>
 			<ul>
 				<li>
@@ -245,8 +245,8 @@ export function double(n: number | bigint): number | bigint {
 			</ul>
 			<p>
 				The output is a <Code lang="ts" inline content={'Record<string, string>'} /> of target to
-				description, empty for the bare form. Without a separator, the first line is the target and
-				any following lines are the description.
+				description, empty for the bare form. Without a separator on the first line, that line is
+				the target and any following lines are the description.
 			</p>
 			<p>
 				On a component prop, <code>@mutates</code> declares that the component writes into the

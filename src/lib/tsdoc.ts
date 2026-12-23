@@ -62,7 +62,7 @@ export interface TsdocParsedComment {
 	internalMessage?: string;
 	/**
 	 * The `@see` tags, in order, each joined onto one line. A URL or an inline `{@link}` is kept as
-	 * written.
+	 * written, but a `*` that ends the tag is lost (`**a**` gives `**a*`).
 	 */
 	seeAlso?: Array<string>;
 	since?: string;
@@ -85,13 +85,7 @@ export interface TsdocParsedComment {
 	 * (`cssPropertyProblems` records it).
 	 */
 	cssProperties?: Array<TsdocCssProperty>;
-	/**
-	 * The `@cssprop` tags that document nothing, in tag order: one whose text
-	 * names no custom property (`malformed`), and one naming a property an
-	 * earlier tag already documents (`duplicate`). They count as doc content
-	 * (`hasDocContent`), so a comment of broken tags alone still reaches the
-	 * analyzer that warns about them.
-	 */
+	/** The `@cssprop` tags that document nothing, in tag order. */
 	cssPropertyProblems?: Array<TsdocCssPropertyProblem>;
 }
 
@@ -129,9 +123,10 @@ const cleanTagDescription = (text: string): string => text.trim().replace(/^-\s+
 /**
  * Split the text of an `@mutates` tag into its target and description.
  *
- * The target is everything before the first ` - `, so it can be several words. Without a ` - `, the
- * target is the first line, and any lines below it are the description. The target loses its
- * backticks, so `` `a` `` and `a` are one key. The result is `undefined` when no target is left.
+ * The target is the first line, or what comes before its first `-` with whitespace on both sides,
+ * so it can be several words. The rest is the description, without the `-` that separates the two.
+ * The target loses its backticks, so `` `a` `` and `a` are one key. The result is `undefined` when
+ * no target is left.
  */
 const parseMutatesTag = (text: string): { target: string; description: string } | undefined => {
 	const cleaned = text.trim();
@@ -196,9 +191,8 @@ const FENCE_CLOSER = /^\s*(?:\*\s*)?(?:`{3,}|~{3,})\s*(?:\*\/\s*)?$/;
  * The ranges of a comment's text that are code: closed fences, whole, and code
  * spans, which open and close on one line. An `@` in one never starts a tag.
  *
- * A fence is closed when the next fence line that could close it does. When
- * that line opens another fence instead, the first is a stray and reads as
- * prose, so it can't swallow the tags between them.
+ * A fence is closed only when the next fence line of its character, at least as long, has nothing
+ * after the fence. Otherwise it reads as prose, so it can't swallow the tags below it.
  *
  * @param text - a comment's text, with or without its ` * ` margins
  * @returns `[start, end)` offsets, in order
@@ -250,7 +244,10 @@ const blocksRead: WeakMap<ts.JSDoc, ts.JSDoc> = new WeakMap();
 /** The character standing in for `@` in the text of a file `readBlock` reparsed. */
 const maskedFiles: WeakMap<ts.SourceFile, string> = new WeakMap();
 
-/** The original of each reparsed tag. It's part of the program, so a checker can read its type. */
+/**
+ * The original of a reparsed tag, when TypeScript read it as a tag. It's part of the program, so a
+ * checker can read its type.
+ */
 const originalTags: WeakMap<ts.JSDocTag, ts.JSDocTag> = new WeakMap();
 
 const unmaskText = (text: string, sourceFile: ts.SourceFile): string => {
@@ -264,8 +261,8 @@ const unmaskText = (text: string, sourceFile: ts.SourceFile): string => {
  * TypeScript starts a tag at an `@` after whitespace, in a fence and in a code span of the block's
  * prose too (a `ts-expect-error` comment, a scoped package in an install command), and the text
  * after it is lost to that tag. A block with such a tag is parsed again on its own with the `@`s in
- * its code masked. The mask is one character wide, so each tag keeps its position and is matched to
- * its original. Any other block is returned as is.
+ * its code masked. The mask is one character wide, so tags keep their positions, which match them
+ * to their originals (`originalTags`). Any other block is returned as is.
  *
  * Read a reparsed block's text through its own source file: `jsdocCommentText` and `unmaskText`
  * take the mask out.
@@ -316,11 +313,12 @@ const reparseBlock = (block: ts.JSDoc): ts.JSDoc | undefined => {
 };
 
 /**
- * Read a node's tags (`ts.getJSDocTags`) through `readBlock`: a tag that starts in code is dropped,
- * and the others of its block come from the reparse, with their whole text.
+ * A node's tags (`ts.getJSDocTags`) as `readBlock` reads them: a tag that starts in code is
+ * dropped, and the others have their whole text. Those can be new nodes in another source file,
+ * with a stand-in for each `@` in code (`readBlock`).
  *
- * The reparse can also hold a tag that TypeScript read as the text of a tag in code, so that `tags`
- * lacks it. It's kept when `tags` holds every tag of the block, not only one parameter's.
+ * Given every tag of a block, it also returns any that TypeScript had lost to a tag in code. Given
+ * only some, such as one parameter's, it returns none beyond them.
  */
 export const readTags = (tags: ReadonlyArray<ts.JSDocTag>): Array<ts.JSDocTag> => {
 	const read: Array<ts.JSDocTag> = [];
@@ -343,9 +341,8 @@ export const readTags = (tags: ReadonlyArray<ts.JSDocTag>): Array<ts.JSDocTag> =
 };
 
 /**
- * The `@param` tags of a parameter, as `ts.getJSDocParameterTags` matches them,
- * by name or for a binding pattern by position, over the function's tags as
- * `readTags` reads them.
+ * The `@param` tags of a parameter: those with its name, or for a binding pattern the one at its
+ * position, as `ts.getJSDocParameterTags` matches them. The tags are read through `readTags`.
  */
 export const readParameterTags = (param: ts.ParameterDeclaration): Array<ts.JSDocParameterTag> => {
 	const { name, parent } = param;
@@ -360,8 +357,8 @@ export const readParameterTags = (param: ts.ParameterDeclaration): Array<ts.JSDo
 };
 
 /**
- * Whether a JSDoc block is a module comment: a line starts with `@module`, the rule `hasModuleTag`
- * applies to cleaned text.
+ * Whether a JSDoc block is a module comment: a line outside a fence starts with a `@module` tag.
+ * `hasModuleTag` is the check for cleaned text.
  *
  * TypeScript also reads a `module` tag where a line's prose mentions `@module`. Counting that would
  * make the block neither a module comment nor its declaration's doc.
@@ -387,11 +384,7 @@ const isModuleJsdocBlock = (block: ts.JSDoc): boolean => {
 	});
 };
 
-/**
- * Whether a JSDoc node or tag belongs to a module comment, which TypeScript attaches to the file's
- * first statement. Without this check the statement would take its text and tags, `@nodocs`
- * included. The statement's own JSDoc, in a block of its own, still applies.
- */
+/** Whether a JSDoc node or tag belongs to a module comment (`isModuleJsdocBlock`). */
 const belongsToModuleBlock = (node: ts.JSDoc | ts.JSDocTag): boolean =>
 	ts.isJSDoc(node)
 		? isModuleJsdocBlock(node)
@@ -400,13 +393,11 @@ const belongsToModuleBlock = (node: ts.JSDoc | ts.JSDocTag): boolean =>
 /**
  * Record a `@param` tag's description under its written name, and those of the tags nested in it.
  *
- * After a tag typed `{object}`, `{Object}`, or an array of either (`@param {object} opts`),
- * TypeScript nests the dotted tags that follow (`@param {string} opts.name`) in the first one's
- * type, where `ts.getJSDocTags` doesn't reach them. It does so in `.ts` files too. A nested tag
- * keeps its full written name (`opts.a.b`, `arr[].name`), so the keys are the same as without the
- * nesting.
- *
- * @mutates params - adds one key per described tag, nested ones included
+ * After a tag typed `{object}` or `{Object}`, or either with `[]` (`@param {object} opts`),
+ * TypeScript nests the tags right below that name its properties (`@param {string} opts.name`) in
+ * the first one's type, where `ts.getJSDocTags` doesn't reach them. It does so in `.ts` files too.
+ * A nested tag keeps its full written name (`opts.a.b`, `arr[].name`), so the keys are the same as
+ * without the nesting.
  */
 const collectParamTag = (
 	tag: ts.JSDocPropertyLikeTag,
@@ -457,9 +448,9 @@ const dropPatternRest = (
 };
 
 /**
- * The name that a `@param` tag's description is recorded under: the written one, dots included. An
- * array pattern whose first element has no name of its own (`[[a, b], c]`, `[{a}, b]`) gives its
- * whole text.
+ * The name that a `@param` tag's description is recorded under: the written one, dots included, and
+ * empty when the tag has none. An array pattern gives its first element's name (`a` for `[a, b]`),
+ * or its whole text when that element has no name of its own (`[[a, b], c]`, `[{a}, b]`).
  */
 export const paramTagName = (
 	tag: ts.JSDocPropertyLikeTag,
@@ -489,8 +480,6 @@ export const isArrayPatternParamTag = (
 	sourceFile: ts.SourceFile = tag.getSourceFile()
 ): boolean => {
 	const bracket = tagBracket(tag, sourceFile);
-	// a comma can also be in an optional parameter's default (`[a=x, y]`), so a caller that must
-	// tell them apart checks the parameter too
 	return !!bracket && (bracket.comma || (ts.isIdentifier(tag.name) && !tag.name.text));
 };
 
@@ -578,11 +567,9 @@ const CSS_CUSTOM_PROPERTY_NAME = /^--[\w\-\u0080-\uffff]+$/;
  * Parse a `@cssprop` tag's text (after the tag name), the Custom Elements
  * Manifest form: an optional braced syntax (`{<color>}`), the name, bare
  * (`--a`) or bracketed with an optional default (`[--a=red]`), then the
- * description, its leading `- ` separator dropped. The default runs to the
- * bracket that closes the name, skipping nested brackets and quoted strings
- * (`[--a=var(--b, 1px)]`). An empty syntax or default is absent.
+ * description. The default runs to the bracket that closes the name, skipping
+ * nested brackets and quoted strings (`[--a=var(--b, 1px)]`).
  *
- * @param text - the tag's comment text
  * @returns the property, or `undefined` when the text names no custom property
  *   (such as a name without `--`, or an unclosed brace or bracket)
  */
@@ -643,7 +630,8 @@ export const parseCsspropTagText = (text: string): TsdocCssProperty | undefined 
  * Parse the doc comment of a TypeScript node.
  *
  * A comment that documents something else is skipped: a module comment (`parseModuleComment`), and
- * a typedef block (`isTypedefBlock`), which documents its typedefs and not the declaration below.
+ * a typedef block, which has a `@typedef` or `@callback` and no `@param` or `@returns` of its own
+ * (`isTypedefBlock`).
  *
  * These JSDoc nodes have docs of their own:
  *
@@ -658,7 +646,7 @@ export const parseCsspropTagText = (text: string): TsdocCssProperty | undefined 
  * @param skipTypedefBlocks - `false` keeps the prose of a typedef block and drops only its typedef.
  *   It's for a comment that stands for a module or a component
  * @returns `undefined` when the node has no comment, or only skipped ones. A comment with nothing
- *   to read, such as a lone `@type`, gives an empty result, which `hasDocContent` tells apart
+ *   to read, such as a lone `@type`, can give an empty result, which `hasDocContent` tells apart
  */
 export const parseComment = (
 	node: ts.Node,
@@ -693,9 +681,6 @@ export const parseComment = (
 		.filter((c) => !belongsToModuleBlock(c) && !(skipTypedefBlocks && belongsToTypedefBlock(c)));
 	if (tsdocComments.length === 0) return undefined;
 
-	// Extract main comment text. `jsdocCommentText` keeps inline `{@link}`
-	// tags — a link node carries its target in `name`, not `text`, so a manual
-	// `.map((c) => c.text)` join would silently drop it.
 	const texts: Array<string> = [];
 	for (const comment of tsdocComments) {
 		if (ts.isJSDoc(comment)) {
@@ -704,7 +689,6 @@ export const parseComment = (
 		}
 	}
 
-	// Extract tags (module- and typedef-block tags filtered like their text above)
 	const tags = readTags(ts.getJSDocTags(node)).filter(
 		(tag) => !belongsToModuleBlock(tag) && !(skipTypedefBlocks && belongsToTypedefBlock(tag))
 	);
@@ -806,11 +790,8 @@ const parseTypedefComment = (
 };
 
 /**
- * Parse a `@callback`'s signature documentation: each `@param` tag's
- * description (dotted and nested names keyed as on a function) and the
- * `@returns` text, which `emitCallOrConstructSignature` puts on the alias's
- * `(call)` member. Prose and block tags document the alias itself
- * (`parseTypedefComment`).
+ * The docs of a `@callback`'s signature: its `@param` descriptions, keyed as on a function, and its
+ * `@returns` text.
  */
 const parseCallbackSignatureComment = (
 	tag: ts.JSDocCallbackTag
@@ -829,12 +810,12 @@ const parseCallbackSignatureComment = (
 };
 
 /**
- * The signatures of a JS function, method, or constructor's `@overload` tags,
- * in order: its public signatures, which hide the implementation's. A
- * variable declaration reads its function initializer's, whose JSDoc is the
- * statement's. The checker honors `@overload` only in JS, so a `.ts` file's
- * tags declare nothing, and never on an accessor, whose tags declare nothing
- * either.
+ * The signatures of the `@overload` tags on a JS function, method, or constructor, or on a variable
+ * initialized with a function (`functionInitializer`), in order. They are its public signatures,
+ * and hide the implementation's.
+ *
+ * Empty for any other node, and for an accessor or a node of a `.ts` file, where the checker
+ * ignores `@overload`.
  */
 export const jsdocOverloadSignatures = (node: ts.Node): Array<ts.JSDocSignature> => {
 	if (!(node.flags & ts.NodeFlags.JavaScriptFile)) return [];
@@ -848,8 +829,9 @@ export const jsdocOverloadSignatures = (node: ts.Node): Array<ts.JSDocSignature>
 
 /**
  * The docs that `@overload` tags hide on a JS function, method, or constructor: the prose and tags
- * of its JSDoc blocks with no `@overload`, module and typedef blocks aside. TypeScript hides the
- * JSDoc of an implementation signature the same way.
+ * of its JSDoc blocks with no `@overload`, module and typedef blocks aside. Of several blocks in a
+ * row, only the last counts. TypeScript hides the JSDoc of an implementation signature the same
+ * way.
  *
  * The result is `undefined` when the node has no `@overload` tag, or when those blocks document
  * nothing (`hasDocContent`), as with a block of types alone (`@param {T} a`).
@@ -880,9 +862,8 @@ export const parseHiddenJSDocImplementationComment = (
 };
 
 /**
- * A variable's arrow-function or function-expression initializer, which
- * carries the variable's function signature (and, in JS, its statement's
- * JSDoc), or undefined for any other node.
+ * The arrow function or function expression that a variable is initialized with, or `undefined` for
+ * any other node or initializer.
  */
 export const functionInitializer = (
 	node: ts.Node
@@ -898,9 +879,8 @@ export const firstJSDocOverloadSignature = (node: ts.Node): ts.JSDocSignature | 
 	jsdocOverloadSignatures(node)[0];
 
 /**
- * Parse the docs of an `@overload` as TypeScript reads them (`getCommentHavingNodes`): the prose
- * and tags of its block, then the signature's own `@param` and `@returns` tags, which the parser
- * nests under it.
+ * Parse the docs of an `@overload`: the prose and tags of its block, then the signature's own
+ * `@param` and `@returns` tags, which the parser nests under it.
  *
  * Each of several `@overload` tags in one block gets the block's prose and tags. A module comment
  * contributes neither, and nor does a typedef block (`isTypedefBlock`) unless `skipTypedefBlocks`
@@ -914,7 +894,6 @@ const parseOverloadSignatureComment = (
 	const signature = readTag(tag).typeExpression;
 	const texts: Array<string> = [];
 	const tags: Array<ts.JSDocTag> = [];
-	// typed as the enclosing `JSDoc`, but an overload tag's signature sits under the tag
 	const block: ts.Node = tag.parent;
 	if (
 		ts.isJSDoc(block) &&
@@ -948,7 +927,7 @@ const parseCommentParts = (
 	// a parameter named after an `Object.prototype` key (`constructor`, `toString`,
 	// `__proto__`, …) with no matching `@param` tag would read the inherited
 	// prototype value on lookup (`tsdocParams?.[param.name]`) instead of `undefined`,
-	// and writing such a key (`@param __proto__`) would pollute the prototype.
+	// and writing `__proto__` (`@param __proto__`) would lose the entry.
 	const params: Record<string, string> = Object.create(null);
 	let returns: string | undefined;
 	let throws: Array<ThrowsJsonInput> | undefined;
@@ -1013,6 +992,7 @@ const parseCommentParts = (
 			const seeContent = fullTagText
 				.replace(/^@see(?:[ \t]|\r?\n[ \t]*\*?)*/, '') // remove @see prefix, and blank lines after it
 				.replace(/(?:\r?\n[ \t]*\*?[ \t]*)+/g, ' ') // join lines, blank ones included
+				// TODO this also drops a `*` of the author's (`@see **a**`)
 				.replace(/\s*\*\s*$/, '') // remove trailing asterisk artifacts
 				.trim();
 
@@ -1029,9 +1009,7 @@ const parseCommentParts = (
 		} else if (tagName === 'mutates' && tagText) {
 			const parsed = parseMutatesTag(tagText);
 			if (parsed) {
-				// Null-prototype map: the target comes from source (it can be
-				// `__proto__`, `constructor`, …); a plain object would let such a
-				// key pollute the prototype on write and read back later by key.
+				// null-prototype, as `params` is
 				(mutates ??= Object.create(null))[parsed.target] = parsed.description;
 			}
 		} else if (tagName === 'nodocs') {
@@ -1070,13 +1048,9 @@ const parseCommentParts = (
 /**
  * Whether a parsed comment documents anything: it has prose, or a tag that is read.
  *
- * A comment of type tags alone (`@type`, `@template`) doesn't. A search for a component's docs
- * passes over such a comment, so that a type annotation doesn't hide the HTML `@component` one.
- *
- * A comment with only a broken `@cssprop` does (`cssPropertyProblems`), since the analyzers warn
- * about the tags of the comment they use, and no other.
- *
- * Every field but `text` and `params` counts when it's set, so a new one needs no change here.
+ * Type tags alone (`@type`, `@template`) don't count, so a type annotation doesn't hide a
+ * component's HTML `@component` comment. A broken `@cssprop` alone does (`cssPropertyProblems`),
+ * since the analyzers warn only about the tags of the comment they use.
  */
 export const hasDocContent = ({ text, params, ...tags }: TsdocParsedComment): boolean =>
 	text.length > 0 ||
@@ -1092,7 +1066,6 @@ export const hasDocContent = ({ text, params, ...tags }: TsdocParsedComment): bo
  *
  * @param isMember - whether `declaration` is a member. `defaultValue` is set on a variable, and on
  *   a function only when it's a member, where it says what happens when a callback is omitted
- * @mutates declaration - sets the doc fields
  */
 export const applyToDeclaration = (
 	declaration: DeclarationJsonBuild | MemberJsonBuild,
@@ -1111,7 +1084,6 @@ export const applyToDeclaration = (
 		declaration.internalMessage = tsdoc.internalMessage;
 	}
 
-	// Only assign arrays if they have content
 	if (tsdoc.examples?.length) {
 		declaration.examples = tsdoc.examples;
 	}
@@ -1143,7 +1115,7 @@ interface CommentTextEscapes {
 	close: string;
 	/**
 	 * Stands in for an `@` that starts neither a line nor an inline `{@link}`. TypeScript starts a
-	 * tag at any `@` after whitespace, so one in the middle of a line would cut the text short
+	 * tag at an `@` after whitespace, so one in the middle of a line would cut the text short
 	 * there.
 	 */
 	at: string;
@@ -1174,7 +1146,7 @@ const escapeCommentText = (text: string, escapes: CommentTextEscapes): string =>
 		})
 		.join('\n');
 
-/** Restore every escape in a parsed comment's strings, keeping each object's prototype. */
+/** Restore the escapes in a parsed comment's string values, keeping each object's prototype. */
 const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknown => {
 	if (typeof value === 'string') {
 		return value.replaceAll(`*${escapes.close}`, '*/').replaceAll(escapes.at, '@');
@@ -1182,6 +1154,7 @@ const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknow
 	if (Array.isArray(value)) return value.map((entry) => restoreCommentText(entry, escapes));
 	if (value !== null && typeof value === 'object') {
 		const restored = Object.create(Object.getPrototypeOf(value));
+		// TODO restore keys too: a `@mutates` target with an `@` keeps its placeholder
 		for (const [key, entry] of Object.entries(value)) {
 			restored[key] = restoreCommentText(entry, escapes);
 		}
@@ -1195,6 +1168,9 @@ const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknow
  *
  * Only an `@` that starts a line starts a tag here, and not in a fence. In a declaration's JSDoc,
  * TypeScript starts one after whitespace in the middle of a line too.
+ *
+ * A `@mutates` target that starts with `@`, such as `@a/b`, comes back with a private-use character
+ * in its place.
  *
  * @param text - the comment without its markers, as `cleanComment` returns it
  * @returns `undefined` when a line outside a fence starts with `@module`: that is a module comment,
@@ -1219,11 +1195,11 @@ export const parseCommentText = (text: string): TsdocParsedComment | undefined =
 };
 
 /** A line that starts with the `@module` tag, as opposed to a mention in prose. */
+// TODO this also matches a longer tag (`@module-a`), which `isModuleJsdocBlock` doesn't
 const MODULE_TAG_LINE = /^\s*@module\b/;
 
 /**
- * Whether cleaned comment text is a module comment: a line starts with
- * `@module`. A backticked or mid-prose mention doesn't count.
+ * Whether cleaned comment text is a module comment: a line outside a fence starts with `@module`.
  */
 export const hasModuleTag = (text: string): boolean => dropModuleTagLines(text) !== text;
 
@@ -1249,14 +1225,13 @@ const dropModuleTagLines = (text: string): string => {
  * prose belongs to the tag above it, if there is one.
  *
  * @param text - the comment without its markers
- * @returns `undefined` when the comment holds nothing else, as with a bare `@module`
+ * @returns `undefined` when the rest documents nothing (`hasDocContent`), as with a bare `@module`
  */
 export const parseModuleComment = (text: string): TsdocParsedComment | undefined => {
 	const parsed = parseCommentText(dropModuleTagLines(text));
 	return parsed && hasDocContent(parsed) ? parsed : undefined;
 };
 
-/** The `ModuleJson` fields a module comment populates. */
 export type ModuleDocFields = Partial<
 	Pick<
 		ModuleJsonInput,
