@@ -519,3 +519,300 @@ export interface A { required: Box['g']; optional?: Box['g']; }`);
 	assert(declaration?.kind === 'component', 'expected a component');
 	assert.deepStrictEqual(declaration.props[0]?.typeInfo, written);
 });
+
+test('a declared name that starts with `__` names its type', async () => {
+	const module = await moduleOf({
+		'src/lib/a.ts': `export interface __Hidden { h: 1 }
+export class __Klass { k = 1 }
+export type A = __Hidden;
+export const member = null as __Hidden | null;
+export const element = [] as Array<__Hidden>;
+export const instance = [new __Klass()];
+export const value = [__Klass];
+export const anonymous = [{ h: 1 }];`
+	});
+	const treeOfVariable = (name: string): TypeJson | undefined => {
+		const declaration = module.declarations.find((d) => d.name === name);
+		assert(declaration?.kind === 'variable', 'expected a variable');
+		return declaration.typeInfo;
+	};
+	const hidden = reference('__Hidden');
+	assert.deepStrictEqual(treeOfVariable('member'), { kind: 'union', members: [hidden, NULL] });
+	// never the exported alias `A`, whose definition is the name
+	assert.deepStrictEqual(treeOfVariable('element'), { kind: 'array', element: hidden });
+	assert.deepStrictEqual(treeOfVariable('instance'), {
+		kind: 'array',
+		element: reference('__Klass')
+	});
+	// neither is an array of a reference
+	assert.isUndefined(treeOfVariable('value'));
+	assert.isUndefined(treeOfVariable('anonymous'));
+});
+
+test("a name svelte2tsx generates that starts with `__` is never a node's name", async () => {
+	const module = await moduleOf({
+		'src/lib/Legacy.svelte': `<script>export let a;</script><slot {a} />`,
+		'src/lib/a.ts': `import Legacy from './Legacy.svelte';
+export const list = [Legacy];`
+	});
+	const list = module.declarations.find((d) => d.name === 'list');
+	assert(list?.kind === 'variable', 'expected a variable');
+	assert.include(list.typeSignature, '__sveltets_2_IsomorphicComponent<');
+	assert.isUndefined(list.typeInfo);
+});
+
+test('a type with only construct signatures is an `object`, whether or not it keeps a name', async () => {
+	const trees = await treesOf(`import type { Lost } from './dep.js';
+export interface A {
+	plain: (new () => void) | null;
+	kept: (new () => Lost) | null;
+	literal: { new (): Lost } | null;
+	call: (() => Lost) | null;
+	both: { new (): Lost; (): Lost } | null;
+}`);
+	const nullable = (kind: 'object' | 'function', text: string): TypeJson => ({
+		kind: 'union',
+		members: [{ kind, text }, NULL]
+	});
+	assert.deepStrictEqual(trees, {
+		plain: nullable('object', 'new () => void'),
+		kept: nullable('object', 'new () => Lost'),
+		literal: nullable('object', '{ new (): Lost; }'),
+		call: nullable('function', '() => Lost'),
+		both: nullable('function', '{ new (): Lost; (): Lost; }')
+	});
+});
+
+test('a private alias, a renamed import, or a qualified name has no tree where the flat string is its name', async () => {
+	const trees = await treesOf(
+		`import type { Bag as Renamed } from './bag.js';
+import type * as bag from './bag.js';
+interface Box { b: 1 }
+type Private = Box;
+export interface Defaulted<T = string> { t: T }
+export interface A {
+	alias: Private;
+	optional?: Private;
+	renamed: Renamed;
+	qualified: bag.Bag;
+	imported: import('./bag.js').Bag;
+	member: Private | null;
+	defaulted: Defaulted;
+}`,
+		{ 'src/lib/bag.ts': `export interface Bag { b: 1 }` }
+	);
+	assert.deepStrictEqual(trees, {
+		alias: undefined,
+		optional: undefined,
+		renamed: undefined,
+		qualified: undefined,
+		imported: undefined,
+		member: { kind: 'union', members: [reference('Box'), NULL] },
+		// the flat string is `Defaulted<string>`
+		defaulted: reference('Defaulted')
+	});
+});
+
+test("a recursive dropped alias's declaration has its definition, not its own name", async () => {
+	const module = await moduleOf({
+		'src/lib/dep.ts': DEP,
+		'src/lib/a.ts': `import type * as dep from './dep.js';
+export type Union = { v: { a: Union } | { b: 1 } }['v'];
+export type Obj = { v: { a: Obj | null } }['v'];
+export type Fn = { v: (a: Fn) => void }['v'];
+type Infer<T> = T extends { v: infer V } ? V : never;
+export type Generic = Infer<{ v: { a: Generic } | { b: 1 } }>;
+export type Other = dep.Lost;
+export type Lost = dep.Lost;`
+	});
+	const typeOf = (name: string) => {
+		const declaration = module.declarations.find((d) => d.name === name);
+		assert(declaration?.kind === 'type', 'expected a type');
+		return declaration;
+	};
+	for (const name of ['Union', 'Generic']) {
+		assert.deepStrictEqual(
+			typeOf(name).typeInfo,
+			{
+				kind: 'union',
+				members: [
+					{ kind: 'object', text: '{ a: ... | { b: 1; }; }' },
+					{ kind: 'object', text: '{ b: 1; }' }
+				]
+			},
+			name
+		);
+	}
+	// the members have an object's and a function's definition
+	assert.isUndefined(typeOf('Obj').typeInfo);
+	assert.isUndefined(typeOf('Fn').typeInfo);
+	// a use of the name below the root keeps it
+	assert.deepStrictEqual(typeOf('Obj').members.map(treeOf), [
+		{ kind: 'union', members: [reference('Obj'), NULL] }
+	]);
+	// another declaration's name is the definition, the same name included
+	assert.deepStrictEqual(typeOf('Other').typeInfo, reference('Lost'));
+	assert.deepStrictEqual(typeOf('Lost').typeInfo, reference('Lost'));
+});
+
+test("an alias over another module's dropped alias of the same name keeps its reference", async () => {
+	const module = await moduleOf({
+		'src/lib/dep.ts': DEP,
+		'src/lib/a.ts': `import type * as dep from './dep.js';
+export type Lost = NonNullable<dep.Lost>;`
+	});
+	const declaration = module.declarations.find((d) => d.name === 'Lost');
+	assert(declaration?.kind === 'type', 'expected a type');
+	assert.deepStrictEqual(declaration.typeInfo, reference('Lost'));
+});
+
+test('an alias that names itself and a same-named alias of another module keeps the reference to the other', async () => {
+	const module = await moduleOf({
+		'src/lib/dep.ts': DEP,
+		'src/lib/a.ts': `import type * as dep from './dep.js';
+export type Lost = { leaf: dep.Lost; branch: { kids: Lost[] } }['leaf'];`
+	});
+	const declaration = module.declarations.find((d) => d.name === 'Lost');
+	assert(declaration?.kind === 'type', 'expected a type');
+	assert.deepStrictEqual(declaration.typeInfo, reference('Lost'));
+});
+
+test('a recursive dropped alias that reaches itself through another name has its definition', async () => {
+	const module = await moduleOf({
+		'src/lib/values.ts': 'export const Shared = 1;',
+		'src/lib/barrel.ts': `export type { Barreled as Outer } from './a.js';`,
+		'src/lib/a.ts': `import type { Public as Me } from './a.js';
+import type { Outer } from './barrel.js';
+import { Shared } from './values.js';
+type Rec = { v: { a: Me } | { b: 1 } }['v'];
+export type { Rec as Public };
+export type Barreled = { v: { a: Outer } | { b: 1 } }['v'];
+type Shared = { v: { a: Shared } | { b: 1 } }['v'];
+export type { Shared };`
+	});
+	for (const name of ['Public', 'Barreled', 'Shared']) {
+		const declaration = module.declarations.find((d) => d.name === name);
+		assert(declaration?.kind === 'type', `expected a type: ${name}`);
+		assert.strictEqual(declaration.typeInfo?.kind, 'union', name);
+	}
+});
+
+test("a recursive dropped alias that reaches itself through its module's import has its definition", async () => {
+	const module = await moduleOf({
+		'src/lib/a.ts': `import type * as self from './a.js';
+import type { Named as Me } from './a.js';
+export type Named = { v: { a: Me } | { b: 1 } }['v'];
+export type Qualified = { v: { a: self.Qualified } | { b: 1 } }['v'];
+export type Imported = { v: { a: import('./a.js').Imported } | { b: 1 } }['v'];`
+	});
+	for (const name of ['Named', 'Qualified', 'Imported']) {
+		const declaration = module.declarations.find((d) => d.name === name);
+		assert(declaration?.kind === 'type', 'expected a type');
+		assert.strictEqual(declaration.typeInfo?.kind, 'union', name);
+	}
+});
+
+test('a tuple inside a written literal prints on one line', async () => {
+	const trees = await treesOf(`import type { Lost } from './dep.js';
+export interface A {
+	plain: { t: [Lost, number] };
+	labeled: { t: readonly [a: Lost, b?: number, ...rest: string[]] };
+	nested: { t: [{ q: Lost; r: 1 }, [Lost]] };
+	mapped: { m: { [K in 'a']: [Lost, K] } };
+	empty: { t: []; l: Lost };
+}`);
+	const object = (text: string): TypeJson => ({ kind: 'object', text });
+	assert.deepStrictEqual(trees, {
+		plain: object('{ t: [Lost, number]; }'),
+		labeled: object('{ t: readonly [a: Lost, b?: number, ...rest: string[]]; }'),
+		nested: object('{ t: [{ q: Lost; r: 1; }, [Lost]]; }'),
+		mapped: object('{ m: { [K in "a"]: [Lost, K]; }; }'),
+		empty: object('{ t: []; l: Lost; }')
+	});
+});
+
+test('a computed type the checker names prints inside a written literal as a terminal text does', async () => {
+	const trees = await treesOf(
+		`import type { Lost } from './dep.js';
+import type { Holder } from './holder.js';
+export interface A {
+	recursive: { x: Holder['r']; l: Lost };
+	optional: { x: Holder['o']; l: Lost };
+}`,
+		{
+			'src/lib/holder.ts': `export type Wrap<T> = { w: T };
+type Rec = { v: { a: Rec } | { b: 1 } }['v'];
+export interface Holder { r: Wrap<Rec>; o: Wrap<{ x?: 1 }> }`
+		}
+	);
+	assert.deepStrictEqual(trees, {
+		recursive: {
+			kind: 'object',
+			text: '{ x: Wrap<{ a: ... | { b: 1; }; } | { b: 1; }>; l: Lost; }'
+		},
+		optional: { kind: 'object', text: '{ x: Wrap<{ x?: 1; }>; l: Lost; }' }
+	});
+});
+
+describe('`typeof` queries', () => {
+	test("a package's value isn't followed, however the query names it", async () => {
+		const trees = await treesOf(
+			`import { v } from 'pkg';
+export interface A {
+	name: typeof v;
+	imported: typeof import('pkg').v;
+	nested: typeof import('pkg').inner.w;
+	reexported: typeof import('./reexport.js').v;
+	missing: typeof import('./gone.js').v;
+	member: typeof import('pkg').v | null;
+	own: typeof import('./own.js').v;
+}`,
+			{
+				'node_modules/pkg/package.json': '{"name": "pkg", "types": "index.d.ts"}',
+				'node_modules/pkg/index.d.ts': `export declare const v: { a: 1 };
+export declare namespace inner { const w: { b: 1 }; }`,
+				'src/lib/reexport.ts': `export { v } from 'pkg';`,
+				'src/lib/own.ts': `export const v = { a: 1 };`
+			}
+		);
+		assert.deepStrictEqual(trees, {
+			name: undefined,
+			imported: undefined,
+			nested: undefined,
+			reexported: undefined,
+			missing: undefined,
+			member: { kind: 'union', members: [{ kind: 'object', text: '{ a: 1; }' }, NULL] },
+			own: { kind: 'other', text: "typeof import('./own.js').v" }
+		});
+	});
+
+	test('one inside a computed type has the name its module exports', async () => {
+		const trees = await treesOf(
+			`import { value as v, other as o, "str name" as str } from './value.js';
+export interface A {
+	keys: keyof typeof v;
+	indexed: (typeof v)[keyof typeof v];
+	two: typeof v extends typeof o.inner ? 1 : [typeof o, 2];
+	mapped: { [K in keyof typeof v]: K };
+	argument: Promise<keyof typeof v>;
+	string: keyof typeof str;
+}`,
+			{
+				'src/lib/value.ts': `export const value = { a: 1, b: 's' };
+export const other = { inner: { c: 1 } };
+const s = { d: 1, e: 1 };
+export { s as "str name" };`
+			}
+		);
+		const other = (text: string): TypeJson => ({ kind: 'other', text });
+		assert.deepStrictEqual(trees, {
+			keys: other('keyof typeof value'),
+			indexed: other('(typeof value)[keyof typeof value]'),
+			two: other('typeof value extends typeof other.inner ? 1 : [typeof other, 2]'),
+			mapped: other('{ [K in keyof typeof value]: K }'),
+			argument: reference('Promise', other('keyof typeof value')),
+			// no type can spell the exported name
+			string: other('keyof typeof str')
+		});
+	});
+});
