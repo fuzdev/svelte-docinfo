@@ -295,24 +295,13 @@ export const extractTypeInfo = (
 		// policy in the `extractComputedHeritageMembers` TSDoc
 		const contributed = extractComputedHeritageMembers(node, heritageTypes, declaration, ctx);
 
-		// Extract call and construct signatures from the interface type, keeping
-		// the own and the computed heritage's, like every other interface member
-		// kind: `getCallSignatures()` resolves every inherited signature, own
-		// first, then each base's in heritage order (TypeScript concatenates
-		// them), so a named base's `(call)` — local base or external bag alike —
-		// would otherwise be the one member enumerating named inheritance. A
-		// signature is own when its declaration sits in any declaration of this
-		// interface symbol (merged blocks included), and contributed when a
-		// computed entry claims its declaration, which survives instantiation.
-		// Each declaration is listed once (two entries reaching one signature
-		// each bring a copy; distinct instantiations of one generic declaration
-		// collapse too, see Not Supported in CLAUDE.md).
-		//
-		// That guarantee is what lets TSDoc resolve through the signature's own
-		// declaration, exactly like the type-alias path: the node can't be a
-		// named base's, so it is the right doc source even when the signature
-		// lives in a merged block other than the one being processed, or in the
-		// computed type's written signature.
+		// The interface type's signatures include every inherited one: its own
+		// first, then each base's in heritage order. Kept are its own, declared in
+		// any of its blocks, and those in `contributed`. A named base's stay with
+		// its declaration. The declaration of each one kept is the source
+		// for its docs, and is listed once, though two entries can reach it.
+		// Distinct instantiations of one generic declaration collapse too (see Not
+		// Supported in CLAUDE.md).
 		const interfaceType = nodeType ?? checker.getTypeAtLocation(node);
 		const ownDecls: Set<ts.Node> = new Set(
 			checker.getSymbolAtLocation(node.name)?.getDeclarations() ?? [node]
@@ -362,7 +351,8 @@ export const extractTypeInfo = (
  * its variable declaration. Its `typeSignature` is `T`, since that is what the name means as a
  * type: `@param {A} a` takes any `T`.
  *
- * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for what the checker fails on
+ * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for what the checker fails on.
+ *   The declaration or the member is then `partial`
  */
 export const extractEnumInfo = (
 	node: ts.Node,
@@ -457,12 +447,10 @@ const extractJSDocEnumMembers = (
 		for (const prop of checker.getTypeAtLocation(node).getProperties()) {
 			// a computed symbol key (`[Symbol.iterator]`) has no member name
 			if (prop.getName().startsWith('__@')) continue;
-			// a non-object initializer (`'x'`, `['a']`, a `Map`) has its library
-			// type's members, which the author didn't write; a spread from a
-			// project object, or `Object.freeze({…})`, keeps its local declarations.
-			// The filter is by declaration origin, so an external-typed initializer
-			// (`/** @type {S} */ ({a})` with `S` from a package) loses those members,
-			// and an external spread (`{...pkgBase, z}`) loses all but `z`
+			// by declaration origin, so a spread from a project object, or
+			// `Object.freeze({…})`, keeps its members. An initializer typed by a
+			// package (`/** @type {S} */ ({a})`) loses them, and an external spread
+			// (`{...pkgBase, z}`) loses all but `z`
 			const propDecls = prop.getDeclarations();
 			if (propDecls?.length && propDecls.every((d) => ctx.isExternalFile(d.getSourceFile()))) {
 				continue;

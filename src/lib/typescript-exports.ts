@@ -79,7 +79,6 @@ export const analyzeTypescriptModule = (
 	ctx: ExtractContext,
 	options: ModuleSourceOptions
 ): ModuleAnalysis => {
-	// Use the mid-level helper for core analysis
 	const {
 		moduleDoc,
 		declarations,
@@ -89,7 +88,6 @@ export const analyzeTypescriptModule = (
 		externalStarExports
 	} = analyzeExports(tsSourceFile, ctx, options);
 
-	// Extract dependencies and dependents if provided
 	const { dependencies, dependents } = extractDependencies(sourceFileInfo, options);
 
 	return {
@@ -117,10 +115,9 @@ const isImportBinding = (symbol: ts.Symbol): boolean => {
  * The next export behind `symbol`: what its statement takes the name from. `undefined` when it
  * isn't an alias.
  *
- * An import binding is stepped through, since it's only a local name. So
- * `import {foo as bar} from './x'; export {bar}` leads to the `foo` that `x` exports, as
- * `export {foo as bar} from './x'` does, and is read as the same rename. Past a namespace import it
- * is the module itself (`isModuleHop`).
+ * An import binding is stepped through, since it's only a local name, so an import that is exported
+ * again is read as the `export … from` it stands for. Past a namespace import it is the module
+ * itself (`isModuleHop`).
  */
 const nextExportHop = (symbol: ts.Symbol, checker: ts.TypeChecker): ts.Symbol | undefined => {
 	let hop: ts.Symbol = symbol;
@@ -399,13 +396,14 @@ const exportStatementOf = (node: ExportNode): ts.ExportDeclaration | ts.ExportAs
 
 /**
  * Read a re-export that leads to a `.svelte` file with no svelte2tsx virtual, because its transform
- * failed or nobody supplied it. `undefined` for any other re-export, which the checker can resolve.
+ * failed or nobody supplied it. `undefined` for any other re-export.
  *
  * It goes by the path in a relative specifier and by `ExtractContext.svelteFileStatus`, and never
- * by what the checker resolves the specifier to. Without a virtual that is nothing, or the ambient
- * `declare module '*.svelte'` of the `svelte` package once any file in the program imports
- * `svelte`. Going by the symbol would make the result depend on unrelated files. A specifier that
- * isn't relative, such as a `paths` alias, isn't read.
+ * by what the checker resolves the specifier to. With no virtual, the specifier can resolve to
+ * nothing, to a `Foo.svelte.ts` beside the component, or to the ambient `declare module '*.svelte'`
+ * of the `svelte` package once any file in the program imports `svelte`. Going by the symbol would
+ * make the result depend on unrelated files. A specifier that isn't relative, such as a `paths`
+ * alias, isn't read.
  *
  * The walk follows exports and imports from file to file until one takes something from such a
  * component. It ends without a result at a real declaration, or where the default or the namespace
@@ -459,9 +457,6 @@ const virtuallessSvelteReExport = (
 		}
 		const file = relativeSvelteSpecifierFile(specifier, hopFile);
 		const status = file === undefined ? undefined : ctx.svelteFileStatus(file);
-		// a component with a virtual ends the walk at its default or namespace;
-		// a `<script module>` name walks on into the virtual, which may itself
-		// re-export from a component that has none
 		if (status === 'virtual' && (importedName === 'default' || importedName === '*')) {
 			return undefined;
 		}
@@ -645,10 +640,10 @@ const collectMaterializedStars = (
  * assignments as ordinary code. So does this, when a top-level declaration of the file's own binds
  * the `exports` or `module` that the assignment starts from.
  *
- * Only top-level statements are looked at, a variable's initializer included, so an assignment in
- * a block or function, as in a UMD wrapper, isn't found. Nor is
- * `Object.defineProperty(exports, …)`. Of a chain such as `exports = module.exports = …`, it is the
- * first target that exports.
+ * It looks only at an assignment that is a whole top-level statement or a top-level variable's
+ * whole initializer. One in a block, a function (as in a UMD wrapper), a comma expression, or
+ * parentheses isn't found. Nor is `Object.defineProperty(exports, …)`. Of a chain such as
+ * `exports = module.exports = …`, it is the first target that exports.
  */
 const findCommonjsExport = (sourceFile: ts.SourceFile): ts.Expression | undefined => {
 	if (!isJavaScriptNode(sourceFile)) return undefined;
@@ -718,8 +713,10 @@ const isModuleExports = (node: ts.Expression): boolean => {
 
 /**
  * Analyze everything a TypeScript file exports. The fields of the result say how each kind of
- * re-export is recorded (see `ModuleExportsAnalysis`), and a renamed one is a declaration with
- * `aliasOf`.
+ * re-export is recorded (see `ModuleExportsAnalysis`).
+ *
+ * A file that the checker doesn't read as a module has no exports. For CommonJS in such a JS file,
+ * `findCommonjsExport` decides whether a `commonjs_unsupported` warning says so.
  *
  * An import that is exported again is read as a re-export, so
  * `import {foo as bar} from './x'; export {bar}` gives what `export {foo as bar} from './x'` does.
@@ -771,8 +768,7 @@ export const analyzeExports = (
 	const lineOf = (node: ts.Node): number =>
 		sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + 1;
 
-	// Get all exported symbols. A file with no ES syntax has no module symbol,
-	// so a CommonJS module documents nothing, with a warning saying why.
+	// `undefined` when the checker doesn't read the file as a module
 	const symbol = checker.getSymbolAtLocation(sourceFile);
 	const commonjsExport = symbol || isVirtual ? undefined : findCommonjsExport(sourceFile);
 	if (commonjsExport) {
@@ -934,11 +930,8 @@ export const analyzeExports = (
 						)
 					: null;
 				if (nsClass) {
-					// The locality skip above filters star-projected bindings before
-					// classification, so origination/renamed/same-name statements are
-					// local; `getLocalExportStatement`'s identity check stays as
-					// defense against merged symbols whose first declaration could be
-					// a foreign node.
+					// None for a binding from a star, which takes the star's line, nor
+					// for a merged symbol whose first declaration is in another file
 					const local = getLocalExportStatement(exportSymbol, sourceFile);
 					const localTsdoc = local ? parseComment(local.statement, sourceFile) : undefined;
 					const nsSpecifierLine = local ? lineOf(local.node) : starLine;
@@ -963,8 +956,8 @@ export const analyzeExports = (
 								module: nsClass.namespaceDefiningFile,
 								name: nsClass.canonicalName
 							},
-							// Synthesized alias — the local export specifier's line,
-							// not the canonical's location
+							// Synthesized alias — the line of the local export specifier
+							// or the star, not the canonical's location
 							sourceLine: nsSpecifierLine
 						};
 						if (localTsdoc) {
@@ -1100,17 +1093,12 @@ export const analyzeExports = (
 								const canonicalGated =
 									!isExternalPath(canonicalFile) && !ctx.isEmittedFile(canonicalFile);
 
-								// If the local export statement carries JSDoc or @nodocs, synthesize an alias declaration
-								// in the re-exporting module so the local content has a place to live.
-								// Without local content, fall through to the alsoExportedFrom link only.
+								// Local JSDoc needs a declaration to live on, beside the `reExports`
+								// edge below. `@nodocs` drops both
 								if (localTsdoc || canonicalGated) {
 									pushSynthesizedAlias(reExportName, originalModule);
 								}
 
-								// `@nodocs` on a same-name re-export suppresses both the synthesized
-								// alias (filtered via nodocs flag) and the alsoExportedFrom link.
-								// Without `@nodocs`, the link is preserved so canonical declarations
-								// continue to surface every module that re-exports them.
 								if (
 									!localTsdoc?.nodocs &&
 									canonicalFile !== currentFileName &&
@@ -1186,14 +1174,9 @@ export const analyzeExports = (
 				}
 			}
 
-			// Star-projected exports surface as the target module's own symbols —
-			// no Alias flag, declarations in a foreign file (`export * from './a'`
-			// merges a.ts's export table; there is no per-name alias node). Their
-			// encoding is `starExports`; analyzing them here would duplicate the
-			// canonical declaration into this module (triggering spurious
-			// duplicate_declaration diagnostics, with sourceLine pointing into
-			// the foreign file). A materialized star binding was handled by the
-			// arms above, or has nothing resolvable to describe.
+			// A star-projected value has no Alias flag, and is skipped for the same
+			// reason as a star-projected binding above. A materialized one was
+			// handled by the arms above, or has nothing resolvable to describe.
 			if (star || (!isAlias && !isDeclaredInFile(exportSymbol, currentFileName))) continue;
 
 			// Normal export or within-file alias - declared in this file.
@@ -1216,10 +1199,6 @@ export const analyzeExports = (
 			const { declaration } = analysisResult;
 			let { nodocs } = analysisResult;
 			// Preserve the export name for within-file renames (export { x as y }).
-			// Renaming TO `default` (`export {x as default}`) lands in the default
-			// slot — `exportSymbol.name === 'default'` and the assignment carries
-			// it through. The default slot is just another name in the export
-			// object; no special-casing needed.
 			if (isAlias && declaration.name !== exportSymbol.name) {
 				declaration.name = exportSymbol.name;
 			}
@@ -1261,9 +1240,9 @@ export const analyzeExports = (
  * Analyze one symbol into a declaration, with its docs and types.
  *
  * When a variable and a type share a name, the type is documented, with the variable's doc comment
- * if it has none of its own, and a `@nodocs` on either one counts. A class or function is
- * documented itself, and the type merged with it is ignored (`selectDeclarationNode`). A symbol
- * with no declaration gives a `variable` with only a name.
+ * if it has none of its own, and a `@nodocs` on either one counts. A class or function wins over
+ * the type merged with it (`selectDeclarationNode`). A symbol with no declaration gives a
+ * `variable` with only a name.
  *
  * @param sourceFile - the file with the symbol's declaration
  * @param warnMisplacedCssprop - whether a `@cssprop` in its comment gives a `misplaced_tag`
@@ -1436,7 +1415,7 @@ const warnAliasLost = (node: TypeAliasLike, name: string, ctx: ExtractContext): 
  * `toModuleDocFields` picks out the fields that `ModuleJson` has, and `warnModuleCommentTags` warns
  * about the tags that it drops.
  *
- * @returns `undefined` when there is none, or it has nothing but `@module`
+ * @returns `undefined` when there is none, or it has no text and no tag that parsing keeps
  * @internal
  */
 export const extractModuleComment = (sourceFile: ts.SourceFile): TsdocParsedComment | undefined => {
@@ -1473,9 +1452,10 @@ export const extractModuleComment = (sourceFile: ts.SourceFile): TsdocParsedComm
 };
 
 /**
- * Warn `misplaced_tag` for each tag in a module comment that only describes a declaration, such as
- * `@param` or `@nodocs`. `toModuleDocFields` drops those, so they do nothing. A tag that parsing
- * already dropped, such as an unknown one or a bare `@returns`, gives no warning.
+ * Warn `misplaced_tag` once for each kind of tag in a module comment that only describes a
+ * declaration, such as `@param` or `@nodocs`. `toModuleDocFields` drops those, so they do nothing.
+ * A tag that parsing already dropped, such as an unknown one or a bare `@returns`, gives no
+ * warning.
  *
  * @param diagnosticFile - the file's absolute path. A `ModuleJson.path` would reach the output as
  *   it is, though `Diagnostic.file` is relative to the project root
@@ -1524,8 +1504,7 @@ const collectDeclarationOnlyTags = (
  *
  * Left out are:
  *
- * - a project file that emits no module, whose names the caller documents itself
- *   (`collectMaterializedStars`)
+ * - a project file that emits no module (see `collectMaterializedStars` for its names)
  * - a specifier that doesn't resolve
  * - a statement with `@nodocs`
  *
@@ -1552,9 +1531,6 @@ const extractStarExports = (
 			ts.isStringLiteral(statement.moduleSpecifier)
 		) {
 			if (parseComment(statement, sourceFile)?.nodocs) continue;
-			// A `.svelte` target with no virtual is read by path (see
-			// `SvelteFileStatus`): recorded when it emits a module (the
-			// `partial` placeholder of a failed transform), else dropped
 			const svelteFile = relativeSvelteSpecifierFile(statement.moduleSpecifier, currentFileName);
 			if (svelteFile !== undefined) {
 				const status = ctx.svelteFileStatus(svelteFile);
@@ -1577,12 +1553,6 @@ const extractStarExports = (
 			const resolvedPath = moduleSymbol && getPrimaryDeclarationFile(moduleSymbol);
 			if (resolvedPath) {
 				if (!isExternalPath(resolvedPath)) {
-					// Project-local target. One that emits a module is recorded
-					// here and its bindings stay with it. One that emits nothing
-					// (gated, or outside the analyzed inputs) is left out: its
-					// bindings are materialized in this module instead (see
-					// `collectMaterializedStars`), so no entry points at a module
-					// the output lacks.
 					if (isEmittedFile(resolvedPath)) {
 						const path = extractPath(resolvedPath, options);
 						if (!starExports.includes(path)) starExports.push(path);

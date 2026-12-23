@@ -55,12 +55,6 @@ const hasExtractableProperties = (type: ts.Type, isExternalFile: IsExternalFile)
 	// Tuples give array prototype methods — not useful
 	if (objFlags & ts.ObjectFlags.Tuple) return false;
 
-	// Generic type references give prototype methods when the target is a lib
-	// or external type (Array<T>, Promise<T>, Set<T>) — but an instantiation of
-	// a *project-local* generic interface or class is the author's own shape,
-	// with instantiated members worth documenting. Mapped types can also have
-	// Reference when instantiated (Partial<T>, Pick<T,K>), so Reference is
-	// allowed when Mapped is also set.
 	if (objFlags & ts.ObjectFlags.Reference && !(objFlags & ts.ObjectFlags.Mapped)) {
 		const targetDecls = (type as ts.TypeReference).target.symbol?.getDeclarations();
 		return !!targetDecls?.length && targetDecls.every((d) => !isExternalFile(d.getSourceFile()));
@@ -148,8 +142,9 @@ const CHECK_FLAG_READONLY = 1 << 3;
  * `@readonly` included), or as a getter without a setter, an enum's member, or a `const` under
  * `typeof`.
  *
- * A mapped type's property goes by the flag alone. Any `declarations` it has are the source
- * type's, which say `readonly` under `-readonly` too, but it has no `valueDeclaration`.
+ * A mapped type's property goes by the flag alone, since it has no `valueDeclaration`. Any
+ * `declarations` it has are the source type's, which say `readonly` under `-readonly` too, so they
+ * aren't read here.
  */
 const isReadonlyProperty = (prop: ts.Symbol): boolean => {
 	// `links` isn't in the public API, and only a symbol the checker makes has it
@@ -180,7 +175,6 @@ const emitPropertyMembers = (
 ): void => {
 	const { checker, diagnostics } = ctx;
 	for (const prop of properties) {
-		// Skip internal TypeScript symbols
 		if (prop.getName().startsWith('__@')) continue;
 
 		const optional = (prop.flags & ts.SymbolFlags.Optional) !== 0;
@@ -222,7 +216,7 @@ const emitPropertyMembers = (
 				prop.getName(),
 				annotation,
 				// a method wherever any declaration says so; a property with none
-				// (a mapped type's) is a property
+				// (`Record<'a', () => void>`'s) is a property
 				!!decls?.some((decl) => ts.isMethodSignature(decl) || ts.isMethodDeclaration(decl))
 			);
 		} catch (err) {
@@ -249,8 +243,9 @@ const emitPropertyMembers = (
  * (`Base<string>`), so that its members are documented with that declaration. An alias of an
  * interface (`type B = Base`) is named too, since the checker reads through it.
  *
- * Everything else an interface can extend is computed: a mapped or conditional type, a utility type
- * (`Omit<Base, 'a'>`), an intersection, or an object type behind an alias.
+ * Everything else an interface can extend is computed, such as a mapped type, `Omit<Base, 'a'>`, an
+ * intersection, or an object type behind an alias. It goes by what the type resolves to, so a
+ * conditional type that gives `Base` is named.
  */
 const isNamedHeritageType = (type: ts.Type): boolean => {
 	if (!(type.flags & ts.TypeFlags.Object)) return false;
@@ -285,9 +280,7 @@ export interface ContributedSignatures {
 /**
  * Emit the members that an interface gets from its computed `extends` entries, after its own.
  *
- * A named base (`isNamedHeritageType`) keeps its members, which its own declaration lists. A
- * computed entry has no declaration to list them. Without this,
- * `interface A extends z.infer<typeof S> {}`, the fix for `alias_lost`, would document no member.
+ * A named base (`isNamedHeritageType`) keeps its members, which its own declaration lists.
  *
  * A computed entry adds what the same type would list as a type alias
  * (`extractTypeAliasProperties`), so `Partial<Base>` lists the properties of `Base`. That includes
@@ -301,14 +294,14 @@ export interface ContributedSignatures {
  *   package's type, the name isn't listed here.
  *
  * Index signatures follow the same rule by key kind, and call and construct signatures by their
- * declaration.
+ * declaration. A construct signature with no declaration is left out, though the alias lists it,
+ * such as the constructor of a class when neither it nor a base writes one.
  *
- * Properties come entry by entry, and the index signatures of all entries after them. Call and
- * construct signatures are returned and not emitted, since they join the interface's own as
- * overloads of one member.
+ * Properties come entry by entry, and the index signatures of all entries after them.
  *
  * @param heritageTypes - the `extends` entries of `node`, the block that is documented
- * @returns the call and construct signatures to add, without a package's
+ * @returns the call and construct signatures to add to the interface's own. A package's
+ *   are left out
  * @mutates ctx.diagnostics - adds a `type_extraction_failed` warning for an entry the checker fails
  *   on, which makes the declaration `partial`, or for a property, which makes only its member so
  */
@@ -394,12 +387,17 @@ export const extractComputedHeritageMembers = (
 
 /**
  * Extract a type alias's members: its properties, then its index, call, and construct signatures.
- * A type whose members don't describe it has none (`hasExtractableProperties`). What a package
- * declares is left out, and named in `externalTypes`.
+ * A type whose members don't describe it has none (`hasExtractableProperties`).
+ *
+ * What a package declares is left out. `externalTypes` names the type references that it comes
+ * through. Some types have none to name, such as a bare `typeof` or an inline mapped type.
  *
  * A JSDoc typedef reads the same way. The `@property` tags of a `@typedef {object}` are its
  * properties, and a `@callback` has a `(call)` member that carries its `@param` and `@returns`
  * text.
+ *
+ * @mutates ctx.diagnostics - adds a warning for a member the checker fails on. A property's member
+ *   is then `partial`, and for a signature the declaration is
  */
 export const extractTypeAliasProperties = (
 	node: TypeAliasLike,
@@ -410,12 +408,8 @@ export const extractTypeAliasProperties = (
 	if (!hasExtractableProperties(nodeType, ctx.isExternalFile)) return;
 	const { checker, isExternalFile } = ctx;
 
-	// Drop properties contributed by external types (node_modules / declaration
-	// files) and surface those external types in the `externalTypes` field. Applies
-	// to the property-bearing shapes that pass `hasExtractableProperties` above —
-	// intersections, bare references, indexed-access. Unions are gated out here
-	// (the Svelte prop path calls `filterDocumentedProperties` directly, so unions
-	// still surface `externalTypes` there, just not for plain type aliases).
+	// A union alias never gets here, so it has no `externalTypes`. A component's
+	// union props do, since that path calls `filterDocumentedProperties` itself
 	const typeNode = typeAliasTypeNode(node);
 	const { properties: filteredProperties, externalTypes } = filterDocumentedProperties(
 		nodeType,
@@ -427,20 +421,13 @@ export const extractTypeAliasProperties = (
 		declaration.externalTypes = externalTypes;
 	}
 
-	// Extract named properties (external contributions already filtered out)
 	emitPropertyMembers(filteredProperties, node, declaration, ctx);
 
-	// Extract index signatures. For intersections, only emit signatures contributed
-	// by local branches — external branches like `HTMLAttributes<HTMLDivElement>`
-	// otherwise leak their string index signature onto the consuming type.
 	emitLocalIndexSignature(declaration, nodeType, node, ctx, 'string');
 	emitLocalIndexSignature(declaration, nodeType, node, ctx, 'number');
 
-	// Extract call and construct signatures, dropping external contributions by
-	// declaration origin like properties and index signatures — an external
-	// branch's `(call)` belongs in `externalTypes`, not in `members`. TSDoc
-	// resolves through the signature's own declaration — for type aliases,
-	// that's typically the inline call/construct signature node the user wrote.
+	// TSDoc resolves through the signature's own declaration, typically the
+	// inline node that the user wrote
 	const errorContext = { node, kindLabel: 'type' };
 	const localOnly = (sigs: ReadonlyArray<ts.Signature>): ReadonlyArray<ts.Signature> =>
 		sigs.filter((sig) => !isExternalSignature(sig, isExternalFile));

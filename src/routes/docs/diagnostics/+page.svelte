@@ -329,9 +329,10 @@
 						<td>
 							<strong>Trigger:</strong> a JS module that TypeScript doesn't bind as a module (no
 							<code>import</code>/<code>export</code> under
-							<code>bundler</code>/<code>esnext</code>) exports through CommonJS
-							(<Code lang="ts" inline content="module.exports = …" />,
-							<Code lang="ts" inline content="exports.x = …" />), which isn't modeled. Under
+							<code>bundler</code>/<code>esnext</code>) exports with a top-level CommonJS statement
+							like <Code lang="ts" inline content="module.exports = …" /> or
+							<Code lang="ts" inline content="exports.x = …" />, which isn't modeled. Exports made
+							<TomeLink slug="js" hash="CommonJS">another way</TomeLink> give no warning. Under
 							<code>node16</code>/<code>nodenext</code> or
 							<Code lang="ts" inline content="moduleDetection: 'force'" /> the checker binds
 							CommonJS exports itself, and its named exports (<code>exports.x</code>,

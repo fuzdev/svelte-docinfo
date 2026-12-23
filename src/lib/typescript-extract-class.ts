@@ -50,7 +50,8 @@ import {
  * (`classExtendsType`, `classImplementsTypes`). A `this.x = …` assignment declares a member
  * (`collectThisAssignedMembers`).
  *
- * @mutates ctx.diagnostics - adds a `class_member_failed` warning for a member the checker fails on
+ * @mutates ctx.diagnostics - adds a `class_member_failed` warning for a member the checker fails
+ *   on. The member is then `partial`
  */
 export const extractClassInfo = (
 	node: ts.Node,
@@ -86,8 +87,7 @@ export const extractClassInfo = (
 	// Track processed constructors and methods to deduplicate overloads
 	let constructorProcessed = false;
 	const processedMethods: Set<string> = new Set();
-	// JS `this.x = …` members, slotted in just ahead of the constructor, where
-	// a TypeScript twin declares its fields, else after the written members
+	// JS `this.x = …` members, placed as `collectThisAssignedMembers` says
 	let thisAssigned: Array<ThisAssignedMember> | null = collectThisAssignedMembers(node, checker);
 	const pushThisAssigned = (): void => {
 		for (const entry of thisAssigned ?? []) {
@@ -96,7 +96,7 @@ export const extractClassInfo = (
 		thisAssigned = null;
 	};
 
-	// ahead of the constructor too, a private one's included. Only the
+	// ahead of the constructor, a private one's included. Only the
 	// constructor with a body can declare them, not an overload
 	let parameterPropertiesPushed = false;
 	const pushParameterProperties = (): void => {
@@ -199,11 +199,9 @@ export const extractClassInfo = (
 					let signatures: ReadonlyArray<ts.Signature> = [];
 
 					if (isConstructor) {
-						// Direct AST→signature path. Mirrors how methods (below) operate via
-						// the member node, but constructors lack a `member.name` to detour
-						// through. Works for both named and anonymous classes (the previous
-						// `getSymbolAtLocation(node.name)` detour silently dropped signatures
-						// for `export default class { ... }`).
+						// From the declarations, since a constructor has no `member.name` to
+						// look a symbol up by, and an anonymous class
+						// (`export default class {…}`) has no name either
 						const ctorDecls = node.members.filter(ts.isConstructorDeclaration);
 						// When overload signatures (no body) exist, only those count as
 						// public signatures — the implementation is hidden, and so is a
@@ -498,10 +496,7 @@ interface ThisAssignedMember {
 	/** The `@type` that the checker types the member by (`firstWrittenType`). */
 	writtenNode: ts.TypeNode | undefined;
 	tsdoc: TsdocParsedComment | undefined;
-	/**
-	 * Whether it's assigned in a static method, block, or field, and so is a member of the class
-	 * itself.
-	 */
+	/** Whether it's assigned in a static member or block, and so is a member of the class itself. */
 	isStatic: boolean;
 }
 
@@ -513,8 +508,8 @@ interface ThisAssignedMember {
  *
  * What the member takes from its assignments:
  *
- * - **Type**: the checker's, from the first `@type` in source order, else from the assigned values,
- *   where the constructor's take precedence.
+ * - **Type**: the checker's, from the first `@type` in source order, else from the assigned values.
+ *   The constructor's win over any other, unless they are all `null` or `undefined`.
  * - **Modifiers** (`@readonly`, `@protected`): from the JSDoc of the first assignment in source
  *   order, as the checker enforces them. That can be in a method above the constructor. A
  *   `@private` there hides the member.
@@ -638,8 +633,6 @@ const buildThisAssignedMember = (
 	applyToDeclaration(memberDeclaration, tsdoc, true);
 
 	try {
-		// the checker's reading across every assignment (the first `@type`, else
-		// a constructor's win), that `@type` feeding `typeInfo` name recovery
 		const t = checker.getTypeOfSymbolAtLocation(symbol, node);
 		memberDeclaration.typeSignature = getTypeSignature(t, checker, false);
 		const typeInfo = resolveTypeInfo(t, checker, ctx.aliasRegistry, false, { writtenNode });
