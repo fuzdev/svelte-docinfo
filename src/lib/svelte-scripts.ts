@@ -44,6 +44,7 @@ export interface ScannedScriptTag extends SvelteScriptTag {
  * added: the `d` flag, for the content's offset, and the `\s*` before the closing `>`, as in the
  * parser's `/<\/script\s*>/`. It has to stay case-sensitive, since `<Script>` is a component.
  */
+// TODO: a tag with whitespace after an attribute's `=` is missed, though Svelte accepts it
 const SCRIPT_TAG_MATCHER =
 	/<!--[^]*?-->|<script((?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)(?:\/>|>([^]*?)<\/script\s*>)/dg;
 
@@ -150,16 +151,14 @@ const isWhitespaceBetween = (source: string, start: number, end: number): boolea
 /**
  * Find the script tags in a Svelte source, in order, and mark the ones that the scan alone proves
  * top-level (`ScannedScriptTag.provenTopLevel`). Nested tags are returned too, and `findScriptTags`
- * says which are the component's. A self-closing tag has no content and isn't returned. A tag with
- * whitespace around an attribute's `=` is missed or misread, though Svelte accepts `lang= "ts"`.
+ * says which are the component's. A self-closing tag has no content and isn't returned.
  *
  * A tag is proven when only whitespace, complete HTML comments, and proven script tags come before
  * it, and its own attributes match `UNAMBIGUOUS_ATTRIBUTES_MATCHER`. Svelte's parser reads each of
  * those at the root and comes back to the root, over the extents that the regex matched, so it
  * meets this tag at the root too.
  *
- * Anything else before a tag leaves it and every later tag unproven: a `<style>`, a self-closing
- * `<script />`, or what is left over when a `</script>` in a string ended an earlier match.
+ * So a `<style>` or a self-closing `<script />` leaves every later tag unproven.
  */
 export const scanScriptTags = (svelteSource: string): Array<ScannedScriptTag> => {
 	const scripts: Array<ScannedScriptTag> = [];
@@ -211,7 +210,7 @@ const parseAttributes = (attrs: string): Map<string, string | true> => {
 /**
  * A script tag is a module script when it carries a `module` attribute
  * (Svelte 5) or `context="module"` (Svelte 4) — Svelte's `read_script` test,
- * minus its error paths. `module` inside an attribute *value* doesn't count.
+ * minus its error paths.
  */
 export const isModuleScript = (attributes: Map<string, string | true>): boolean =>
 	attributes.has('module') || attributes.get('context') === 'module';
@@ -349,15 +348,11 @@ const toScriptTag = ({ attributes, content, start }: ScannedScriptTag): SvelteSc
 
 /**
  * Find a component's script tags, its instance `<script>` and its `<script module>`, in source
- * order. They are the ones at the top level. A `<script>` nested in an element, a block, or
- * `<svelte:head>` is an ordinary element, as in Svelte.
+ * order. They are the ones at the top level.
  *
  * When the scan proves every tag top-level (`scanScriptTags`), as it does for a component that
  * starts with its scripts, nothing is parsed. Otherwise Svelte's parser decides, on the source with
  * script and style content blanked. If it throws, every tag is returned, nested ones included.
- *
- * svelte2tsx finds the tags by its own regex, so it's given a copy that corrects for that
- * (`toSvelte2tsxSource`).
  *
  * A `</script>` or `</style>` inside a string or comment ends that tag's content early, and what's
  * left over is parsed as template.
@@ -379,9 +374,7 @@ export const findScriptTags = (
 		// Every matched tag, nested ones included: the answer the scan alone
 		// gives. Svelte's parser throws here on a template error when it predates
 		// `loose` parsing (Svelte 5.13), which the peer range (5.0 and up) still
-		// admits, and in any version on the few errors `loose` doesn't absorb.
-		// TODO: remove this fallback when the `svelte` peer floor reaches a
-		// version with `loose` parsing
+		// admits, and in any version on the few errors `loose` doesn't absorb
 		return { tags: scripts.map(toScriptTag), decidedBy: 'unparsed', spelled: NONE_SPELLED };
 	}
 	const topLevel = new Set([parsed.instance?.start, parsed.module?.start]);
@@ -402,9 +395,10 @@ export const findScriptTags = (
 };
 
 /**
- * Stands in for `script` in a spelled tag. It has the same length, so no offset moves, and
- * `transformSvelteSource` puts `script` back in the output. The private-use character is there
- * because an author's text is unlikely to hold it: the name is replaced wherever it appears.
+ * The name that replaces `script` in a tag that is only text (`FoundScriptTags.spelled`). It has
+ * the same length, so no offset moves, and `transformSvelteSource` puts `script` back in the output.
+ * The private-use character is there because an author's text is unlikely to hold it: the name is
+ * replaced wherever it appears.
  */
 export const SPELLED_TAG_NAME = '\ue000cript';
 
@@ -417,15 +411,15 @@ export const SPELLED_TAG_NAME = '\ue000cript';
  * - It takes a tag spelled in text, such as an attribute value or an expression, for the
  *   component's own, so a spelled tag gets another name.
  *
- * No tag is renamed when the parser threw (`'unparsed'`). A spelled `<script>` whose match runs past
- * the end of its string can cause that, and the transform then fails, though Svelte compiles the
- * component.
+ * No tag is renamed when the parser threw (`'unparsed'`).
  *
  * A leading byte-order mark becomes a space, as in `blankVerbatimContent`.
  *
  * @param found - what `findScriptTags` returns for `svelteSource`
  */
 export const toSvelte2tsxSource = (svelteSource: string, found: FoundScriptTags): string => {
+	// TODO: a spelled `<script>` whose match runs past the end of its string can make the parser throw,
+	// and the transform then fails, though Svelte compiles the component
 	const topLevelStarts = new Set(found.tags.map((tag) => tag.start));
 	let copy = '';
 	let cursor = 0;

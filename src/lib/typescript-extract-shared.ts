@@ -3,9 +3,6 @@
  * and kind that document a symbol, the reading of signatures and properties, and the filtering of
  * external and private members.
  *
- * @see `typescript-extract-function.ts`, `typescript-extract-type.ts`,
- *   `typescript-extract-class.ts` for the extractors that build on it
- *
  * @internal
  *
  * @module
@@ -106,9 +103,8 @@ export interface ExtractContext {
  *   transform failed or it was never supplied
  * - `'missing'`: there is neither, as for a mistyped specifier
  *
- * It is asked by path because resolution can't tell. Without a virtual, the specifier resolves to
- * nothing, or to the `svelte` package's ambient `*.svelte` module when some file in the program
- * imports `svelte`.
+ * It is asked by path, since resolution can't tell (`virtuallessSvelteReExport` in
+ * `typescript-exports.ts`).
  */
 export type SvelteFileStatus = 'virtual' | 'virtualless' | 'missing';
 
@@ -118,9 +114,7 @@ export type FileExists = (file: string) => boolean;
 /**
  * Whether the file at an absolute POSIX path emits a module in this pass. A re-export of something
  * from such a file links to its module. From any other project file, it is documented where it is
- * re-exported, since a link would point at a module the output lacks. A re-export from a package is
- * left out. A star re-export follows the same rule (`collectMaterializedStars` in
- * `typescript-exports.ts`).
+ * re-exported, since a link would point at a module the output lacks.
  *
  * This isn't `isSource`. A file can pass that and emit nothing because it isn't one of the analyzed
  * inputs, such as a source file that `package.json` `exports` leaves out.
@@ -150,7 +144,6 @@ export const createExtractContext = (
 	fileExists: FileExists = ts.sys.fileExists
 ): ExtractContext => {
 	const exactOptionalPropertyTypes = !!program.getCompilerOptions().exactOptionalPropertyTypes;
-	// the terminal-text printer reads it off the checker (`registerExactOptionalChecker`)
 	if (exactOptionalPropertyTypes) registerExactOptionalChecker(checker);
 	return {
 		checker,
@@ -269,11 +262,11 @@ export const isJSDocEnumSymbol = (symbol: ts.Symbol): boolean =>
  *
  * When a name is both a type and a value, like a schema and its type (`const Foo` beside
  * `type Foo`, or beside a JS `@typedef`), it is the type's, since the type is what a reader looks
- * up. The value's own type then isn't in the output. A class or a function is the exception: it is
- * documented itself, and the type merged with it isn't.
+ * up. The value's own type then isn't in the output. A class or a function is the exception: it
+ * wins over the type merged with it.
  *
  * Of several merged `interface` blocks it is the first. For a JS `@enum` it is the const, which
- * holds the members.
+ * holds the members. It is `undefined` for a symbol with no declarations.
  */
 export const selectDeclarationNode = (symbol: ts.Symbol): ts.Declaration | undefined => {
 	// Class/Function flags win in inferDeclarationKind, so only a flag set
@@ -329,10 +322,6 @@ const UNDEFINED_UNION_SUFFIX = ' | undefined';
  * A type as the checker prints it, without the `undefined` that an optional position adds.
  * `optionalWideningTarget` decides what is stripped, here and in the `TypeJson` tree.
  *
- * A union with a `null` is printed whole and `| undefined` cut from the end of the text, where
- * TypeScript always puts it. The alternatives lose something: `getNonNullableType` drops the `null`
- * too, and joining the printed members drops the alias and the parentheses around a function.
- *
  * Only the top level is stripped, so an `undefined` the checker adds inside, as to a nested
  * `{ c?: boolean }`, stays.
  *
@@ -345,7 +334,8 @@ export const getTypeSignature = (
 ): string => {
 	const { target, dropUndefined } = optionalWideningTarget(type, checker, optional);
 	const printed = checker.typeToString(target);
-	// no `undefined` member to trim when `strictNullChecks` is off
+	// a union with a `null` is printed whole and trimmed, since joining its printed members would drop
+	// the alias and a function's parentheses. Without `strictNullChecks` there is nothing to trim
 	return dropUndefined && printed.endsWith(UNDEFINED_UNION_SUFFIX)
 		? printed.slice(0, -UNDEFINED_UNION_SUFFIX.length)
 		: printed;
@@ -517,9 +507,9 @@ const paramDocNames: WeakMap<object, string> = new WeakMap();
 
 /**
  * The `@param` tag that documents a destructured parameter. TypeScript matches it by position among
- * the comment's `@param` tags. A dotted tag counts as a position too, except after an `{object}` or
- * `{object[]}` tag, which TypeScript nests it in. A dotted tag in the parameter's position
- * documents a property, so the result is then `undefined`.
+ * the comment's `@param` tags. A dotted tag counts as a position too, unless TypeScript nests it in
+ * its parent's tag, as it does directly after a parent typed `{object}`. A dotted tag in the
+ * parameter's position documents a property, so the result is then `undefined`.
  */
 const destructuredParamTag = (
 	paramDecl: ts.ParameterDeclaration
@@ -729,9 +719,6 @@ export interface SignatureReturnTarget {
  * - An `@overload` has its block's tags, so several overloads in one block share them.
  * - A JS implementation with `@overload` tags has its first overload's, and its own are hidden.
  * - A `@callback` has none, since its tags belong to the alias (`typeAliasTypeParameters`).
- *
- * TypeScript drops a `@template` written after an `@overload` and before one of its `@param` or
- * `@returns` tags, and the `@param` tags that follow it.
  */
 export const signatureTypeParameters = (
 	decl: ts.Node | undefined
@@ -758,8 +745,9 @@ export const signatureTypeParameters = (
  * its signatures first. JS overloads in one block share its docs, so they are all primary or none
  * is.
  *
- * @param primaryDecl - the declaration whose docs the parent takes. `undefined` for signatures
- *   borrowed through a type (`m: typeof g`), which aren't checked, since their tags belong to `g`
+ * @param primaryDecl - the declaration whose docs the parent takes. `undefined` when the signatures
+ *   come from the parent's type, borrowed (`m: typeof g`) or written in it (`m: {(a: A): B}`). Those
+ *   aren't checked, so such a tag is dropped with no warning
  */
 const extractOverloads = (
 	signatures: ReadonlyArray<ts.Signature>,
@@ -823,14 +811,15 @@ const extractOverloads = (
 
 /**
  * Fill in a function, method, or constructor from its signatures. The first supplies the
- * `typeSignature`, the parameters, and the return type. With no signatures it does nothing. An
- * error the checker throws is left to the caller.
+ * `typeSignature`, the parameters, and the return type. When there are several, `overloads` lists
+ * them all. `genericParams` is left to the caller (`signatureTypeParameters`). With no signatures it
+ * does nothing. An error the checker throws is left to the caller.
  *
  * @param tsdoc - read here only for its `@param` and `@returns` texts. The caller applies the rest
  *   (`applyToDeclaration`)
  * @param paramValidationNode - the declaration that `tsdoc` is from. Besides placing the warnings,
- *   it decides which overload is the primary, and whether the signatures are its own or borrowed
- *   through a type
+ *   it decides which overload is the primary, and whether the signatures are its own
+ *   (`ownsSignatureDeclarations`)
  * @param includeReturn - `false` for a constructor, which has no return fields
  * @mutates ctx.diagnostics - warns about the JSDoc: `unknown_param`, `misplaced_tag`,
  *   `implementation_doc_hidden`
@@ -922,8 +911,7 @@ const overloadSiblings = (node: ts.Node, checker: ts.TypeChecker): ReadonlyArray
 
 /**
  * Whether `node` declares a signature itself, in one of its overloads, so that its JSDoc is the
- * signature's. Otherwise the signature is borrowed through a type: `m: typeof g`, or `m: I` for an
- * interface `I` with call signatures.
+ * signature's. For `m: typeof g` it is `false`, since `g` declares the signature.
  */
 const ownsSignatureDeclarations = (
 	node: ts.Node,
@@ -1003,8 +991,6 @@ export const populatePropertyMember = (
 		});
 		if (typeInfo) member.typeInfo = typeInfo;
 	}
-	// owning the apply here keeps projection + docs a single call for both
-	// container kinds
 	applyToDeclaration(member, tsdoc, true);
 };
 
@@ -1039,8 +1025,8 @@ const isExternalProperty = (prop: ts.Symbol, isExternalFile: IsExternalFile): bo
 
 /**
  * Whether a declaration makes a class member private: a `#` name, a `private` modifier, or in JS a
- * `@private` tag. A class and a type alias over it both go by this rule, so they hide the same
- * members. A `protected` member isn't private, since a subclass can use it.
+ * `@private` tag. A class and a type alias over it both go by this rule. A `protected` member
+ * isn't private, since a subclass can use it.
  *
  * As for the checker, a `@private` tag does nothing in a `.ts` file or on an object literal's
  * member. On an assignment outside the class (`A.prototype.x = …`) it does nothing here either,
@@ -1049,6 +1035,8 @@ const isExternalProperty = (prop: ts.Symbol, isExternalFile: IsExternalFile): bo
 export const isPrivateMemberDeclaration = (decl: ts.Declaration): boolean => {
 	const { name } = decl as ts.NamedDeclaration;
 	if (name !== undefined && ts.isPrivateIdentifier(name)) return true;
+	// TODO: in JS, `/** @private */ this.a;` with no assignment declares a member through a
+	// `PropertyAccessExpression`, which isn't taken here, so a type alias over the class lists it
 	const isClassMember = ts.isClassElement(decl)
 		? ts.isClassLike(decl.parent)
 		: ts.isParameter(decl) || ts.isBinaryExpression(decl);
@@ -1061,13 +1049,15 @@ export const isPrivateMemberDeclaration = (decl: ts.Declaration): boolean => {
  *
  * In JS the checker takes a property's modifiers from its `valueDeclaration` alone, so that one
  * decides. Of several `this.x = …` assignments it is the first in the source. An accessor pair is
- * private when either side is, in JS and TypeScript alike.
+ * private when either side is, though not always (the `TODO` in the body).
  */
 const isPrivateProperty = (prop: ts.Symbol, checker: ts.TypeChecker): boolean => {
 	const declarations = prop.getDeclarations();
 	// a synthetic property (`Readonly<A>`'s) has no `valueDeclaration`, so read
 	// the source property's through its first declaration
 	const declared = prop.valueDeclaration ?? sourceValueDeclaration(declarations?.[0], checker);
+	// TODO: in JS a pair with a `@private` setter can be listed, as in `Readonly<A>` when the setter is
+	// written after the getter
 	const decls =
 		declared && isJavaScriptNode(declared) && !(prop.flags & ts.SymbolFlags.Accessor)
 			? [declared]
@@ -1132,8 +1122,6 @@ const typeContributesOnlyExternal = (
 	isExternalFile: IsExternalFile
 ): boolean => {
 	let hasExternal = false;
-	// the two axes run the same predicate over the same origins, so they can't
-	// drift: whatever membership drops here is what makes the branch a bag
 	for (const origin of contributionOrigins(type, checker)) {
 		if (!origin.length) continue; // synthesized — membership keeps it, so it is neutral
 		if (originIsExternal(origin, isExternalFile)) hasExternal = true;
@@ -1181,8 +1169,8 @@ const pushExternalTypeRef = (out: Array<string>, text: string): void => {
 
 /**
  * The exported name of an identifier that a file imports under another: `Bag` for `B` after
- * `import type {Bag as B}`. It is `undefined` when the written name is already the exported one,
- * and for anything that isn't a named import.
+ * `import type {Bag as B}`. It is `undefined` when the written name stands, such as one that is
+ * already the exported name, a default import's (`{default as X}` too), or one that isn't imported.
  */
 const importedNameOf = (symbol: ts.Symbol, writtenText: string): string | undefined => {
 	const name = specifierExportedName(symbol);
@@ -1574,7 +1562,7 @@ const collectFromLocalIndexedAccess = (
 };
 
 /**
- * Collect the text of each external type that a written type is composed of, in source order. These
+ * Collect the text of the external types that a written type is composed of, in source order. These
  * are the `externalTypes`, which name what the filters drop from `members`.
  *
  * The walk reads the source, since the checker's type has lost its shape: `(A | B) & C` has become
@@ -1637,6 +1625,7 @@ const collectExternalTypeRefs = (
 			}
 		}
 	}
+	// TODO: an import type (`import('pkg').Bag`) and an inline mapped type give nothing
 };
 
 /**
@@ -1754,7 +1743,10 @@ export const detectReactivity = (
 	return undefined;
 };
 
-/** The file, line, and column where a node starts. The line and column are 1-based. */
+/**
+ * The file, line, and column where a node starts. The line and column are 1-based. In a component's
+ * svelte2tsx virtual all three are the virtual's, until `finalizeDiagnostics` maps them.
+ */
 export const getNodeLocation = (node: ts.Node): { file: string; line: number; column: number } => {
 	const sourceFile = node.getSourceFile();
 	const { line, character } = sourceFile.getLineAndCharacterOfPosition(node.getStart());
@@ -1842,9 +1834,8 @@ export const applyThrowsTypeInfo = (
 };
 
 /**
- * The modeled modifiers, each one's flag and output name, in the order
- * TypeScript requires them written (an accessibility, then `static` or
- * `abstract`, then `readonly`).
+ * The modeled modifiers, each one's flag and output name, in the order the output lists them: an
+ * accessibility, then `static` or `abstract`, then `readonly`.
  */
 const MODELED_MODIFIERS: ReadonlyArray<readonly [ts.ModifierFlags, DeclarationModifier]> = [
 	[ts.ModifierFlags.Public, 'public'],
@@ -1855,7 +1846,7 @@ const MODELED_MODIFIERS: ReadonlyArray<readonly [ts.ModifierFlags, DeclarationMo
 ];
 
 /**
- * A declaration's modifiers, in the order TypeScript requires them, however they are written. In JS
+ * A declaration's modifiers, in the order of `MODELED_MODIFIERS`, however they are written. In JS
  * the tags the checker reads count too: `@public`, `@protected`, and `@readonly`. It reads no
  * `@static` or `@abstract`.
  *

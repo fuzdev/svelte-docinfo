@@ -39,10 +39,8 @@ export interface LegacyExports {
 	/** Props, in source order of their exports. */
 	props: Array<LegacyProp>;
 	/**
-	 * Exported names of accessors: `export const`, `export function`,
-	 * `export class`, and export clauses over those bindings. svelte2tsx lists
-	 * them among the props too, but they're read from the component instance, never
-	 * passed in.
+	 * Exported names of the accessors (`scanLegacyExports`). They are read from the component
+	 * instance and never passed in, though svelte2tsx lists them among the props.
 	 */
 	accessors: Set<string>;
 }
@@ -175,8 +173,8 @@ export interface LegacyPropsAnchor {
 	 *   required, so optionality comes from the script instead
 	 *   (`LegacyProp.hasInitializer`). Only the scanned prop names are props.
 	 * - `'generated'` — a type svelte2tsx wrote from the exports, whose
-	 *   properties carry their own optionality. It lists every export,
-	 *   accessors and type-only exports included, so only the scanned prop
+	 *   properties carry their own optionality. It can list accessors and
+	 *   type-only exports (`export type {A}`) too, so only the scanned prop
 	 *   names are props.
 	 * - `'authored'` — the author's own `$$Props`, whose properties carry their
 	 *   own optionality. It can declare props the script never exports, so all
@@ -220,10 +218,6 @@ const classifyWrittenPropsType = (node: ts.TypeNode): 'generated' | 'authored' |
  * `undefined`, so that the caller can report it rather than document guessed props. It is
  * `undefined` too when the checker throws.
  *
- * One of the others is an empty object, bare or under a cast (`{} as Record<string, never>`), which
- * svelte2tsx writes when it finds no exports. The caller asks only when its own scan found some, so
- * an empty object means that svelte2tsx read another script than the scan did.
- *
  * Ask only about a component that svelte2tsx read as legacy (`classifyRenderMode` in `svelte.ts`).
  *
  * The props are what the type declares, so an `export let` that the author's `$$Props` leaves out
@@ -244,6 +238,7 @@ export const resolveLegacyPropsAnchor = (
 	let node: ts.Node;
 	let kind: LegacyPropsAnchor['kind'];
 	if (ts.isObjectLiteralExpression(propsValue)) {
+		// svelte2tsx writes an empty object when it finds no exports
 		if (propsValue.properties.length === 0) return undefined;
 		node = propsValue;
 		kind = 'untyped';

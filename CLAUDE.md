@@ -168,7 +168,7 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   member's docs come from, by identity) documents the symbol. Symbol-scope tags on another
   overload warn `misplaced_tag`; signatures from the parent's type, borrowed (`m: typeof g`)
   or written in it (`m: {(a: A): B}`), have no primary and warn nothing. A documented
-  implementation is hidden, as TS hides it, and warns `implementation_doc_hidden`. JS `@overload` (`jsdocOverloadSignatures`) documents like a
+  implementation is hidden, as TS hides it, and warns `implementation_doc_hidden` (in JS, only from the last block). JS `@overload` (`jsdocOverloadSignatures`) documents like a
   TS overload, on functions, arrows, methods, and constructors, never accessors.
 - **Merged value+type symbols** — `const Foo = z.strictObject(...)` +
   `type Foo = z.infer<typeof Foo>` documents the type (`selectDeclarationNode`), with

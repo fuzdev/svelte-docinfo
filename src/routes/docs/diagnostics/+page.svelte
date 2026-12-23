@@ -156,7 +156,7 @@
 						<td><code>svelte_prop_failed</code></td>
 						<td>
 							<strong>Trigger:</strong> a Svelte component prop type couldn't be resolved.
-							<strong>Consequence:</strong> that prop's type falls back to
+							<strong>Consequence:</strong> that prop's type usually falls back to
 							<Code lang="ts" inline content={'"any"'} />; if the whole props type on
 							<code>$props()</code> is unresolvable, <code>props</code> is empty. When the check for
 							a <code>children</code> snippet fails, only template use of <code>children</code> can
@@ -237,21 +237,22 @@
 							<strong>Consequence:</strong> the tag is dropped. On an overload, move it to the
 							primary signature; a <code>@cssprop</code> belongs in the component's doc comment. To
 							omit a module, use <code>exclude</code> patterns rather than <code>@nodocs</code>.
-							Overloads a member borrows through its type
-							(<Code lang="ts" inline content="m: typeof fn" />) never warn; the lending function's
-							own analysis checks its tags.
+							Overloads from the type of a member or a <code>const</code> never warn. Borrowed ones
+							(<Code lang="ts" inline content="m: typeof fn" />) are checked where the lending
+							function is analyzed; a tag on one written in the type
+							(<Code lang="ts" inline content={'m: {(a: A): B; (c: C): D}'} />) is dropped silently.
 						</td>
 					</tr>
 					<tr>
 						<td><code>implementation_doc_hidden</code></td>
 						<td>
 							<strong>Trigger:</strong> an overloaded function, method, or constructor documents its
-							implementation: a TS implementation's JSDoc, or in JS a block with no
-							<code>@overload</code> tag beside the ones that have one, carrying prose or doc tags
-							(a block of types alone doesn't fire). <strong>Consequence:</strong> the
-							implementation's docs are hidden, as TypeScript's hover hides them, and an
-							implementation <code>@nodocs</code> hides nothing. Move the docs to the first
-							overload. <code>functionName</code> names the function.
+							implementation: a TS implementation's JSDoc, or in JS a last block with no
+							<code>@overload</code> tag, carrying prose or doc tags (a block of types alone doesn't
+							fire). <strong>Consequence:</strong> the implementation's docs are hidden, as
+							TypeScript's hover hides them, and an implementation <code>@nodocs</code> hides
+							nothing. Move the docs to the first overload. <code>functionName</code> names the
+							function.
 						</td>
 					</tr>
 					<tr>
@@ -435,9 +436,9 @@ for (const d of byKind(diagnostics, 'misplaced_tag')) {
 				incomplete data, from <code>type_extraction_failed</code>,
 				<code>signature_analysis_failed</code>, or <code>class_member_failed</code>, and a
 				<code>ModuleJson</code> is <code>partial</code> when it's a <code>transform_failed</code>
-				placeholder. <code>svelte_prop_failed</code> sets no flag; the prop's type falls back to
-				<code>any</code>. Check <code>partial</code> directly instead of matching diagnostics by
-				file and line.
+				placeholder. <code>svelte_prop_failed</code> sets no flag; the prop's type usually falls
+				back to <code>any</code>. Check <code>partial</code> directly instead of matching
+				diagnostics by file and line.
 			</p>
 		</TomeSection>
 

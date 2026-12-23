@@ -28,11 +28,11 @@ export interface CssVarRead {
 	 * `undefined` for a read without one, `''` for `var(--a,)`.
 	 */
 	fallback: string | undefined;
-	/** Offset of the read's `var` within the scanned text. */
+	/** Offset of the read's `var` in the whole text, not from the scan's `start`. */
 	offset: number;
 	/**
-	 * Offsets of the fallback's text, after the comma up to the closing `)`,
-	 * untrimmed; `undefined` for a read without one.
+	 * Offsets, in the whole text, of the fallback: after the comma up to the closing `)`, untrimmed.
+	 * `undefined` for a read without one.
 	 */
 	fallbackRange: [start: number, end: number] | undefined;
 }
@@ -109,8 +109,6 @@ const findClose = (text: string, start: number, end: number): number => {
  * neither is anything in a string, a comment, or a `url()`. The
  * function name matches case-insensitively, as CSS does; a `var(` with no
  * `--` name or no closing `)` reads nothing.
- *
- * @returns the reads, with offsets into the whole `text`, not from `start`
  */
 export const scanCssVarReads = (text: string, start = 0, end = text.length): Array<CssVarRead> => {
 	const reads: Array<CssVarRead> = [];
@@ -459,9 +457,9 @@ const unquoteCssString = (value: string): string => {
 
 /**
  * Collect from a stylesheet, at every depth, the custom properties it declares into `defined`, its
- * `@property` rules into `registered`, its outermost `var()` reads into `reads`, and the reads
- * nested in their fallbacks into `nestedReads`. Of several `@property` rules for one name the last
- * wins, as in CSS.
+ * `@property` rules into `registered`, the outermost `var()` reads of its declarations into `reads`,
+ * and the reads nested in their fallbacks into `nestedReads`. Of several `@property` rules for
+ * one name the last wins, as in CSS.
  *
  * @param registers - whether an `@property` rule among `nodes` counts. It does at the top level and
  *   in the blocks that `PROPERTY_RULE_BLOCKS` and `isGlobalBlock` allow, but not in a style rule,
@@ -522,8 +520,6 @@ const VAR_CALL = /var\(/i;
  * Script content is blanked before the parse, so a syntax error in a script doesn't matter. When
  * the style is in another language, or Svelte's parser throws, nothing is read and `problem` says
  * why.
- *
- * A source without a `<style` is parsed only when it has a `var(` outside its scripts.
  */
 export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 	if (!svelteSource.includes('<style') && !VAR_CALL.test(svelteSource)) return { properties: [] };
@@ -614,7 +610,10 @@ export const analyzeComponentCss = (svelteSource: string): ComponentCss => {
 export interface DocumentedComponentCss {
 	/** The properties read with the documented ones merged in. */
 	properties: Array<ComponentCssPropertyJsonInput>;
-	/** The documented entries the component never reads, at their tags' lines, in tag order. */
+	/**
+	 * The documented entries the component never reads, at their tags' lines, in tag order. Empty when
+	 * nothing was read (`ComponentCss.problem`), since the tags can't be checked then.
+	 */
 	unread: Array<ComponentCssPropertyJsonInput>;
 	/** The documented entries whose tag default disagrees with the style's fallback, in tag order. */
 	mismatched: Array<ComponentCssPropertyJsonInput>;
@@ -630,14 +629,10 @@ const cssValuesEqual = (a: string, b: string): boolean =>
  *
  * Each tag makes one entry, `documented: true`, with its `description`, `syntax`, and `default`.
  * When the component reads the property, the other fields are the read's, and so is the `syntax`
- * when the tag gives none. The tag's default doesn't replace the style's `fallback`. Both are kept,
- * and an entry where they disagree is in `mismatched` too.
+ * when the tag gives none. The tag's default doesn't replace the style's `fallback`. Both are kept.
  *
- * An entry for a property the component never reads is at its tag's line, and is in `unread` too.
- * When nothing was read (`ComponentCss.problem`), `unread` and `mismatched` are empty, since the
- * tags can't be checked.
- *
- * @param tagLineOf - the 1-based line of a tag in the original source, by name
+ * @param tagLineOf - the 1-based line of a tag in the original source, by name, for a property that
+ *   has no read to take the line from
  */
 export const documentCssProperties = (
 	css: ComponentCss,
@@ -719,14 +714,16 @@ const csspropTagText = (text: string, tagEnd: number): string => {
 };
 
 /**
- * The 1-based line, in the original source, of a `@cssprop` tag between the offsets `start` and
- * `end`: the HTML comment it came from, or the whole instance script for a JSDoc. A tag in another
- * JSDoc of that script can be taken for it. Of the tags that name the property `name`, or of the
- * malformed ones when `name` is `undefined`, it is the one at index `occurrence`.
+ * The 1-based line, in `svelteSource`, of a `@cssprop` tag between the offsets `start` and `end`.
+ * Of the tags there that name the property `name`, or of the malformed ones when `name` is
+ * `undefined`, it is the one at index `occurrence`.
  *
- * Tags are matched by text, and only at the start of a line, so that a mention in prose doesn't
- * count. TypeScript reads a tag in the middle of a line too, and that one isn't found. A mention
- * that does start a line, ahead of the tag, can be taken for it, unless it is in a closed fence.
+ * Pass the range of the HTML comment the tag came from. For a JSDoc pass the whole instance script,
+ * where a tag in another JSDoc can be taken for it.
+ *
+ * Only a tag at the start of a line is found, though TypeScript reads one in the middle of a line
+ * too. A line of prose that starts with `@cssprop` is taken for a tag, unless it is in a closed
+ * fence.
  *
  * @returns `undefined` when there is no such tag
  */
