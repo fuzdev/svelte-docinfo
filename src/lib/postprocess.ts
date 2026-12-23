@@ -58,16 +58,26 @@ export interface DuplicateDeclaration {
 
 /**
  * Every declaration by its module and name, for following `aliasOf`. A key is the module path, a
- * newline, and the name, since a newline is in neither.
+ * newline, and the name.
+ *
+ * A Svelte file's own component is apart, since it can share its key with a `<script module>` export,
+ * which can itself be another component's alias.
  */
-const buildDeclarationIndex = (modules: Array<ModuleJson>): Map<string, DeclarationJson> => {
-	const byIdentity: Map<string, DeclarationJson> = new Map();
+interface DeclarationIndex {
+	components: Map<string, DeclarationJson>;
+	others: Map<string, DeclarationJson>;
+}
+
+const buildDeclarationIndex = (modules: Array<ModuleJson>): DeclarationIndex => {
+	const index: DeclarationIndex = { components: new Map(), others: new Map() };
 	for (const mod of modules) {
 		for (const declaration of mod.declarations) {
-			byIdentity.set(`${mod.path}\n${declaration.name}`, declaration);
+			const isOwnComponent = declaration.kind === 'component' && !declaration.aliasOf;
+			const byKey = isOwnComponent ? index.components : index.others;
+			byKey.set(`${mod.path}\n${declaration.name}`, declaration);
 		}
 	}
-	return byIdentity;
+	return index;
 };
 
 /**
@@ -75,22 +85,24 @@ const buildDeclarationIndex = (modules: Array<ModuleJson>): Map<string, Declarat
  * when a module re-exports another's rename.
  *
  * It is the last declaration, compared as an object, so two declarations with the same module and
- * name stay distinct. When the chain leaves `modules` it's the missing one's key, so two aliases of
- * it still compare equal. A cycle, which only malformed input has, also ends in a key.
+ * name stay distinct. When the chain leaves `modules` it's a key for the missing one, so two aliases
+ * of it still compare equal. A cycle, which only malformed input has, also ends in a key.
+ *
+ * A component's alias leads only to a file's own component, and any other alias only to another export,
+ * since the two can share a name in one file and either can be missing.
  */
 const resolveCanonicalIdentity = (
-	byIdentity: Map<string, DeclarationJson>,
-	modulePath: string,
+	index: DeclarationIndex,
 	declaration: DeclarationJson
 ): DeclarationJson | string => {
 	let current = declaration;
-	const visited = new Set([`${modulePath}\n${declaration.name}`]);
+	const visited = new Set([declaration]);
 	while (current.aliasOf) {
 		const nextKey = `${current.aliasOf.module}\n${current.aliasOf.name}`;
-		if (visited.has(nextKey)) return nextKey;
-		visited.add(nextKey);
-		const next = byIdentity.get(nextKey);
-		if (!next) return nextKey;
+		const isComponent = current.kind === 'component';
+		const next = (isComponent ? index.components : index.others).get(nextKey);
+		if (!next || visited.has(next)) return isComponent ? `${nextKey}\ncomponent` : nextKey;
+		visited.add(next);
 		current = next;
 	}
 	return current;
@@ -115,9 +127,7 @@ const resolveCanonicalIdentity = (
 export const findDuplicates = (
 	modules: Array<ModuleJson>
 ): Map<string, Array<DuplicateDeclaration>> => {
-	const byIdentity = buildDeclarationIndex(modules);
-	const resolveCanonical = (modulePath: string, declaration: DeclarationJson) =>
-		resolveCanonicalIdentity(byIdentity, modulePath, declaration);
+	const index = buildDeclarationIndex(modules);
 
 	// Collect declaration names with their canonical identities. The default
 	// slot is module-scoped per the JS spec — every module can have its own
@@ -136,7 +146,7 @@ export const findDuplicates = (
 			allOccurrences.get(declaration.name)!.push({
 				declaration,
 				module: mod.path,
-				canonical: resolveCanonical(mod.path, declaration)
+				canonical: resolveCanonicalIdentity(index, declaration)
 			});
 		}
 	}
@@ -459,8 +469,12 @@ export interface ExportSurface {
 
 interface InternalSurfaceEntry {
 	entry: ExportSurfaceEntry;
-	/** What the name stands for, to tell whether two stars export the same thing. */
-	identity: DeclarationJson | string;
+	/**
+	 * What the name can stand for, to tell whether two stars export the same thing: they do when they
+	 * share one. A `reExports` edge has two, since it doesn't say whether it is of a component or of its
+	 * file's same-named export, unless a component's alias is all that has the name.
+	 */
+	identities: ReadonlyArray<DeclarationJson | string>;
 }
 
 interface InternalSurface {
@@ -488,7 +502,9 @@ interface InternalSurface {
  * A component can share its name here with another export, since it takes its file's name in place
  * of `'default'`. Only one of them gets an entry: over a component, a `<script module>` export of
  * its file, and of two re-exports, the first in `reExports`. So a star can list the name when the
- * module it's from re-exports only the default.
+ * module it's from re-exports only the default. A same-name re-export from a Svelte file
+ * (`ReExportJson`) doesn't say which of the two it is, so between two stars it counts as the same
+ * thing as either.
  *
  * @param modules - parsed modules (see `mergeReExports`)
  * @param path - the module's `ModuleJson.path`
@@ -501,7 +517,7 @@ export const resolveExportSurface = (
 	const byPath = new Map(modules.map((m) => [m.path, m]));
 	if (!byPath.has(path)) return null;
 
-	const byIdentity = buildDeclarationIndex(modules);
+	const index = buildDeclarationIndex(modules);
 	const cache = new Map<string, InternalSurface>();
 	const visiting = new Set<string>();
 	const emptySurface = (): InternalSurface => ({
@@ -548,7 +564,7 @@ export const resolveExportSurface = (
 					declaration,
 					...(matchingEdge?.typeOnly ? { typeOnly: true } : {})
 				},
-				identity: resolveCanonicalIdentity(byIdentity, modulePath, declaration)
+				identities: [resolveCanonicalIdentity(index, declaration)]
 			});
 		}
 
@@ -558,7 +574,10 @@ export const resolveExportSurface = (
 		// sort order wins and the collider is dropped
 		for (const edge of mod.reExports) {
 			if (entries.has(edge.name)) continue;
-			const canonical = byIdentity.get(`${edge.module}\n${edge.name}`);
+			const edgeKey = `${edge.module}\n${edge.name}`;
+			const component = index.components.get(edgeKey);
+			const other = index.others.get(edgeKey);
+			const canonical = other ?? component;
 			entries.set(edge.name, {
 				entry: {
 					name: edge.name,
@@ -567,9 +586,14 @@ export const resolveExportSurface = (
 					...(canonical ? { declaration: canonical } : {}),
 					...(edge.typeOnly ? { typeOnly: true } : {})
 				},
-				identity: canonical
-					? resolveCanonicalIdentity(byIdentity, edge.module, canonical)
-					: `${edge.module}\n${edge.name}`
+				// when only a component's alias has the name, the edge is of it
+				identities:
+					other?.kind === 'component' && !component
+						? [resolveCanonicalIdentity(index, other)]
+						: [
+								other ? resolveCanonicalIdentity(index, other) : edgeKey,
+								component ? resolveCanonicalIdentity(index, component) : `${edgeKey}\ncomponent`
+							]
 			});
 		}
 
@@ -584,7 +608,7 @@ export const resolveExportSurface = (
 					...(external.originalName !== undefined ? { originalName: external.originalName } : {}),
 					...(external.typeOnly ? { typeOnly: true } : {})
 				},
-				identity: `ext\n${external.specifier}\n${external.originalName ?? external.name}`
+				identities: [`ext\n${external.specifier}\n${external.originalName ?? external.name}`]
 			});
 		}
 
@@ -606,7 +630,7 @@ export const resolveExportSurface = (
 			const sub = resolved.surface;
 			for (const star of sub.unresolvedStars) surface.unresolvedStars.add(star);
 			for (const star of sub.externalStars) surface.externalStars.add(star);
-			for (const { entry, identity } of sub.entries.values()) {
+			for (const { entry, identities } of sub.entries.values()) {
 				// `default` never projects — nor do canonical Svelte components,
 				// which represent their file's default export (whether reached
 				// as a declaration or through a re-export edge)
@@ -615,8 +639,18 @@ export const resolveExportSurface = (
 				if (excluded.has(entry.name)) continue;
 				const existing = entries.get(entry.name);
 				if (existing) {
-					// Explicit exports shadow; identical canonicals (diamond) merge
-					if (existing.entry.via !== 'star' || existing.identity === identity) continue;
+					// Explicit exports shadow; identical canonicals (diamond) merge, keeping what they
+					// share, so a third star is held to both
+					if (existing.entry.via !== 'star') continue;
+					const shared = existing.identities.filter((i) => identities.includes(i));
+					if (shared.length > 0) {
+						// an entry that can be of either export gives way to one that is of a known one
+						if (identities.length < existing.identities.length) {
+							existing.entry = { ...entry, via: 'star', starFrom: target };
+						}
+						existing.identities = shared;
+						continue;
+					}
 					// Ambiguous between two stars — excluded per ES semantics
 					entries.delete(entry.name);
 					excluded.add(entry.name);
@@ -624,7 +658,7 @@ export const resolveExportSurface = (
 				}
 				entries.set(entry.name, {
 					entry: { ...entry, via: 'star', starFrom: target },
-					identity
+					identities
 				});
 			}
 		}

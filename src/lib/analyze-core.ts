@@ -124,7 +124,7 @@ const dispatchOnDuplicates = (
 	if (duplicates.size === 0 || mode === 'diagnostic') return;
 	const message = formatDuplicates(duplicates);
 	if (mode === 'throw') throw new Error(message);
-	(log?.warn ?? console.warn)(message);
+	(log ?? console).warn(message);
 };
 
 // Result types

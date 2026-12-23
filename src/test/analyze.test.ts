@@ -262,6 +262,30 @@ export function public_function(): string {
 			});
 		});
 
+		test("onDuplicates: 'warn' calls a logger whose methods need `this`", async () => {
+			const files = {
+				'src/lib/foo.ts': 'export type Duplicate = { value: string };',
+				'src/lib/bar.ts': 'export class Duplicate {}'
+			};
+			class Logger {
+				warnings: Array<string> = [];
+				info(): void {}
+				warn(msg: string): void {
+					this.warnings.push(msg);
+				}
+				error(): void {}
+			}
+
+			await withTestProject(files, async (projectRoot) => {
+				const { sourceFiles, sourceOptions } = setupAnalysis(projectRoot, files);
+
+				const log = new Logger();
+				await analyze({ sourceFiles, sourceOptions, onDuplicates: 'warn', log });
+
+				assert.strictEqual(log.warnings.length, 1);
+			});
+		});
+
 		test('skips duplicate detection without onDuplicates', async () => {
 			const files = {
 				'src/lib/foo.ts': 'export type Duplicate = { value: string };',

@@ -8,7 +8,7 @@
 import { test, assert, describe } from 'vitest';
 
 import { parseModuleJson, type ModuleJson } from '#lib/types.ts';
-import { resolveExportSurface } from '#lib/postprocess.ts';
+import { findDuplicates, resolveExportSurface } from '#lib/postprocess.ts';
 
 /** Parse a partial module through the schema to fill in array defaults. */
 const m = (input: { path: string; [key: string]: unknown }): ModuleJson => parseModuleJson(input);
@@ -230,6 +230,197 @@ describe('resolveExportSurface', () => {
 			);
 		});
 
+		test('aliases of a component and of a same-named `<script module>` export stay distinct', () => {
+			// `export {default as Y}` in b.ts and `export {X as Y}` in c.ts have the same `aliasOf`
+			const modules = [
+				m({
+					path: 'X.svelte',
+					declarations: [
+						{ name: 'X', kind: 'component' },
+						{ name: 'X', kind: 'variable' }
+					]
+				}),
+				m({
+					path: 'b.ts',
+					declarations: [
+						{ name: 'Y', kind: 'component', aliasOf: { module: 'X.svelte', name: 'X' } }
+					]
+				}),
+				m({
+					path: 'c.ts',
+					declarations: [
+						{ name: 'Y', kind: 'variable', aliasOf: { module: 'X.svelte', name: 'X' } }
+					]
+				}),
+				m({ path: 'index.ts', starExports: ['b.ts', 'c.ts'] })
+			];
+
+			const surface = resolveExportSurface(modules, 'index.ts')!;
+			assert.deepStrictEqual(surface.entries, []);
+			assert.isTrue(findDuplicates(modules).has('Y'));
+		});
+
+		test('aliases of a component and of a same-named export stay distinct when either is missing', () => {
+			const aliases = (['component', 'variable'] as const).map((kind) =>
+				m({
+					path: `${kind}.ts`,
+					declarations: [{ name: 'Y', kind, aliasOf: { module: 'X.svelte', name: 'X' } }]
+				})
+			);
+			const index = m({ path: 'index.ts', starExports: ['component.ts', 'variable.ts'] });
+			// one of them `@nodocs`, then the whole file left out of the output
+			for (const present of [['component'], ['variable'], []] as const) {
+				const modules = [...aliases, index];
+				if (present.length) {
+					modules.push(
+						m({ path: 'X.svelte', declarations: present.map((kind) => ({ name: 'X', kind })) })
+					);
+				}
+				assert.deepStrictEqual(resolveExportSurface(modules, 'index.ts')!.entries, []);
+				assert.isTrue(findDuplicates(modules).has('Y'));
+			}
+		});
+
+		test('a default re-export does not hide a component alias of its name', () => {
+			// `export {default} from './X.svelte'` in d.ts, `export {default as X}` in e.ts
+			const modules = [
+				m({
+					path: 'X.svelte',
+					declarations: [
+						{ name: 'X', kind: 'component' },
+						{ name: 'X', kind: 'variable' }
+					]
+				}),
+				m({ path: 'd.ts', reExports: [{ name: 'X', module: 'X.svelte' }] }),
+				m({
+					path: 'e.ts',
+					declarations: [
+						{ name: 'X', kind: 'component', aliasOf: { module: 'X.svelte', name: 'X' } }
+					]
+				}),
+				m({ path: 'de.ts', starExports: ['d.ts', 'e.ts'] }),
+				m({ path: 'ed.ts', starExports: ['e.ts', 'd.ts'] })
+			];
+			for (const path of ['de.ts', 'ed.ts']) {
+				const surface = resolveExportSurface(modules, path)!;
+				// the edge alone could be of the variable
+				assert.deepStrictEqual(
+					surface.entries.map((e) => [e.name, e.declaration?.kind, e.starFrom]),
+					[['X', 'component', 'e.ts']],
+					path
+				);
+			}
+		});
+
+		test('a default re-export does not hide a component alias re-exported by its name', () => {
+			// `export {default} from './X.svelte'` in d.ts, `export {X} from './e.ts'` in f.ts
+			const modules = [
+				m({
+					path: 'X.svelte',
+					declarations: [
+						{ name: 'X', kind: 'component' },
+						{ name: 'X', kind: 'variable' }
+					]
+				}),
+				m({ path: 'd.ts', reExports: [{ name: 'X', module: 'X.svelte' }] }),
+				m({
+					path: 'e.ts',
+					declarations: [
+						{ name: 'X', kind: 'component', aliasOf: { module: 'X.svelte', name: 'X' } }
+					]
+				}),
+				m({ path: 'f.ts', reExports: [{ name: 'X', module: 'e.ts' }] }),
+				m({ path: 'df.ts', starExports: ['d.ts', 'f.ts'] }),
+				m({ path: 'fd.ts', starExports: ['f.ts', 'd.ts'] })
+			];
+			for (const path of ['df.ts', 'fd.ts']) {
+				assert.deepStrictEqual(
+					resolveExportSurface(modules, path)!.entries.map((e) => [
+						e.declaration?.kind,
+						e.starFrom
+					]),
+					[['component', 'f.ts']],
+					path
+				);
+			}
+		});
+
+		test('a same-name re-export merges with an alias of the same missing export', () => {
+			const aliasOf = { module: 'X.svelte', name: 'X' };
+			for (const kind of ['component', 'variable'] as const) {
+				const modules = [
+					m({ path: 'd.ts', reExports: [aliasOf] }),
+					m({ path: 'e.ts', declarations: [{ name: 'X', kind, aliasOf }] }),
+					m({ path: 'index.ts', starExports: ['d.ts', 'e.ts'] })
+				];
+				assert.deepStrictEqual(
+					resolveExportSurface(modules, 'index.ts')!.entries.map((e) => [
+						e.name,
+						e.declaration?.kind
+					]),
+					[['X', kind]]
+				);
+			}
+		});
+
+		test('a same-name re-export merges with an alias of the `<script module>` export', () => {
+			// `export {X} from './X.svelte'`, without and with a comment of its own
+			const aliasOf = { module: 'X.svelte', name: 'X' };
+			const modules = [
+				m({
+					path: 'X.svelte',
+					declarations: [
+						{ name: 'X', kind: 'variable' },
+						{ name: 'X', kind: 'component' }
+					]
+				}),
+				m({ path: 'd.ts', reExports: [aliasOf] }),
+				m({ path: 'e.ts', declarations: [{ name: 'X', kind: 'variable', aliasOf }] }),
+				m({ path: 'index.ts', starExports: ['d.ts', 'e.ts'] })
+			];
+			assert.deepStrictEqual(
+				resolveExportSurface(modules, 'index.ts')!.entries.map((e) => [
+					e.name,
+					e.declaration?.kind
+				]),
+				[['X', 'variable']]
+			);
+			assert.strictEqual(
+				resolveExportSurface(modules, 'd.ts')!.entries[0]!.declaration?.kind,
+				'variable'
+			);
+		});
+
+		test('a default re-export between two different exports does not hide that they differ', () => {
+			// the edge in d.ts can be of either, and e.ts and f.ts are one of each
+			const aliasOf = { module: 'X.svelte', name: 'X' };
+			const modules = [
+				m({
+					path: 'X.svelte',
+					declarations: [
+						{ name: 'X', kind: 'component' },
+						{ name: 'X', kind: 'variable' }
+					]
+				}),
+				m({ path: 'd.ts', reExports: [aliasOf] }),
+				m({ path: 'e.ts', declarations: [{ name: 'X', kind: 'component', aliasOf }] }),
+				m({ path: 'f.ts', declarations: [{ name: 'X', kind: 'variable', aliasOf }] })
+			];
+			for (const starExports of [
+				['d.ts', 'e.ts', 'f.ts'],
+				['d.ts', 'f.ts', 'e.ts'],
+				['e.ts', 'd.ts', 'f.ts'],
+				['e.ts', 'f.ts', 'd.ts']
+			]) {
+				const index = m({ path: 'index.ts', starExports });
+				assert.deepStrictEqual(
+					resolveExportSurface([...modules, index], 'index.ts')!.entries,
+					[],
+					starExports.join()
+				);
+			}
+		});
+
 		test('default and canonical Svelte components do not project; component aliases do', () => {
 			const modules = [
 				m({
@@ -346,6 +537,36 @@ describe('resolveExportSurface', () => {
 				['own']
 			);
 			assert.deepStrictEqual(surface.unresolvedStarExports, ['missing.ts']);
+		});
+
+		test('aliases of a component and of another that its file re-exports by its name stay distinct', () => {
+			// W.svelte has `export {default as W} from './P.svelte'` in its `<script module>`
+			const modules = [
+				m({ path: 'P.svelte', declarations: [{ name: 'P', kind: 'component' }] }),
+				m({
+					path: 'W.svelte',
+					declarations: [
+						{ name: 'W', kind: 'component' },
+						{ name: 'W', kind: 'component', aliasOf: { module: 'P.svelte', name: 'P' } }
+					]
+				}),
+				m({
+					path: 'b.ts',
+					declarations: [
+						{ name: 'Y', kind: 'component', aliasOf: { module: 'W.svelte', name: 'W' } }
+					]
+				}),
+				m({
+					path: 'c.ts',
+					declarations: [
+						{ name: 'Y', kind: 'component', aliasOf: { module: 'P.svelte', name: 'P' } }
+					]
+				}),
+				m({ path: 'index.ts', starExports: ['b.ts', 'c.ts'] })
+			];
+
+			assert.deepStrictEqual(resolveExportSurface(modules, 'index.ts')!.entries, []);
+			assert.isTrue(findDuplicates(modules).has('Y'));
 		});
 
 		test('unresolved star targets aggregate transitively', () => {

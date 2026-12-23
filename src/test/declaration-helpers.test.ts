@@ -288,6 +288,38 @@ describe('generateImport', () => {
 			'Button.svelte',
 			'@my/ui',
 			"import Button from '@my/ui/Button.svelte';"
+		],
+		[
+			'component whose file name is an identifier keeps it',
+			'my_button',
+			'component',
+			'my_button.svelte',
+			'@my/ui',
+			"import my_button from '@my/ui/my_button.svelte';"
+		],
+		[
+			'component whose file name is no identifier',
+			'my-button',
+			'component',
+			'forms/my-button.svelte',
+			'@my/ui',
+			"import MyButton from '@my/ui/forms/my-button.svelte';"
+		],
+		[
+			'component whose file name is a reserved word',
+			'switch',
+			'component',
+			'switch.svelte',
+			'@my/ui',
+			"import Switch from '@my/ui/switch.svelte';"
+		],
+		[
+			'component whose file name starts with a digit',
+			'404',
+			'component',
+			'404.svelte',
+			'@my/ui',
+			"import _404 from '@my/ui/404.svelte';"
 		]
 	];
 
@@ -354,6 +386,20 @@ describe('generateImport', () => {
 			'utils/helpers.ts',
 			'@pkg/lib',
 			"import UtilsHelpers from '@pkg/lib/utils/helpers.js';"
+		],
+		[
+			'default from a .svelte.ts file',
+			'class',
+			'foo.svelte.ts',
+			'@my/lib',
+			"import FooSvelte from '@my/lib/foo.svelte.js';"
+		],
+		[
+			'default from a path with a leading digit and brackets',
+			'function',
+			'2d/[slug].ts',
+			'@my/lib',
+			"import _2dSlug from '@my/lib/2d/[slug].js';"
 		]
 	];
 
@@ -442,6 +488,14 @@ describe('generateImport', () => {
 		test.each(VALUE_IMPORT_CASES)('%s', (_label, name, kind, modulePath, lib, expected) => {
 			assert.strictEqual(generateImport(d({ name, kind }), modulePath, lib), expected);
 		});
+	});
+
+	test('a namespace re-export is a named import', () => {
+		// `import * as ns` would bind the re-exporting module, with the namespace at `ns.ns`
+		assert.strictEqual(
+			generateImport(d({ name: 'ns', kind: 'namespace', module: 'x.ts' }), 'index.ts', '@my/lib'),
+			"import {ns} from '@my/lib/index.js';"
+		);
 	});
 
 	describe('merged value+type declarations', () => {
@@ -1182,6 +1236,38 @@ describe('typeJsonToTokens', () => {
 		assert.strictEqual(typeJsonToText(node), '((x: string) => void) | null');
 	});
 
+	test('a function that prints as a name or in braces takes no parentheses', () => {
+		const orNull = (text: string): TypeJson => ({
+			kind: 'union',
+			members: [
+				{ kind: 'function', text },
+				{ kind: 'intrinsic', text: 'null' }
+			]
+		});
+		assert.strictEqual(typeJsonToText(orNull('Handler')), 'Handler | null');
+		assert.strictEqual(typeJsonToText(orNull('{ (): void; a: 1; }')), '{ (): void; a: 1; } | null');
+		assert.strictEqual(typeJsonToText(orNull('<T>(a: T) => T')), '(<T>(a: T) => T) | null');
+	});
+
+	test('a constructor type parenthesizes in composition', () => {
+		// `new () => A | null` constructs `A | null`
+		for (const kind of ['object', 'function'] as const) {
+			for (const text of ['new () => A', 'new <T>(a: T) => A', 'abstract new () => A']) {
+				const node: TypeJson = { kind, text };
+				const other: TypeJson = { kind: 'object', text: '{ a: 1; }' };
+				assert.strictEqual(
+					typeJsonToText({ kind: 'union', members: [node, other] }),
+					`(${text}) | { a: 1; }`
+				);
+				assert.strictEqual(
+					typeJsonToText({ kind: 'intersection', members: [node, other] }),
+					`(${text}) & { a: 1; }`
+				);
+				assert.strictEqual(typeJsonToText({ kind: 'array', element: node }), `(${text})[]`);
+			}
+		}
+	});
+
 	test('arrays wrap union elements in parens and honor readonly', () => {
 		const union: TypeJson = {
 			kind: 'union',
@@ -1247,6 +1333,38 @@ describe('typeJsonToTokens', () => {
 				]
 			}),
 			'(T extends string ? A : B) | null'
+		);
+		// source text keeps its line breaks
+		assert.strictEqual(
+			typeJsonToText({ kind: 'array', element: { kind: 'other', text: 'keyof\nT' } }),
+			'(keyof\nT)[]'
+		);
+		assert.strictEqual(
+			typeJsonToText({ kind: 'array', element: { kind: 'other', text: 'T\nextends{a:1}?A:B' } }),
+			'(T\nextends{a:1}?A:B)[]'
+		);
+		// a union with a name that doesn't resolve is its source text
+		for (const text of ['Missing|A', 'Missing&A']) {
+			assert.strictEqual(
+				typeJsonToText({ kind: 'array', element: { kind: 'other', text } }),
+				`(${text})[]`
+			);
+		}
+		// written parentheses aren't doubled, and ones around a part aren't enough
+		for (const [text, expected] of [
+			['(Missing|A)', '(Missing|A)[]'],
+			['(Missing | A)', '(Missing | A)[]'],
+			['(A)|(Missing)', '((A)|(Missing))[]']
+		] as const) {
+			assert.strictEqual(
+				typeJsonToText({ kind: 'array', element: { kind: 'other', text } }),
+				expected
+			);
+		}
+		// and needs no space before a brace
+		assert.strictEqual(
+			typeJsonToText({ kind: 'array', element: { kind: 'other', text: 'keyof{a:1}' } }),
+			'(keyof{a:1})[]'
 		);
 		// a bare type parameter stays unwrapped
 		assert.strictEqual(
@@ -1353,6 +1471,22 @@ describe('typeJsonToTokens', () => {
 				]
 			}),
 			'[(string | number)?]'
+		);
+		assert.strictEqual(
+			typeJsonToText({
+				kind: 'tuple',
+				elements: [
+					{
+						type: {
+							kind: 'array',
+							element: { kind: 'intrinsic', text: 'string' },
+							readonly: true
+						},
+						optional: true
+					}
+				]
+			}),
+			'[(readonly string[])?]'
 		);
 	});
 

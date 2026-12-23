@@ -78,13 +78,11 @@ export const getDisplayName = (declaration: DeclarationJson | MemberJson): strin
  * The specifier always names the module's file, `index.ts` included, and the package's `exports`
  * aren't checked.
  *
- * A component is a default import under its own name. That is wrong for one a `.ts` module
+ * A component is a default import under its own name, or that name in PascalCase when an import can't
+ * bind it (`MyButton` for `my-button.svelte`). The default import is wrong for one a `.ts` module
  * re-exports by name (`export {default as Button} from './Button.svelte'`), which needs
  * `import {Button}`. Any other default export, a type included, is a default import named after the
  * module path in PascalCase.
- *
- * A `namespace` declaration (`export * as ns from './x'`) gets `import * as ns` from the module
- * that re-exports it. That binds the whole module, so the namespace itself is at `ns.ns`.
  *
  * @param modulePath - the declaration's `ModuleJson.path`
  * @param libraryName - the package name, which starts the import specifier
@@ -112,17 +110,15 @@ export const generateImport = (
 
 	// Default-slot entries — derive the import binding from the module path.
 	if (declaration.name === 'default') {
-		return `import ${pascalCaseFromModulePath(modulePath)} from '${specifier}';`;
+		return `import ${toPascalCase(stripModuleExtension(modulePath))} from '${specifier}';`;
 	}
 
 	// Components are default exports in Svelte
 	if (declaration.kind === 'component') {
-		return `import ${declaration.name} from '${specifier}';`;
-	}
-
-	// Namespace re-export (`export * as ns from './x'`), imported from its re-exporter
-	if (declaration.kind === 'namespace') {
-		return `import * as ${declaration.name} from '${specifier}';`;
+		const binding = canBeBinding(declaration.name)
+			? declaration.name
+			: toPascalCase(declaration.name);
+		return `import ${binding} from '${specifier}';`;
 	}
 
 	// A merged value+type symbol is importable as a runtime value — `import
@@ -155,13 +151,34 @@ export interface GenerateImportOptions {
 const toDistModulePath = (modulePath: string): string =>
 	modulePath.replace(/\.(?:tsx?|jsx)$/, '.js').replace(/\.mts$/, '.mjs');
 
-const pascalCaseFromModulePath = (modulePath: string): string => {
-	const moduleName = modulePath.replace(/\.(?:[mc]?[jt]sx?|svelte)$/, '');
-	return moduleName
-		.split(/[-_/]/)
+const stripModuleExtension = (modulePath: string): string =>
+	modulePath.replace(/\.(?:[mc]?[jt]sx?|svelte)$/, '');
+
+/**
+ * An identifier in PascalCase from any text, split at `_` and at every character that an identifier
+ * can't have, with a `_` before what can't start one, such as a digit.
+ */
+const toPascalCase = (text: string): string => {
+	const name = text
+		.split(/[^\p{ID_Continue}$]|_/u)
 		.map((part) => part.charAt(0).toUpperCase() + part.slice(1))
 		.join('');
+	return /^[\p{ID_Start}$]/u.test(name) ? name : `_${name}`;
 };
+
+/** The words that a module, which is always strict, can't bind. */
+const RESERVED_WORDS: ReadonlySet<string> = new Set(
+	(
+		'arguments await break case catch class const continue debugger default delete do else enum ' +
+		'eval export extends false finally for function if implements import in instanceof interface ' +
+		'let new null package private protected public return static super switch this throw true try ' +
+		'typeof var void while with yield'
+	).split(' ')
+);
+
+/** Whether an import can bind `name`. */
+const canBeBinding = (name: string): boolean =>
+	/^[\p{ID_Start}$_][\p{ID_Continue}$]*$/u.test(name) && !RESERVED_WORDS.has(name);
 
 // TypeJson Tokenization
 
@@ -178,24 +195,33 @@ export type TypeJsonToken =
 	| { kind: 'name'; name: string; module?: string }
 	| { kind: 'code'; text: string };
 
-/**
- * Whether a node needs parentheses inside a union, an intersection, or an array, or before an
- * optional tuple element's `?`. An aliased union or intersection prints as its name, so it needs
- * none.
- *
- * An `other` node gets them when its text has a space, since it can be a type that binds loosely:
- * `(keyof T)[]` isn't `keyof T[]`. Where they aren't needed they change nothing.
- */
-const needsParens = (node: TypeJson): boolean =>
-	node.kind === 'function' ||
-	((node.kind === 'union' || node.kind === 'intersection') && node.alias === undefined) ||
-	(node.kind === 'other' && node.text.includes(' '));
+/** The start of a text that is a bare signature: `() => T`, `<T>() => T`, `abstract new () => T`. */
+const SIGNATURE_START_MATCHER = /^(?:(?:abstract )?new )?[(<]/;
 
 /**
- * `needsParens` for an array's element. A `readonly` array or tuple needs parentheses there too,
- * since `readonly string[][]` is a readonly array of `string[]`.
+ * Whether a node needs parentheses inside a union or an intersection. An aliased union or
+ * intersection prints as its name, so it needs none.
+ *
+ * A `function` or `object` node needs them when its text is a bare signature, a constructor's
+ * included, and not when it is a name (`Handler`) or in braces (`{ (): void; }`).
+ *
+ * An `other` node gets them when its text has whitespace, a `|`, or an `&`, or starts with `keyof`
+ * (`keyof{a: 1}`), since it can be a type that binds loosely: `(keyof T)[]` isn't `keyof T[]`. A
+ * text that is one pair of parentheses with none inside gets no second pair. Where they aren't
+ * needed they change nothing.
  */
-const needsParensInArray = (node: TypeJson): boolean =>
+const needsParens = (node: TypeJson): boolean =>
+	((node.kind === 'function' || node.kind === 'object') &&
+		SIGNATURE_START_MATCHER.test(node.text)) ||
+	((node.kind === 'union' || node.kind === 'intersection') && node.alias === undefined) ||
+	(node.kind === 'other' && /[\s|&]|^keyof\b/.test(node.text) && !/^\([^()]*\)$/.test(node.text));
+
+/**
+ * `needsParens` before a postfix: an array's `[]`, or an optional tuple element's `?`. A `readonly`
+ * array or tuple needs parentheses there too, since `readonly string[][]` is a readonly array of
+ * `string[]`, and `[readonly string[]?]` is an error.
+ */
+const needsParensBeforePostfix = (node: TypeJson): boolean =>
 	needsParens(node) || ((node.kind === 'array' || node.kind === 'tuple') && node.readonly === true);
 
 const pushText = (tokens: Array<TypeJsonToken>, text: string): void => {
@@ -235,14 +261,14 @@ const pushSeparated = <T>(
 
 /**
  * Print a tuple element: `...T`, `T?`, or its label and type. A rest element's type is already the
- * array it collects. An unnamed optional one takes parentheses where `needsParens` says, since
- * `[() => void?]` and `[string | number?]` are errors.
+ * array it collects. An unnamed optional one takes parentheses where `needsParensBeforePostfix`
+ * says, since `[() => void?]` and `[string | number?]` are errors.
  */
 const pushTupleElement = (tokens: Array<TypeJsonToken>, element: TupleElementJson): void => {
 	if (element.rest) pushText(tokens, '...');
 	if (element.name === undefined) {
 		if (element.optional) {
-			pushParenthesized(tokens, element.type);
+			pushParenthesized(tokens, element.type, needsParensBeforePostfix);
 			pushText(tokens, '?');
 		} else {
 			pushNode(tokens, element.type);
@@ -283,7 +309,7 @@ const pushNode = (tokens: Array<TypeJsonToken>, node: TypeJson): void => {
 		}
 		case 'array': {
 			if (node.readonly) pushText(tokens, 'readonly ');
-			pushParenthesized(tokens, node.element, needsParensInArray);
+			pushParenthesized(tokens, node.element, needsParensBeforePostfix);
 			pushText(tokens, '[]');
 			break;
 		}
