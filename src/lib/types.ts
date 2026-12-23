@@ -109,18 +109,19 @@ const SourceLine = s.pipe(s.number, s.safe_integer, s.min_value(1));
  * **Written types**: where the source annotates a type, the tree follows the annotation, and the
  * flat string is what the checker computes from it. So `x: Uuid` is a reference to `Uuid` where the
  * flat string prints what `Uuid` stands for, and `x: A['a']` is `other` with the text `A['a']`
- * where the flat string prints that property's type, unless that is a single name such as `string`,
- * when there is no tree. Elsewhere the tree is the checker's reading.
+ * where the flat string prints `string[]`. `followWrittenAnnotation` has the exceptions, such as a
+ * computed type that the checker has a name for. Elsewhere the tree is the checker's reading.
  *
  * **Alias names**: a union or intersection written through an alias has its members and an `alias`.
- * An annotation that gives the alias type arguments (`U<string>`) is a `reference` instead. An
- * aliased object type is a `reference` to the alias. An aliased function type is a `function` with
- * the alias as its `text`, or a `reference` as a written type argument or property type, or
- * wherever an annotation gives it type arguments (`HandlerG<string>`). TypeScript forgets some
- * aliases, such as one over a conditional or indexed access type
- * (`type Foo = z.infer<typeof Foo>`). The tree gets such a name back from the annotation, or where
- * there is none from the analyzed modules' exported aliases. It is then a `reference` to that name,
- * without the members. A name imported under another is given as exported.
+ * An aliased object type is a `reference` to the alias. An aliased function type is a `function`
+ * with the alias as its `text`. Where an annotation writes the alias, any of these can be a
+ * `reference` instead, as for `x: U<string>` or the `Handler` of `x: Map<string, Handler>`
+ * (`resolveWrittenTypeInfo`).
+ *
+ * TypeScript forgets some aliases, such as one over a conditional or indexed access type
+ * (`type Foo = z.infer<typeof Foo>`). The tree can still have such a name, from an annotation or
+ * from the analyzed modules' exported aliases (`buildAliasRegistry`). It is then a `reference` to
+ * that name, without the members. A name imported under another is given as exported.
  *
  * **Member order**: a union's members are in the order written, in the alias's definition or else
  * the annotation, with `null` and `undefined` last. Where the union isn't written out (an inferred
@@ -370,9 +371,10 @@ export interface ParameterJsonInput extends s.SchemaObjectInput<typeof Parameter
 
 const ThrowsJsonEntries = {
 	/**
-	 * The thrown type: the text in the tag's braces, else its first word when that is capitalized
-	 * or backticked and followed by a space and more text (`@throws TypeError if …`). Absent
-	 * otherwise, with all of the tag's text in `description`.
+	 * The thrown type: the text in the tag's braces, else its first word when `parseComment` takes
+	 * that for a type's name, as in `@throws TypeError if …`. Absent otherwise, with all of the
+	 * tag's text in `description`. An ordinary word can pass for a type's name:
+	 * `@throws When it breaks` gives `When`.
 	 */
 	type: s.optional(s.string),
 	/**
@@ -492,18 +494,16 @@ const ComponentPropJsonEntries = {
 	type: s.string,
 	/** Structured type; absent when `type` is the whole story (see `TypeJson`). */
 	typeInfo: s.optional(TypeJson),
-	/**
-	 * Whether the prop can be left out, by the props type, or by having an initializer in a legacy
-	 * component whose props have no type. A required prop can still have a `defaultValue`.
-	 */
+	/** Whether the prop can be left out. A required prop can still have a `defaultValue`. */
 	optional: s.with_default(s.boolean, false),
 	/**
-	 * The prop's doc comment, from the props type, or from the `export let` of a legacy component.
+	 * The prop's doc comment, from the props type, or from the `export let` of a legacy component
+	 * that has no props type.
 	 */
 	description: s.optional(s.string),
 	/**
 	 * The default's source text, quotes included (`"'primary'"`) and unwrapped from `$bindable()`,
-	 * else the `@default` tag's text. A default of `undefined` is left out.
+	 * else the `@default` tag's text. An initializer that is just `undefined` counts as none.
 	 */
 	defaultValue: s.optional(s.string),
 	/**
@@ -692,8 +692,8 @@ const declarationSharedFields = {
 	docComment: s.optional(s.string),
 	/**
 	 * The type as the checker prints it, which elides a long one (`... 50 more ...`). An interface
-	 * or enum prints as its own name, and so do most type aliases. Absent on a class, a component,
-	 * and a namespace.
+	 * or TypeScript enum prints as its own name, and so do most type aliases. Absent on a class, a
+	 * component, and a namespace.
 	 */
 	typeSignature: s.optional(s.string),
 	/**
@@ -874,7 +874,8 @@ const declarationTopLevelFields = {
 	 * The modules that re-export this declaration under the same name, as sorted
 	 * `ModuleJson.path`s. A renamed re-export isn't listed, nor is
 	 * `export {default as X} from './X.svelte'`: each is a declaration of its own, with `aliasOf`.
-	 * `ModuleJson.reExports` has the same edges from the re-exporting side.
+	 * An `export *` that is in `ModuleJson.starExports` isn't listed either. `ModuleJson.reExports`
+	 * has the same edges from the re-exporting side.
 	 */
 	alsoExportedFrom: s.with_default_fn(s.array(s.string), () => []),
 	/**
@@ -918,7 +919,10 @@ export interface FunctionDeclarationJsonSchema extends s.Schema<
 	'object',
 	typeof FunctionDeclarationJsonEntries
 > {}
-/** A function, or a variable whose initializer is a function literal. */
+/**
+ * A function, or a variable set to a bare function literal. A wrapped one (`memo(() => 1)`, or one
+ * under a cast) is a `variable`, and so is `export default () => 1`.
+ */
 export const FunctionDeclarationJson: FunctionDeclarationJsonSchema = s.object(
 	FunctionDeclarationJsonEntries
 );
@@ -942,8 +946,9 @@ const ClassDeclarationJsonEntries = {
 	/**
 	 * A tree for each `extends` entry, at the same index. Unlike other trees it is there even when
 	 * it says no more than the text. It follows the type as written, with an import rename given as
-	 * the exported name. A base that isn't a class or interface by name (`extends mixin(B)`) is an
-	 * `other` node over its text.
+	 * the exported name. A base that names no type, such as `mixin(B)`, or in TypeScript a
+	 * generic one without the type arguments it needs, such as `Map`, is an `other` node over its
+	 * text.
 	 */
 	extendsInfo: s.with_default_fn(s.array(TypeJson), () => []),
 	/**
@@ -993,7 +998,8 @@ const InterfaceDeclarationJsonEntries = {
 	/**
 	 * The package types that `extends` reaches, directly, through the project's own interfaces, or
 	 * inside a computed entry (`Omit<Bag, 'a'>`), whose members aren't in `members`. Entries are
-	 * written as in `TypeDeclarationJson.externalTypes`.
+	 * written as in `TypeDeclarationJson.externalTypes`, and some are missed here too where one
+	 * type gives both project and package members.
 	 */
 	externalTypes: s.with_default_fn(s.array(s.string), () => []),
 	/**
@@ -1043,9 +1049,11 @@ const TypeDeclarationJsonEntries = {
 	 * Each is listed once, in source order.
 	 *
 	 * They are found in an intersection, inside a utility type
-	 * (`Omit<HTMLButtonAttributes, 'type'>`), and through the project types the alias names. A
-	 * utility type over a mix of project and package types
-	 * (`Omit<HTMLButtonAttributes & {a: 1}, 'type'>`) isn't listed.
+	 * (`Omit<HTMLButtonAttributes, 'type'>`), and through the project types the alias names.
+	 * Some are missed where one type gives both project and package members, such as the
+	 * `HTMLButtonAttributes` in `Omit<HTMLButtonAttributes & {a: 1}, 'type'>`, in
+	 * `Omit<Props, 'type'>` where `Props` adds members to it, or in
+	 * `WithRef<HTMLButtonAttributes>` where `WithRef<T>` is `T & {ref: 1}`.
 	 *
 	 * An alias of a union lists none, and neither do some aliases that are just a package type
 	 * (`type A = HTMLButtonAttributes`): `typeSignature` or `typeInfo` names the types.
@@ -1163,9 +1171,9 @@ const ComponentDeclarationJsonEntries = {
 	 * listed when some of its properties are in `props` because the `$props()` destructuring or an
 	 * `export let` names them.
 	 *
-	 * Entries are written as in `TypeDeclarationJson.externalTypes`, and a utility type over a mix
-	 * of project and package types is missing here too. The component's own type parameters stay in
-	 * them (`HTMLAttributes<T>`).
+	 * Entries are written as in `TypeDeclarationJson.externalTypes`, and some are missed here too
+	 * where one type gives both project and package members. The component's own type parameters
+	 * stay in the entries (`HTMLAttributes<T>`).
 	 */
 	externalTypes: s.with_default_fn(s.array(s.string), () => []),
 	/**
@@ -1362,9 +1370,8 @@ export interface ReExportJsonSchema extends s.Schema<
  * `aliasOf` instead of an entry here. A `@nodocs` on the export statement removes the entry.
  *
  * A Svelte component re-exported as a default (`export {default} from './X.svelte'`) is named after
- * its file, `'X'`. `export {default as X} from './X.svelte'` gives a declaration with `aliasOf`
- * instead. Two entries of a module can therefore share a `name`, but not both `name` and
- * `module`.
+ * its file, `'X'`. Two entries of a module can therefore share a `name`, but not both `name` and
+ * `module`. `export {default as X} from './X.svelte'` gives a declaration with `aliasOf` instead.
  *
  * @see `resolveExportSurface` for everything a module exports, its own declarations and its stars
  *   included
@@ -1424,8 +1431,9 @@ const ModuleJsonEntries = {
 	 */
 	path: s.string,
 	/**
-	 * The module's own exports and its renamed or documented re-exports, without the `@nodocs`
-	 * ones. The rest are in the re-export fields below.
+	 * The module's own exports, without the `@nodocs` ones. Some re-exports are here too, such as a
+	 * renamed one of a project declaration (`aliasOf`) and an `export * as ns` of a project module.
+	 * The re-export fields below say what they hold.
 	 */
 	declarations: s.with_default_fn(s.array(DeclarationJson), () => []),
 	/**
@@ -1441,8 +1449,9 @@ const ModuleJsonEntries = {
 	...moduleDocFields,
 	/**
 	 * The project's modules this one imports or re-exports from, type-only and dynamic imports
-	 * included, as sorted `ModuleJson.path`s. Packages, modules the output leaves
-	 * out, and `.css` files aren't listed.
+	 * included, as sorted `ModuleJson.path`s. Packages and modules the output leaves out aren't
+	 * listed. With the default resolver some others are missing too, such as `.css` imports and
+	 * components imported through an alias (`$lib/Foo.svelte`).
 	 */
 	dependencies: s.with_default_fn(s.array(s.string), () => []),
 	/** The modules that have this one in their `dependencies`, as sorted `ModuleJson.path`s. */

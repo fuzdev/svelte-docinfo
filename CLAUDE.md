@@ -634,7 +634,8 @@ shared doc fields (`docFields` in `types.ts`); `ParameterJson` carries none of `
   `<script module>` lines are remapped to the original source.
 - **Default slot** — `export default …`, `export {x as default}`, and
   `export {default} from './x'` carry `name === 'default'`. Renames out of the slot carry
-  the new name plus `aliasOf: {module, name: 'default'}`. Svelte components use their
+  the new name plus `aliasOf`, whose `name` is `'default'`, or the local name where a separate
+  statement exports it (`export default a`, `export {a as default}`). Svelte components use their
   filename-derived name.
 - **Wire format** — arrays default to `[]`, flags to `false`. `compactReplacer` strips
   empties and `false` (except under `value`, so a literal `false` node survives); the

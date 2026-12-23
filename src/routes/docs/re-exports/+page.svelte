@@ -82,8 +82,10 @@
 			their filename's name. A rename out of the default slot
 			(<Code lang="ts" inline content={`export {default as A} from './x'`} />) carries
 			<Code lang="ts" inline content={'name: "A"'} /> and
-			<Code lang="ts" inline content={'aliasOf: {module, name: "default"}'} />, or the component's
-			name for a Svelte component.
+			<Code lang="ts" inline content={'aliasOf: {module, name: "default"}'} />. The
+			<code>aliasOf</code> name is the local one where a separate statement exports the original
+			(<Code lang="ts" inline content="export default a" />), and the component's name for a Svelte
+			component.
 		</p>
 	</TomeSection>
 
