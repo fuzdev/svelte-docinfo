@@ -68,8 +68,9 @@
 			original's, and <code>@nodocs</code> on one drops it entirely.
 		</p>
 		<p>
-			A Svelte component svelte2tsx failed to transform re-exports as a <code>partial</code>
-			component.
+			When svelte2tsx fails to transform <code>Button.svelte</code>,
+			<Code lang="ts" inline content={`export {default as Button} from './Button.svelte'`} /> gives
+			a <code>partial</code> component.
 		</p>
 	</TomeSection>
 

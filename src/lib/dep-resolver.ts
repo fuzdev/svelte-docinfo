@@ -78,10 +78,10 @@ export const normalizeResolveImport = (
  * The import specifiers in a file's text, in source order, without type checking. A specifier
  * imported twice is listed twice.
  *
- * Collected are `import` and `export … from` statements, type-only ones included,
- * `import x = require('…')`, `declare module '…'` in a file that is a module, and, at any depth,
- * `import('…')` as a call or a type. Left out are `require('…')` calls, `import()` of anything but
- * a fixed string, and imports written in JSDoc.
+ * Collected at the top level are `import` and `export … from` statements, type-only ones included,
+ * `import x = require('…')`, and `declare module '…'` in a file that is a module. Collected at any
+ * depth is `import('…')`, as a call or a type. Left out are `require('…')` calls, `import()` of
+ * anything but a fixed string, and imports written in JSDoc.
  *
  * @param content - TypeScript or JS. For a component, pass the code that svelte2tsx generated
  *   (`SvelteVirtualFile.content`), not the `.svelte` source
@@ -145,11 +145,8 @@ export const isNodeBuiltin = (specifier: string): boolean => isBuiltin(specifier
 
 /**
  * `ts.resolveModuleName`, extended to files of types that TypeScript doesn't read, such as
- * `$lib/Foo.svelte` or `./foo.css`. They're found wherever TypeScript would look for the specifier:
- * through `paths`, package.json `imports`, or as an absolute path.
- *
- * For `./Foo.svelte` TypeScript looks for a declaration file, `Foo.d.svelte.ts`, before it tries to
- * add an extension. The lookup is answered for the file itself, so `Foo.svelte` also wins over a
+ * `$lib/Foo.svelte` or `./foo.css`. They're found wherever TypeScript would look for the specifier,
+ * `paths` and package.json `imports` included. `./Foo.svelte` resolves to `Foo.svelte` even with a
  * `Foo.svelte.ts` beside it.
  *
  * @param fileExists - whether a file that a specifier names in full is there, and wins over a
@@ -177,6 +174,8 @@ export const resolveModuleOrFile = (
 		compilerOptions,
 		{
 			...host,
+			// TypeScript asks for `Foo.d.svelte.ts` before it adds an extension, so answer that for
+			// `Foo.svelte`
 			fileExists: (path) => declaredFile(path) !== undefined || host.fileExists(path)
 		},
 		cache

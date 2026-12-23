@@ -67,8 +67,7 @@ export interface SetFileOptions {
 	 *
 	 * Each call sets the role again, so pass `true` when updating a file that should stay context.
 	 * That includes the files the session read by itself (see
-	 * `AnalysisSessionOptions.contextClosure`). A call that only changes a file's role reports it
-	 * as changed, if it passes `isSource`.
+	 * `AnalysisSessionOptions.contextClosure`).
 	 * @default false
 	 */
 	context?: boolean;
@@ -97,10 +96,7 @@ export interface SetFilesResult {
 	 * one before modifying it.
 	 */
 	diagnostics: Array<Diagnostic>;
-	/**
-	 * The result for each file, by its id with forward slashes. A file without problems is here
-	 * too, with an empty `diagnostics`.
-	 */
+	/** The result for each file, by its id with forward slashes. */
 	perFile: ReadonlyMap<string, SetFileResult>;
 }
 
@@ -131,8 +127,7 @@ export interface QueryOptions {
  *
  * **Unresolved imports.** An import whose file isn't there yet gives no dependency. When a later
  * call adds files, the session resolves it again, so files can be set in any order. It does this
- * only if that call's resolver has the same `identity`. It doesn't for a file set with
- * `dependencies`.
+ * only if that call's resolver has the same `identity`.
  *
  * **Input order.** In a new session, `query` gives the same output whatever order the files were
  * set in, with these known limits:
@@ -157,7 +152,7 @@ export interface AnalysisSession {
 	 *
 	 * A problem in a file doesn't throw. It is reported in `diagnostics`.
 	 *
-	 * @throws Error when a component is among the files and Svelte is older than 5
+	 * @throws Error when a component is loaded and Svelte is older than 5
 	 */
 	setFiles(files: ReadonlyArray<SourceFileInfo>, opts?: SetFileOptions): Promise<SetFilesResult>;
 	/**
@@ -190,8 +185,8 @@ export interface AnalysisSession {
 	allIngestDiagnostics(): Array<Diagnostic>;
 	/**
 	 * The program over the current files, for work of your own with the checker. It's the same
-	 * object as before when no file changed since. After a change it's a new one, and those fetched
-	 * earlier are out of date.
+	 * object as before when no file changed since. After a change, get it again: one fetched earlier
+	 * can be out of date.
 	 *
 	 * Call `query` first: checker work can change the order in which it prints some unions (see
 	 * `AnalysisSession`, Input order).
@@ -224,17 +219,16 @@ export interface AnalysisSessionOptions extends Omit<
 	 * types and emit no module (see `SetFileOptions.context`).
 	 *
 	 * It matters most for components. The checker sees a component only once the session holds it,
-	 * and until then types taken from it are `any`. A missing TypeScript or JS file is read from
+	 * and until then its types can be lost. A missing TypeScript or JS file is read from
 	 * disk either way, but one that the session doesn't hold is read once, and later edits don't
 	 * count.
 	 *
-	 * The caller still has to report edits to these files. A watcher finds them with `has`, and
-	 * sets them with `context: true`. They stay until they're deleted, even when nothing imports
-	 * them any more. If one fails to load, the diagnostic is in `allIngestDiagnostics()` and not in
-	 * the result of `setFiles`. One that can't be read is skipped without a diagnostic.
+	 * The caller still has to report changes to these files. Set an edited one again when `has` is
+	 * `true` for it, and set each file that is created, since the session can miss it even when a
+	 * file that imports it is set again. Pass `context: true` for both, unless the file is an input.
 	 *
-	 * `has` is `false` for a file created on disk later, so forward it anyway, with
-	 * `context: true`. The session can miss it, even when a file that imports it is set again.
+	 * They stay until they're deleted, even when nothing imports them any more. One that can't be
+	 * read is skipped without a diagnostic.
 	 *
 	 * Turn it off only when the caller supplies every component that the others import.
 	 * @default true
@@ -328,8 +322,8 @@ interface PendingIngest {
 	transformFailed: boolean;
 	ingestDiagnostics: Array<Diagnostic>;
 	/**
-	 * Empty for a file that is unchanged, has `dependencies`, has no imports to find (CSS, JSON),
-	 * or failed to transform.
+	 * Empty for a file that is unchanged, has `dependencies`, or failed to transform, and for one
+	 * that isn't analyzed as TypeScript or a component, such as CSS or a `.d.ts`.
 	 */
 	specifiers: Array<string>;
 	/**
@@ -483,13 +477,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		const preResolvedDeps = file.dependencies;
 		const usePreResolved = preResolvedDeps !== undefined;
 
-		// Cache hit shape depends on mode:
-		//   pre-resolved → match content + element-wise deps equality (a fresh
-		//                  array with the same contents still hits — Gro's
-		//                  `[...Map.keys()]` per-call pattern cache-reuses
-		//                  cleanly across persistent-session calls)
-		//   lex+resolve  → match content + same resolver identity AND prior
-		//                  entry was lex+resolve mode (mode flip invalidates)
 		// All or nothing: a hit reuses the transform, the imports, and the diagnostics together.
 		const cacheHit =
 			existing !== undefined &&
@@ -508,10 +495,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 				transformFailed: existing.transformFailed === true,
 				ingestDiagnostics: existing.ingestDiagnostics,
 				specifiers: [],
-				// Phase 3 short-circuits on `cacheHit: true` before reading this
-				// field — leave it undefined to document that it's unused on
-				// the cache-hit path (the entry in `owned` already carries the
-				// authoritative resolver identity / deps snapshot).
 				resolverIdentity: undefined,
 				cacheHit: true,
 				previousVirtualPath: undefined,
@@ -519,8 +502,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			};
 		}
 
-		// Capture the prior virtual path before we replace the entry. If the new
-		// transform fails, phase 3 evicts the stale virtual from the LS.
 		const previousVirtualPath = existing?.virtual?.virtualPath;
 
 		const ingestDiagnostics: Array<Diagnostic> = [];
@@ -620,10 +601,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			return { changed: false, diagnostics: [...pending.ingestDiagnostics] };
 		}
 
-		// Normalize ingest diagnostics to project-root-relative paths before
-		// the entry is stored. After this point, `entry.ingestDiagnostics` is
-		// normalized at rest — `allIngestDiagnostics()` can read it directly
-		// without depending on a later in-place mutation via the aggregate.
 		normalizeDiagnosticPaths(pending.ingestDiagnostics, sourceOptions.projectRoot);
 
 		// Build `unfilteredDeps` from one of two sources:
@@ -645,11 +622,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			unfilteredDeps = depsFromResolved(resolved);
 		}
 
-		// Build a mode-specific entry. The discriminator (`mode`) tags which
-		// cache-key field to read on the next ingest: `resolverIdentity` for
-		// lex+resolve, `preResolvedDepsSnapshot` for pre-resolved. Snapshot
-		// the caller's array on the pre-resolved branch — owning a copy means
-		// subsequent caller-side mutation doesn't produce false cache hits.
 		const entry: OwnedEntry =
 			pending.preResolvedDeps !== undefined
 				? {
@@ -679,8 +651,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		}
 		if (pending.transformFailed) entry.transformFailed = true;
 		if (asContext && isSource(pending.file.id, sourceOptions)) entry.context = true;
-		// A path new to the owned set falsifies cached resolution failures, so
-		// the generation moves; the dir index is idempotent and just gets told.
 		if (!owned.has(pending.file.id)) ownedGeneration++;
 		ownedDirs.add(pending.file.id);
 		owned.set(pending.file.id, entry);
@@ -694,9 +664,7 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		} else if (analyzer === 'typescript' || isCheckerFile(pending.file.id)) {
 			ls.setFile(pending.file.id, pending.file);
 		} else if (pending.previousVirtualPath) {
-			// Transform regressed (had virtual → now transform_failed). Evict the
-			// stale virtual from the LS so other files importing this `.svelte`
-			// don't see the prior svelte2tsx output via the checker.
+			// the transform worked before and fails now
 			ls.deleteFile(pending.previousVirtualPath);
 		}
 
@@ -714,21 +682,13 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		opts: SetFileOptions | undefined,
 		asContext: boolean
 	): Promise<{ result: SetFilesResult; rawDeps: Set<string> }> => {
-		// Resolver gating: pick one only if any file in the batch lacks
-		// `dependencies` (i.e., needs lex+resolve). For fully pre-resolved
-		// batches the resolver is never consulted, so we skip `pickResolver`
-		// entirely — that avoids constructing the lazy default
-		// (`createDefaultResolver`) for consumers like the Gro filer that
-		// always hand over pre-resolved deps.
+		// a batch whose files all have `dependencies` doesn't create the default resolver
 		const needsResolver = files.some((f) => f.dependencies === undefined);
 		// Normalize the per-call override (bare fn → fresh identity each call).
 		const resolver: ImportResolver | null = needsResolver
 			? pickResolver(normalizeResolveImport(opts?.resolveImport))
 			: null;
 
-		// The default resolver caches failed lookups too — without this, a dep
-		// ingested after an importer already failed to resolve it would never
-		// produce an edge, however many times the importer changed afterwards.
 		if (resolver !== null) refreshResolver(resolver);
 
 		// Posixify ids at ingest — the internal contract is forward-slash
@@ -769,10 +729,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 			const tasks: Array<ResolveTask> = [];
 			for (let pi = 0; pi < pendings.length; pi++) {
 				const p = pendings[pi]!;
-				// Load-bearing beyond the wasted work it avoids: a cache hit's
-				// `ingestDiagnostics` is the *stored* array, already normalized at
-				// rest, and phase 3 skips it — so a `resolver_failed` pushed here
-				// would never be normalized and would ship an absolute path.
 				if (p.cacheHit) continue;
 				for (let si = 0; si < p.specifiers.length; si++) {
 					// Skip Node builtins — never a source file, and routing them
@@ -783,14 +739,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 					tasks.push({ pendingIdx: pi, specIdx: si, specifier: p.specifiers[si]! });
 				}
 			}
-			// Resolver invariant: `tasks` non-empty implies `resolver !== null`.
-			// A task is only enqueued for a non-cache-hit pending with at least
-			// one specifier, which by phase 1's logic implies the file went
-			// through the lex+resolve branch, which only runs when at least one
-			// file in the batch lacks `dependencies` — i.e., `needsResolver` was
-			// `true` and a resolver was picked. Convert this unreachable-by-
-			// invariant into unreachable-by-throw so the `resolver!` below has
-			// an explicit runtime defense rather than relying on the chain.
+			// unreachable: only a file without `dependencies` has specifiers, and one makes
+			// `needsResolver` true
 			if (tasks.length > 0 && resolver === null) {
 				throw new Error(
 					'svelte-docinfo: phase-2 invariant violated — tasks pending without a resolver'
@@ -1070,17 +1020,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 	};
 
 	const query = (opts?: QueryOptions): AnalyzeResultJson => {
-		// Build query inputs from owned entries — gated by `isSource`, per cache
-		// strategy A (store unfiltered, filter at query). Owned files outside
-		// `sourcePaths` or matching `exclude` emit no module: they exist to give
-		// the checker in-memory content (unsaved buffers, virtual files — the LS
-		// host serves owned entries before falling back to disk), and gating at
-		// query rather than ingest keeps that context intact while duplicates,
-		// re-export resolution, and dependents all see only the emitted set.
-		// Dependency edges were already `isSource`-filtered at ingest; filtering
-		// against the emitted set here makes the invariant local — output never
-		// references a module it doesn't contain. (`analyzeCore` drops the edges
-		// to a file it skips, `module_skipped`, which this set can't know.)
+		// Which files emit is decided here and not at ingest, so that the others still inform types.
+		// Dependencies name only files that emit, and `analyzeCore` drops those on a file that it skips.
 		const log = opts?.log ?? options.log;
 		const emittedIds = new Set<string>();
 		for (const [id, entry] of owned) {
@@ -1100,12 +1041,8 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		const svelteVirtualFiles = new Map<string, SvelteVirtualFile>();
 		const transformFailedIds = new Set<string>();
 
-		// Analysis order is sorted, not ingest order, so output is a function of
-		// the owned file set. TypeScript prints a union with no alias origin
-		// (`z.enum` members, literal unions) in type-creation order, so the
-		// order the checker first visits files in reorders those members;
-		// ingest order varies with the filesystem crawl and with which files
-		// an incremental session received first.
+		// sorted, since TypeScript prints some unions in the order it met their members (see
+		// `AnalysisSession`, Input order)
 		const ownedSorted = [...owned].sort((a, b) => compareStrings(a[0], b[0]));
 		for (const [id, entry] of ownedSorted) {
 			if (!emittedIds.has(id)) {
@@ -1128,9 +1065,6 @@ export const createAnalysisSession = (options: AnalysisSessionOptions): Analysis
 		// Compute bidirectional dependents from the filtered forward edges.
 		const filesWithDeps = computeDependents(sourceFiles);
 
-		// `getProgram()` returns the same `ts.Program` reference as the prior
-		// call when no version bumped, or a fresh program reusing unchanged
-		// ASTs via the document registry.
 		const program = ls.getProgram();
 
 		const result = analyzeCore({

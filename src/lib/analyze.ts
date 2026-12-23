@@ -37,8 +37,7 @@ export interface AnalyzeOptions {
 	 *
 	 * Include each component that the others import, those in `internal/` too. TypeScript and JS
 	 * files that are missing here are read from disk, but components aren't. Types taken from a
-	 * missing one are `any`, and a re-export of it is a `partial` component without props. No
-	 * diagnostic says so.
+	 * missing one can be lost, and a re-export of it has no props. No diagnostic says so.
 	 */
 	sourceFiles: ReadonlyArray<SourceFileInfo>;
 	/**
@@ -125,10 +124,11 @@ export interface AnalyzeFromFilesOptions {
 	/** Logger for progress and for each diagnostic of the result. */
 	log?: AnalysisLog;
 	/**
-	 * Glob patterns to include, relative to `projectRoot`. Collapses
-	 * `discovery: 'auto'` to glob (combining with `'exports'` throws), and each
-	 * pattern's static base widens `sourceOptions.sourcePaths` so the matched
-	 * files emit modules (see `createSourceOptionsWithInclude`).
+	 * Globs for the files to find, relative to `projectRoot`, or absolute inside it. With them
+	 * `discovery: 'auto'` goes straight to globs, and `'exports'` throws.
+	 *
+	 * The directory each one starts from joins `sourceOptions.sourcePaths`, which can change the
+	 * paths of all modules (see `createSourceOptionsWithInclude`).
 	 */
 	include?: Array<string>;
 	/**
@@ -141,7 +141,7 @@ export interface AnalyzeFromFilesOptions {
 	 * empty.
 	 *
 	 * It also stops the search for components that discovery leaves out, such as those in
-	 * `internal/`. Types taken from one are then `any`, and a re-export of it has no props. No
+	 * `internal/`. Types taken from one are then lost, and a re-export of it has no props. No
 	 * diagnostic says so.
 	 * @default true
 	 */
@@ -213,9 +213,6 @@ export const analyzeFromFiles = async (
 		rootFileNames
 	} = options;
 
-	// A custom resolver with resolution turned off is a contradiction — the
-	// resolver would never be consulted. Fail fast rather than silently dropping
-	// it (mirrors the `discovery: 'exports'` + `include` config-error throw).
 	if (!shouldResolveDependencies && resolveImport !== undefined) {
 		throw new Error(
 			'`resolveImport` cannot be combined with `resolveDependencies: false` — ' +
@@ -224,15 +221,7 @@ export const analyzeFromFiles = async (
 		);
 	}
 
-	// Top-level `exclude` is an ergonomic shortcut that fully replaces
-	// `sourceOptions.exclude` (no array merge). Apply before
-	// `createSourceOptions` so the normalized options carry a single source
-	// of truth.
 	const mergedSourceOptions = exclude !== undefined ? { ...sourceOptions, exclude } : sourceOptions;
-	// Explicit include patterns widen the source scope — their static bases
-	// join `sourcePaths` so include-discovered files pass the query-time source
-	// gate and get proper relative module paths; a pattern with no base scopes
-	// the whole project root and logs.
 	const resolvedSourceOptions = createSourceOptionsWithInclude(
 		projectRoot,
 		mergedSourceOptions,
@@ -250,12 +239,8 @@ export const analyzeFromFiles = async (
 		log
 	});
 
-	// Step 2: build the session-default resolver. When dep-resolution is
-	// disabled, install the shared no-deps resolver so the session's lex+resolve
-	// passes surface no edges (faster than relying on the default resolver to
-	// return null for everything). Otherwise forward the caller's resolver — the
-	// session normalizes the `ResolveImport` union (bare fn or token-paired) and
-	// falls back to its TS+tsconfig default when undefined.
+	// Step 2: the session's resolver. `noDepsResolver` also leaves the context closure nothing to
+	// read.
 	const sessionResolver: ResolveImport | undefined = shouldResolveDependencies
 		? resolveImport
 		: noDepsResolver;

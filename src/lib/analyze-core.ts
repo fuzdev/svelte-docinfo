@@ -1,10 +1,8 @@
 /**
  * The analysis of a set of files over a program that the caller has built, and the result's schema.
  *
- * `analyzeCore` is what a session runs, and most callers use a session. A caller that builds
- * modules itself, with `analyzeModule` and `analyzeSvelteModule`, runs
- * `normalizeModulePathsInTypes` and `finalizeDiagnostics` on them, or absolute paths stay in the
- * output.
+ * `analyzeCore` is what a session runs, and most callers use a session. `analyzeModule` says what is
+ * left to do for a caller that builds modules itself.
  *
  * It's apart from `analyze.ts` because `session.ts` imports it, and `analyze.ts` imports
  * `session.ts`.
@@ -188,8 +186,8 @@ export const parseAnalyzeResult = (value: unknown): AnalyzeResultJson =>
  * `AnalyzeResultJson`.
  *
  * The plugin writes `modules` with `compactReplacer`, so fields that have a default can be missing.
- * `diagnostics` is always complete. That isn't so in the CLI's JSON, which leaves out an empty
- * `diagnostics` or `modules`.
+ * `diagnostics` is always there. The CLI's JSON leaves out an empty `diagnostics` or `modules`, so
+ * its type is `AnalyzeResultJsonInput`.
  */
 export interface AnalyzeResultJsonWire {
 	modules: Array<ModuleJsonInput>;
@@ -303,9 +301,8 @@ export const analyzeModule = (
 			fileExists
 		);
 		raw = analyzeTypescriptModule(sourceFile, tsSourceFile, modulePath, ctx, options);
-		// a TS module can't declare a snippet, but it can re-export one from a
-		// component that emits nothing, and the synthesized alias is analyzed
-		// off the svelte2tsx virtual like the component's own would be
+		// a TS module can't declare a snippet, but it can re-export one, and the synthesized alias is
+		// analyzed off the svelte2tsx virtual like the component's own would be
 		for (const d of raw.declarations) {
 			if (d.declaration.aliasOf) reclassifySnippetDeclaration(d.declaration);
 		}
@@ -339,8 +336,7 @@ const withoutModules = (
 };
 
 /**
- * The `module_skipped` diagnostic of a file that can't be analyzed, or `undefined`. `analyzeCore`
- * asks this of every file before it analyzes any, so that no module links to a skipped one.
+ * The `module_skipped` diagnostic of a file that can't be analyzed, or `undefined`.
  *
  * @param virtualFile - a component's virtual. Without one, a component is skipped
  */
@@ -391,9 +387,9 @@ const findModuleSkip = (
 
 export interface AnalyzeCoreInputs {
 	/**
-	 * The files to analyze. Each emits a module unless it's skipped (`module_skipped`), since
-	 * `isSource` isn't checked here. `ModuleJson.dependents` is empty unless `computeDependents`
-	 * ran on these first.
+	 * The files to analyze. Each emits a module, even one that fails `isSource`, unless it's skipped
+	 * (`module_skipped`). `ModuleJson.dependents` is empty unless `computeDependents` ran on these
+	 * first.
 	 */
 	sourceFiles: ReadonlyArray<SourceFileInfo>;
 	/** Normalized, as `createSourceOptions` returns them. */
@@ -413,8 +409,7 @@ export interface AnalyzeCoreInputs {
 	/**
 	 * Components that emit no module, each with its virtual in `svelteVirtualFiles`. They're
 	 * analyzed only when an emitted module re-exports one, to fill in the re-export, and their
-	 * diagnostics are dropped. A re-export of a component that has no virtual is `partial` and has
-	 * no props.
+	 * diagnostics are dropped. A re-export of a component that has no virtual has no props.
 	 */
 	contextSvelteFiles?: ReadonlyArray<SourceFileInfo>;
 	/**
@@ -499,7 +494,7 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 
 	// Skip pre-pass: a file the module dispatch would skip (`module_skipped`)
 	// leaves the emitted set before anything is analyzed, and the edges naming
-	// it go with it, so output never references a module it doesn't contain.
+	// it go with it, or they would point at a module that the output lacks.
 	const skippedIds = new Set<string>();
 	for (const sourceFile of inputs.sourceFiles) {
 		if (transformFailedIds?.has(sourceFile.id)) continue;
@@ -518,10 +513,7 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 		? withoutModules(inputs.sourceFiles, skippedIds)
 		: inputs.sourceFiles;
 
-	// The emitted set is exactly the files handed in, less the skipped ones.
-	// `isSource` can't stand in for it: a source file left out of the set
-	// emits nothing (see `IsEmittedFile`), and the re-export arms must tell a
-	// canonical they can link to from one they have to document in place.
+	// not `isSource`: a source file that isn't among the inputs emits nothing (see `IsEmittedFile`)
 	const emittedIds = new Set(sourceFiles.map((f) => toPosixPath(f.id)));
 	const isEmittedFile: IsEmittedFile = (file) => emittedIds.has(file);
 	// Existence for `SvelteFileStatus`: the caller's answer, else the files
@@ -535,7 +527,7 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 	// before any extraction, so every `resolveTypeInfo` call this cycle can
 	// consult a complete registry. Svelte modules are reached through their
 	// svelte2tsx virtuals (`program.getSourceFile(<.svelte id>)` is undefined);
-	// CSS/JSON have no exports and analyzer-less files no program file. Gated
+	// CSS/JSON have no exports. Gated
 	// context files are deliberately absent — their aliases must not register
 	// (emitted references always have a doc page to link).
 	const registrySources: Array<AliasRegistrySource> = [];
@@ -556,13 +548,8 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 	const aliasRegistry = buildAliasRegistry(registrySources, checker);
 
 	const modules: Array<ModuleJson> = [];
-	// `ModuleJson.path` → the absolute id it was extracted from, so a
-	// module-path-keyed pass can still report a project-root-relative
-	// `Diagnostic.file` (`emitDuplicateDiagnostics` is the consumer). The two
-	// bases differ, and the reverse direction isn't reconstructible:
-	// `extractPath`'s no-prefix fallback returns the absolute path, so
-	// prepending `sourceRoot` to a module path can concatenate into nonsense.
-	// Recording the id the loop already holds keeps them exact.
+	// The absolute id of each module, for `emitDuplicateDiagnostics`. A module path can't be turned
+	// back into one: `extractPath` returns a path outside the source root as it is.
 	const sourceIdsByModulePath: Map<string, string> = new Map();
 	// the one way to add a module, so a new branch can't record only half of it
 	const pushModule = (mod: ModuleJson, sourceId: string): void => {
@@ -573,7 +560,7 @@ export const analyzeCore = (inputs: AnalyzeCoreInputs): AnalyzeResultJson => {
 	// Phase 1: analyze every module (forward re-export edges land on `ModuleJson.reExports`)
 	for (const sourceFile of sourceFiles) {
 		// Failed-transform Svelte file: synthesize placeholder ModuleJson so
-		// the modules array reflects the full owned set. The originating
+		// that the component still has a module. The originating
 		// transform_failed ingest diagnostic carries the cause; this slot
 		// is purely structural.
 		if (transformFailedIds?.has(sourceFile.id)) {
@@ -713,8 +700,10 @@ export const finalizeDiagnostics = (
 
 /**
  * Make the paths in diagnostics relative to the project root, for a caller that collects
- * diagnostics of its own. A `file` outside the root becomes a `../` path. In `message`, only paths
- * inside the root are changed.
+ * diagnostics of its own. A `file` outside the root becomes a `../` path.
+ *
+ * In `message`, the root and the slash after it are removed wherever they occur, in the middle of a
+ * longer path too: with the root `/app`, `/srv/app/x.ts` becomes `/srvx.ts`.
  *
  * Give it absolute paths. A `file` that is already relative stays as it is, whatever it's relative
  * to.
@@ -755,7 +744,7 @@ export const normalizeDiagnosticPaths = (
 };
 
 /**
- * The extensions that TypeScript drops from a path when it prints `typeof import("…")`, in the
+ * Extensions that TypeScript drops from a path when it prints `typeof import("…")`, in the
  * order that module resolution prefers them. The order decides between two files that print alike,
  * such as `a.ts` and `a.d.ts`. Which extension a path has doesn't depend on it, since the longest
  * match counts.
@@ -772,6 +761,8 @@ const ELIDED_MODULE_EXTENSIONS = [
 	'.jsx',
 	'.mjs',
 	'.cjs'
+	// TODO: add `.json`. TypeScript drops it too, so a printed `typeof import("…")` of a JSON file
+	// keeps its absolute path
 ];
 
 /** The longest elided extension `path` ends with, or `undefined`. */
@@ -807,8 +798,8 @@ const elidedExtensionRank = (path: string): number => {
 const QUOTED_ABSOLUTE_PATH_RE = /"((?:\/|[A-Za-z]:\/)[^"\n]*)"/g;
 
 /**
- * The keys whose value isn't a type printed by the checker: text from the source, and paths that
- * are relative already. The rewrite skips them, so that it can't change an author's text.
+ * Keys whose value isn't a type printed by the checker: text from the source, and paths that are
+ * relative already. The rewrite skips them.
  *
  * It lists what to skip, not what to rewrite, so that a new field with a type is covered without an
  * edit here. A new field with an author's text belongs here, though the rewrite only touches quoted
@@ -839,6 +830,7 @@ const NON_TYPE_TEXT_KEYS: ReadonlySet<string> = new Set([
 	'specifier',
 	'starExports',
 	'throws'
+	// TODO: add `pattern`. A quoted path in a default there is an author's text, and is rewritten
 ]);
 
 /**
@@ -887,9 +879,6 @@ const createModulePathNormalizer = (
 		if (cached !== undefined) return cached;
 
 		const posix = toPosixPath(printed);
-		// Only rewrite a path naming a file this program actually loaded. A
-		// string-literal type that happens to look like one (`type P = "/usr/bin"`)
-		// resolves to nothing and is left alone.
 		const resolved = programFiles.has(posix) ? posix : byElidedExtension.get(posix);
 		if (resolved === undefined) {
 			cache.set(printed, printed);
@@ -944,8 +933,8 @@ const replaceQuotedPaths = (text: string, rewrite: (printed: string) => string):
 
 /**
  * The import attribute in `import("…", { with: { "resolution-mode": "import" } })`. TypeScript adds
- * it under `node16` and `nodenext` when it prints a path without knowing which file it's for, so it
- * says nothing about the source.
+ * it under `node16` and `nodenext` when it prints a path without knowing which file it's for. One
+ * that the author wrote can be dropped too.
  */
 const RESOLUTION_MODE_ATTRIBUTE_RE =
 	/(?<=import\("[^"]*"), \{ (?:with|assert): \{ "resolution-mode": "(?:import|require)" \} \}/g;
@@ -987,8 +976,6 @@ const rewriteTypeText = (value: unknown, rewrite: (printed: string) => string): 
  * - A file of a package becomes its path below the innermost `node_modules/`.
  * - Any other file becomes its path relative to `projectRoot`, starting with `../` when it's
  *   outside.
- *
- * It goes over the whole output at the end, so that a type printed somewhere new is covered too.
  *
  * @param options - normalized, as `createSourceOptions` returns them
  *
