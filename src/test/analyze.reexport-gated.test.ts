@@ -29,7 +29,7 @@ import type { AnalyzeResultJson } from '#lib/analyze-core.ts';
 import { createSourceOptions } from '#lib/source-config.ts';
 import { findDuplicates, resolveExportSurface } from '#lib/postprocess.ts';
 
-import { withTestProject } from './test-helpers.ts';
+import { TEST_TSCONFIG_COMPILER_OPTIONS, withTestProject } from './test-helpers.ts';
 
 /** Run `analyze()` over `files` written to a temp project, inputs = `inputPaths` (default: all). */
 const analyzeProject = async (
@@ -246,5 +246,28 @@ describe('re-exports from gated internal modules', () => {
 		assert.strictEqual(external.name, 'v');
 		assert.strictEqual(external.specifier, 'mypkg');
 		assert.deepStrictEqual(api.declarations, []);
+	});
+
+	test('a declaration file outside the source root is external, whatever its name', async () => {
+		const result = await analyzeProject(
+			{
+				'types/x.d.css.ts': `export const a: string;`,
+				'types/y.d.ts': `export const b: string;`,
+				'src/lib/api.ts': `export { a } from '../../types/x.css';\nexport { b } from '../../types/y';`,
+				'tsconfig.json': JSON.stringify({
+					compilerOptions: { ...TEST_TSCONFIG_COMPILER_OPTIONS, allowArbitraryExtensions: true }
+				})
+			},
+			['src/lib/api.ts']
+		);
+		const api = result.modules[0]!;
+		assert.deepStrictEqual(api.declarations, []);
+		assert.deepStrictEqual(
+			api.externalReExports.map((e) => [e.name, e.specifier]),
+			[
+				['a', '../../types/x.css'],
+				['b', '../../types/y']
+			]
+		);
 	});
 });

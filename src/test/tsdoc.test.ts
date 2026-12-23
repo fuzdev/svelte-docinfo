@@ -654,6 +654,35 @@ describe('parseComment @see lines', () => {
 	});
 });
 
+describe('parseComment @see ending in `*`', () => {
+	test('keeps the author’s, and drops those of a `**/` closer', () => {
+		const cases: Array<[comment: string, seeAlso: Array<string> | undefined]> = [
+			['/** @see **foo** */', ['**foo**']],
+			['/** @see **foo***/', ['**foo**']],
+			['/** @see x * */', ['x *']],
+			[
+				'/**\n * @see https://x.com/*\n * @see **a**\n * @since 1\n */',
+				['https://x.com/*', '**a**']
+			],
+			['/**\n * @see x *\n */', ['x *']],
+			['/** @see x **/', ['x']],
+			['/** @see {@link a} **/', ['{@link a}']],
+			['/** @see x**/', ['x*']],
+			['/** @see x ****/', ['x']],
+			['/** @see x *****/', ['x']],
+			['/**\n * @see x\n **/', ['x']],
+			['/**\n * @see\n **/', undefined]
+		];
+		for (const [comment, seeAlso] of cases) {
+			assert.deepStrictEqual(
+				parseFirstStatement(`${comment}\nconst a = 1;\n`)?.seeAlso,
+				seeAlso,
+				comment
+			);
+		}
+	});
+});
+
 describe('parseComment nested @param tags', () => {
 	test('property tags under a braced `{object}` parent key by their full name', () => {
 		const result = parseFirstStatement(
@@ -722,6 +751,15 @@ describe('parseCommentText', () => {
 		assert.deepStrictEqual(result.seeAlso, ['g @h {@link i}']);
 	});
 
+	test('restores an `@` and a `*/` in a `@mutates` target and a `@param` name', () => {
+		const result = parseCommentText(
+			'@mutates the @a/b cache - c\n@mutates d*/e - f\n@param [[a="@x"], b] - g'
+		);
+		assert.ok(result);
+		assert.deepStrictEqual({ ...result.mutates }, { 'the @a/b cache': 'c', 'd*/e': 'f' });
+		assert.deepStrictEqual({ ...result.params }, { '[[a="@x"], b]': 'g' });
+	});
+
 	test('escape placeholders never collide with private-use characters in the text', () => {
 		const text = `a ${String.fromCharCode(0xe000)} ${String.fromCharCode(0xe001)} b @ c */ d`;
 		const result = parseModuleComment(`${text}\n@module`);
@@ -730,6 +768,17 @@ describe('parseCommentText', () => {
 
 	test('text with a `@module` line parses to undefined, like a module block on a node', () => {
 		assert.isUndefined(parseCommentText('Docs.\n@module'));
+	});
+});
+
+describe('hasModuleTag', () => {
+	test('a longer tag is no `@module`', () => {
+		for (const line of ['@module', '@module foo', '  @module', '@module: a', '@module.a']) {
+			assert.isTrue(hasModuleTag(`Docs.\n${line}`), line);
+		}
+		for (const line of ['@module-foo x', '@module$x', '@modules', '@module_a', '@moduleé']) {
+			assert.isFalse(hasModuleTag(`Docs.\n${line}`), line);
+		}
 	});
 });
 

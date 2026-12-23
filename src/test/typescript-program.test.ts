@@ -345,9 +345,11 @@ describe('loadTsconfig', () => {
 					'/p/c.d.mts',
 					'/p/d.d.cts',
 					'/p/e.svelte',
-					'/p/d.ts'
+					'/p/d.ts',
+					'/p/f.d.css.ts',
+					'/p/g.d.a/b.ts'
 				]),
-				['/p/a.d.ts', '/p/c.d.mts', '/p/d.d.cts']
+				['/p/a.d.ts', '/p/c.d.mts', '/p/d.d.cts', '/p/f.d.css.ts']
 			);
 		});
 

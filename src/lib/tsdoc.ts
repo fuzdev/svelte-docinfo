@@ -62,7 +62,7 @@ export interface TsdocParsedComment {
 	internalMessage?: string;
 	/**
 	 * The `@see` tags, in order, each joined onto one line. A URL or an inline `{@link}` is kept as
-	 * written, but a `*` that ends the tag is lost (`**a**` gives `**a*`).
+	 * written.
 	 */
 	seeAlso?: Array<string>;
 	since?: string;
@@ -986,14 +986,19 @@ const parseCommentParts = (
 		} else if (tagName === 'internal') {
 			internalMessage = tagText?.trim() ?? '';
 		} else if (tagName === 'see') {
-			// The TS API strips 'https' from URLs in @see tags, so get full text from source
-			const fullTagText = unmaskText(tag.getText(sourceFile), sourceFile);
+			// The TS API strips 'https' from URLs in @see tags, so get full text from source, up to
+			// the closing `*/`, which the tag's own end can reach into
+			const fullTagText = unmaskText(
+				sourceFile.text.slice(tag.getStart(sourceFile), Math.min(tag.end, tag.parent.end - 2)),
+				sourceFile
+			);
 			// Extract content after @see, handling JSDoc formatting artifacts
 			const seeContent = fullTagText
 				.replace(/^@see(?:[ \t]|\r?\n[ \t]*\*?)*/, '') // remove @see prefix, and blank lines after it
 				.replace(/(?:\r?\n[ \t]*\*?[ \t]*)+/g, ' ') // join lines, blank ones included
-				// TODO this also drops a `*` of the author's (`@see **a**`)
-				.replace(/\s*\*\s*$/, '') // remove trailing asterisk artifacts
+				// remove the extra stars of a closer like `**/`. A `*` of the author's has text right
+				// before it, as in `**a**`, or whitespace after it
+				.replace(/(?:^|\s)\*+$/, '')
 				.trim();
 
 			if (seeContent) {
@@ -1146,17 +1151,16 @@ const escapeCommentText = (text: string, escapes: CommentTextEscapes): string =>
 		})
 		.join('\n');
 
-/** Restore the escapes in a parsed comment's string values, keeping each object's prototype. */
+/** Restore the escapes in a parsed comment's strings and keys, keeping each object's prototype. */
 const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknown => {
-	if (typeof value === 'string') {
-		return value.replaceAll(`*${escapes.close}`, '*/').replaceAll(escapes.at, '@');
-	}
+	const restore = (text: string): string =>
+		text.replaceAll(`*${escapes.close}`, '*/').replaceAll(escapes.at, '@');
+	if (typeof value === 'string') return restore(value);
 	if (Array.isArray(value)) return value.map((entry) => restoreCommentText(entry, escapes));
 	if (value !== null && typeof value === 'object') {
 		const restored = Object.create(Object.getPrototypeOf(value));
-		// TODO restore keys too: a `@mutates` target with an `@` keeps its placeholder
 		for (const [key, entry] of Object.entries(value)) {
-			restored[key] = restoreCommentText(entry, escapes);
+			restored[restore(key)] = restoreCommentText(entry, escapes);
 		}
 		return restored;
 	}
@@ -1168,9 +1172,6 @@ const restoreCommentText = (value: unknown, escapes: CommentTextEscapes): unknow
  *
  * Only an `@` that starts a line starts a tag here, and not in a fence. In a declaration's JSDoc,
  * TypeScript starts one after whitespace in the middle of a line too.
- *
- * A `@mutates` target that starts with `@`, such as `@a/b`, comes back with a private-use character
- * in its place.
  *
  * @param text - the comment without its markers, as `cleanComment` returns it
  * @returns `undefined` when a line outside a fence starts with `@module`: that is a module comment,
@@ -1194,9 +1195,11 @@ export const parseCommentText = (text: string): TsdocParsedComment | undefined =
 		: parsed;
 };
 
-/** A line that starts with the `@module` tag, as opposed to a mention in prose. */
-// TODO this also matches a longer tag (`@module-a`), which `isModuleJsdocBlock` doesn't
-const MODULE_TAG_LINE = /^\s*@module\b/;
+/**
+ * A line that starts with the `@module` tag, as opposed to a mention in prose or a longer tag
+ * (`@module-a`). TypeScript takes `$`, `-`, and any identifier character into a tag's name.
+ */
+const MODULE_TAG_LINE = /^\s*@module(?![\p{ID_Continue}$-])/u;
 
 /**
  * Whether cleaned comment text is a module comment: a line outside a fence starts with `@module`.

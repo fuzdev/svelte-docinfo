@@ -57,10 +57,7 @@ export interface CachedOutput {
 
 /** Records what one analysis asks. */
 export interface AnswerRecorder {
-	/**
-	 * `ts.sys`, recording. Until `finish` a repeated question gets its first answer, except
-	 * `readDirectory`, which lists again.
-	 */
+	/** `ts.sys`, recording. Until `finish` a repeated question gets its first answer. */
 	system: ts.System;
 	/** Wraps a resolver to record what it answers. */
 	recordResolver: (resolver: ImportResolver) => ImportResolver;
@@ -105,7 +102,7 @@ export const createAnswerRecorder = (): AnswerRecorder => {
 	const contents = memo((path) => ts.sys.readFile(path));
 	const realpaths = memo((path) => ts.sys.realpath?.(path) ?? path);
 	const subdirectories = memo((path) => ts.sys.getDirectories(path));
-	const listings = new Map<string, string>();
+	const listings = new Map<string, Array<string>>();
 	const resolved: Answers['resolve'] = Object.create(null);
 
 	const system: ts.System = {
@@ -117,9 +114,15 @@ export const createAnswerRecorder = (): AnswerRecorder => {
 		realpath: realpaths.ask,
 		getDirectories: subdirectories.ask,
 		readDirectory: (...args) => {
-			const found = ts.sys.readDirectory(...args);
-			if (recording) listings.set(readDirectoryKey(args), hashText(found.join('\n')));
-			return found;
+			if (!recording) return ts.sys.readDirectory(...args);
+			const key = readDirectoryKey(args);
+			let found = listings.get(key);
+			if (!found) {
+				found = ts.sys.readDirectory(...args);
+				listings.set(key, found);
+			}
+			// a copy, so a caller that changes its list doesn't change what is recorded
+			return found.slice();
 		}
 	};
 
@@ -153,12 +156,15 @@ export const createAnswerRecorder = (): AnswerRecorder => {
 				getDirectories: Object.fromEntries(
 					Array.from(subdirectories.seen, ([path, names]) => [path, names.join('\n')])
 				),
-				readDirectory: Object.fromEntries(listings),
+				readDirectory: Object.fromEntries(
+					Array.from(listings, ([key, found]) => [key, hashText(found.join('\n'))])
+				),
 				resolve: resolved
 			};
 			for (const { seen } of [files, directories, contents, realpaths, subdirectories]) {
 				seen.clear();
 			}
+			listings.clear();
 			return failed ? null : answers;
 		}
 	};

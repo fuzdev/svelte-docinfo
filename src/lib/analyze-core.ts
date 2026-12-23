@@ -702,8 +702,9 @@ export const finalizeDiagnostics = (
  * Make the paths in diagnostics relative to the project root, for a caller that collects
  * diagnostics of its own. A `file` outside the root becomes a `../` path.
  *
- * In `message`, the root and the slash after it are removed wherever they occur, in the middle of a
- * longer path too: with the root `/app`, `/srv/app/x.ts` becomes `/srvx.ts`.
+ * In `message`, the root is removed where a path starts with it, and kept in the middle of a longer
+ * path: with the root `/app`, `/srv/app/x.ts` stays. The character before the root decides, so a
+ * path right after a letter, such as the `m` that ends a color code, keeps its root.
  *
  * Give it absolute paths. A `file` that is already relative stays as it is, whatever it's relative
  * to.
@@ -721,11 +722,14 @@ export const normalizeDiagnosticPaths = (
 ): void => {
 	const root = projectRoot.endsWith('/') ? projectRoot.slice(0, -1) : projectRoot;
 	const prefix = root + '/';
+	// a character that a directory's name usually ends with, right before the root, is taken for the
+	// middle of a longer path: `/srv/app/x.ts` isn't in `/app`
+	const prefixRe = new RegExp(
+		`(?<![\\p{L}\\p{N}\\p{M}_.)\\]}@+~$%&#!*-])${prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}`,
+		'gu'
+	);
 	for (const d of diagnostics) {
-		if (d.message.includes(prefix)) {
-			d.message = d.message.split(prefix).join('');
-		}
-		d.message = scrubVirtualSuffixes(d.message);
+		d.message = scrubVirtualSuffixes(d.message.replace(prefixRe, ''));
 		// Posixify so producers that emitted native-separator paths (e.g., a
 		// custom discovery layer building `path.relative` results on Windows)
 		// match the POSIX prefix derived from the normalized projectRoot.
@@ -760,9 +764,8 @@ const ELIDED_MODULE_EXTENSIONS = [
 	'.js',
 	'.jsx',
 	'.mjs',
-	'.cjs'
-	// TODO: add `.json`. TypeScript drops it too, so a printed `typeof import("…")` of a JSON file
-	// keeps its absolute path
+	'.cjs',
+	'.json'
 ];
 
 /** The longest elided extension `path` ends with, or `undefined`. */
@@ -823,6 +826,7 @@ const NON_TYPE_TEXT_KEYS: ReadonlySet<string> = new Set([
 	'moduleComment',
 	'mutates',
 	'path',
+	'pattern',
 	'propertyDescriptions',
 	'returnDescription',
 	'seeAlso',
@@ -830,7 +834,6 @@ const NON_TYPE_TEXT_KEYS: ReadonlySet<string> = new Set([
 	'specifier',
 	'starExports',
 	'throws'
-	// TODO: add `pattern`. A quoted path in a default there is an author's text, and is rewritten
 ]);
 
 /**

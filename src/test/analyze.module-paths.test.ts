@@ -30,7 +30,7 @@ import type { Diagnostic } from '#lib/diagnostics.ts';
 import { SVELTE_VIRTUAL_SUFFIX } from '#lib/source.ts';
 import type { ModuleJson } from '#lib/types.ts';
 
-import { withTestProject, withTestDir } from './test-helpers.ts';
+import { TEST_TSCONFIG_COMPILER_OPTIONS, withTestProject, withTestDir } from './test-helpers.ts';
 
 /** Every string anywhere in the analysis output, for blanket path assertions. */
 const allStrings = (value: unknown, out: Array<string> = []): Array<string> => {
@@ -253,6 +253,32 @@ describe('module paths in printed type text', () => {
 		assert.strictEqual(member.typeSignature, 'typeof import("src/other/outside.ts")');
 	});
 
+	test('a JSON file is referenced by its `ModuleJson.path`', async () => {
+		const result = await withTestProject(
+			{
+				'src/lib/k.json': `{"a": 1}`,
+				'src/lib/both.json': `{"a": 1}`,
+				'src/lib/both.ts': `export const b = 1;`,
+				'src/lib/index.ts': `
+					export const f = () => null! as typeof import('./k.json');
+					export const g = () => null! as typeof import('./both.ts');
+					export const h = () => null! as typeof import('./both.json');
+				`,
+				'tsconfig.json': JSON.stringify({
+					compilerOptions: { ...TEST_TSCONFIG_COMPILER_OPTIONS, resolveJsonModule: true },
+					include: ['src']
+				})
+			},
+			(projectRoot) => analyzeFromFiles({ projectRoot })
+		);
+
+		const f = findDeclaration(result.modules, 'index.ts', 'f');
+		const g = findDeclaration(result.modules, 'index.ts', 'g');
+		assert.strictEqual(f.typeSignature, '(): typeof import("k.json")');
+		// `both.json` prints alike, and the script wins
+		assert.strictEqual(g.typeSignature, '(): typeof import("both.ts")');
+	});
+
 	test('a file outside the project is referenced with `../`', async () => {
 		// Reachable via a sibling repo or monorepo package imported by path. The
 		// relative form isn't guaranteed stable (a distant target's `../` run
@@ -385,6 +411,29 @@ describe('normalizeDiagnosticPaths', () => {
 		assert.strictEqual(diagnostics[0]!.message, 'failed for src/lib/A.svelte');
 	});
 
+	test('strips the root from a message only where a path starts', () => {
+		const messages: Array<[message: string, root: string, expected: string]> = [
+			['not found: /srv/app/x.ts', '/app', 'not found: /srv/app/x.ts'],
+			['/app/src/lib/app/y.ts', '/app', 'src/lib/app/y.ts'],
+			['/app/src/(a)/app/[b]/app/y.ts', '/app', 'src/(a)/app/[b]/app/y.ts'],
+			[
+				'"/app/a.ts", (/app/b.ts:1) and `/app/c.ts`\n/app/d.ts',
+				'/app',
+				'"a.ts", (b.ts:1) and `c.ts`\nd.ts'
+			],
+			['file:///app/a.ts', '/app', 'file://a.ts'],
+			['“/app/a.ts” — root=/app/b.ts|/app/c.ts', '/app', '“a.ts” — root=b.ts|c.ts'],
+			['/srv/é/app/x.ts /srv-/app/x.ts', '/app', '/srv/é/app/x.ts /srv-/app/x.ts'],
+			['/a/b.ts and/or c', '/', 'a/b.ts and/or c'],
+			['/a+b (c)/x.ts /ab (c)/x.ts', '/a+b (c)', 'x.ts /ab (c)/x.ts']
+		];
+		for (const [message, root, expected] of messages) {
+			const diagnostics = [diagnostic('src/lib/a.ts', message)];
+			normalizeDiagnosticPaths(diagnostics, root);
+			assert.strictEqual(diagnostics[0]!.message, expected);
+		}
+	});
+
 	test('is idempotent', () => {
 		const diagnostics = [diagnostic('/proj/src/lib/a.ts'), diagnostic('/elsewhere/x.ts')];
 		normalizeDiagnosticPaths(diagnostics, '/proj');
@@ -415,6 +464,20 @@ describe('what normalization must not touch', () => {
 		const q = findDeclaration(result.modules, 'index.ts', 'Q');
 		assert.strictEqual(p.typeSignature, '"/usr/bin/env"');
 		assert.strictEqual(q.typeSignature, '"/usr/local/lib"');
+	});
+
+	test('a default in a destructured parameter keeps the author’s text', async () => {
+		await withTestProject({ 'src/lib/a.ts': `export const a = 1;` }, async (projectRoot) => {
+			const path = join(projectRoot, 'src/lib/a.ts');
+			await writeFile(
+				join(projectRoot, 'src/lib/index.ts'),
+				`export const f = ({ p = "${path}" }) => p;`
+			);
+			const result = await analyzeFromFiles({ projectRoot });
+			const decl = findDeclaration(result.modules, 'index.ts', 'f');
+			if (decl.kind !== 'function') throw new Error(`expected a function, got ${decl.kind}`);
+			assert.strictEqual(decl.parameters[0]!.pattern, `{ p = "${path}" }`);
+		});
 	});
 
 	test('a written heritage clause keeps the author’s text', async () => {

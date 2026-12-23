@@ -227,10 +227,10 @@ export const mergeReExports = (modules: Array<ModuleJson>): Array<ModuleJson> =>
 			const reExporters = moduleReExports.get(declaration.name);
 			if (!reExporters?.length) return declaration;
 			const merged = new Set(declaration.alsoExportedFrom);
+			// not the length of the list, which can have repeats
+			const before = merged.size;
 			for (const reExporter of reExporters) merged.add(reExporter);
-			// The set is seeded from the existing entries, so equal size means
-			// no new back-link — keep the original object
-			if (merged.size === declaration.alsoExportedFrom.length) return declaration;
+			if (merged.size === before) return declaration;
 			return { ...declaration, alsoExportedFrom: Array.from(merged).sort(compareStrings) };
 		});
 	});
@@ -483,7 +483,7 @@ interface InternalSurface {
  * a star that it should hide is listed. `ExternalReExportJson` names some others.
  *
  * A component goes by its file's name in place of `'default'`, so another export can have the same
- * name. The name still gets one entry.
+ * name. The name still gets one entry, and in the component's own file it's the other export's.
  *
  * `ModuleJson.reExports` doesn't record which of a Svelte file's two same-named exports it means
  * (`ReExportJson`). So between two stars, such a re-export counts as the same thing as either.
@@ -528,7 +528,9 @@ export const resolveExportSurface = (
 		let tainted = false;
 		const { entries } = surface;
 
-		// 1. Own declarations — including synthesized aliases and `default`
+		// 1. Own declarations — including synthesized aliases and `default`. The file's own component
+		// waits: its export is `default`, so any other export that has its name takes the name
+		const ownComponents: Array<InternalSurfaceEntry> = [];
 		const edgesByName = new Map(mod.reExports.map((e) => [e.name, e]));
 		for (const declaration of mod.declarations) {
 			// An alias made for a documented same-name re-export duplicates its edge; carry the
@@ -538,7 +540,7 @@ export const resolveExportSurface = (
 				edgesByName.get(declaration.name)?.module === declaration.aliasOf.module
 					? edgesByName.get(declaration.name)
 					: undefined;
-			entries.set(declaration.name, {
+			const own: InternalSurfaceEntry = {
 				entry: {
 					name: declaration.name,
 					via: 'declaration',
@@ -547,7 +549,9 @@ export const resolveExportSurface = (
 					...(matchingEdge?.typeOnly ? { typeOnly: true } : {})
 				},
 				identities: [resolveCanonicalIdentity(index, declaration)]
-			});
+			};
+			if (declaration.kind === 'component' && !declaration.aliasOf) ownComponents.push(own);
+			else entries.set(declaration.name, own);
 		}
 
 		// 2. Same-name re-export edges not already covered by a declaration.
@@ -643,6 +647,10 @@ export const resolveExportSurface = (
 					identities
 				});
 			}
+		}
+
+		for (const own of ownComponents) {
+			if (!entries.has(own.entry.name)) entries.set(own.entry.name, own);
 		}
 
 		visiting.delete(modulePath);

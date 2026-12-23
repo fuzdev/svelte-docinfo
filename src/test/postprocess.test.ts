@@ -507,6 +507,17 @@ describe('mergeReExports', () => {
 			);
 		});
 
+		test('adds a re-exporter to a list that already has a repeat', () => {
+			const merged = mergeReExports([
+				m({
+					path: 'a.ts',
+					declarations: [{ name: 'foo', kind: 'variable', alsoExportedFrom: ['p.ts', 'p.ts'] }]
+				}),
+				m({ path: 'b.ts', reExports: [{ name: 'foo', module: 'a.ts' }] })
+			]);
+			assert.deepStrictEqual(merged[0]!.declarations[0]!.alsoExportedFrom, ['b.ts', 'p.ts']);
+		});
+
 		test('merges multiple re-exports for same declaration', () => {
 			const modules = [
 				m({

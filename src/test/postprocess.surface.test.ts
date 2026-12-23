@@ -230,6 +230,47 @@ describe('resolveExportSurface', () => {
 			);
 		});
 
+		test('a component gives its name to what its `<script module>` re-exports under it', () => {
+			const o = m({ path: 'o.ts', declarations: [{ name: 'X', kind: 'variable' }] });
+			const o2 = m({ path: 'o2.ts', declarations: [{ name: 'X', kind: 'variable' }] });
+			const surfaces = (reExports: Record<string, unknown>) => {
+				const modules = [
+					o,
+					o2,
+					m({
+						path: 'X.svelte',
+						declarations: [{ name: 'X', kind: 'component' }],
+						...reExports
+					}),
+					m({ path: 'index.ts', starExports: ['X.svelte'] })
+				];
+				return ['X.svelte', 'index.ts'].map((path) =>
+					resolveExportSurface(modules, path)!.entries.map((e) => [
+						e.via,
+						e.module ?? e.specifier,
+						e.declaration?.kind
+					])
+				);
+			};
+			assert.deepStrictEqual(surfaces({ reExports: [{ name: 'X', module: 'o.ts' }] }), [
+				[['reExport', 'o.ts', 'variable']],
+				[['star', 'o.ts', 'variable']]
+			]);
+			assert.deepStrictEqual(surfaces({ externalReExports: [{ name: 'X', specifier: 'pkg' }] }), [
+				[['external', 'pkg', undefined]],
+				[['star', 'pkg', undefined]]
+			]);
+			assert.deepStrictEqual(surfaces({ starExports: ['o.ts'] }), [
+				[['star', 'o.ts', 'variable']],
+				[['star', 'o.ts', 'variable']]
+			]);
+			// two different ones leave the name to the component
+			assert.deepStrictEqual(surfaces({ starExports: ['o.ts', 'o2.ts'] }), [
+				[['declaration', 'X.svelte', 'component']],
+				[]
+			]);
+		});
+
 		test('aliases of a component and of a same-named `<script module>` export stay distinct', () => {
 			// `export {default as Y}` in b.ts and `export {X as Y}` in c.ts have the same `aliasOf`
 			const modules = [

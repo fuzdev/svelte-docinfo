@@ -80,11 +80,11 @@ export type RootFileNames = Array<string> | ((tsconfigRoots: Array<string>) => A
 
 /**
  * A `RootFileNames` function that keeps the tsconfig's declaration files (`.d.ts`, `.d.mts`,
- * `.d.cts`) and drops its other roots. That can lose a `declare global` or `declare module` in a
- * `.ts` file (`RootFileNames`).
+ * `.d.cts`, and names like `x.d.css.ts`) and drops its other roots. That can lose a
+ * `declare global` or `declare module` in a `.ts` file (`RootFileNames`).
  */
 export const declarationFileRoots = (tsconfigRoots: Array<string>): Array<string> =>
-	tsconfigRoots.filter((file) => DECLARATION_FILE_SUFFIXES.some((suffix) => file.endsWith(suffix)));
+	tsconfigRoots.filter((file) => DECLARATION_FILE_MATCHER.test(file));
 
 /**
  * The compiler options under `tsconfig: false`, which the caller's `compilerOptions` override.
@@ -786,13 +786,14 @@ export const createIsExternalFile = (options: ModuleSourceOptions): IsExternalFi
 		(sf.isDeclarationFile && !sf.fileName.startsWith(sourcePrefix));
 };
 
-/** The endings that mark a declaration file, where there is no `ts.SourceFile` to ask. */
-// TODO `ts.SourceFile.isDeclarationFile` is also `true` for a name like `x.d.css.ts`
-const DECLARATION_FILE_SUFFIXES = ['.d.ts', '.d.mts', '.d.cts'];
+/**
+ * Matches the path of a declaration file, where there is no `ts.SourceFile` to ask, by the rule of
+ * its `isDeclarationFile`. `x.d.css.ts` declares the types of `x.css`.
+ */
+const DECLARATION_FILE_MATCHER = /\.d\.(?:[cm]?ts|[^/]*\.ts)$/;
 
 /**
- * `createIsExternalFile` for a path with forward slashes, where there is no `ts.SourceFile`. A path
- * that ends in `.d.ts`, `.d.mts`, or `.d.cts` counts as a declaration file.
+ * `createIsExternalFile` for a path with forward slashes, where there is no `ts.SourceFile`.
  *
  * This isn't the opposite of `isSource`. A file in `src/lib/internal/`, which the default `exclude`
  * leaves out, is neither source nor external, and a re-export from it isn't one from a package.
@@ -804,6 +805,5 @@ export const createIsExternalPath = (options: ModuleSourceOptions): ((file: stri
 	return (file) =>
 		!file.startsWith(projectPrefix) ||
 		file.includes('/node_modules/') ||
-		(DECLARATION_FILE_SUFFIXES.some((suffix) => file.endsWith(suffix)) &&
-			!file.startsWith(sourcePrefix));
+		(DECLARATION_FILE_MATCHER.test(file) && !file.startsWith(sourcePrefix));
 };
