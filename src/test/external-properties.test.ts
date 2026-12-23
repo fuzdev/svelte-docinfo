@@ -1294,6 +1294,29 @@ describe('filterDocumentedProperties: import renames at the definition site', ()
 		assert.deepEqual(externalTypes, ['Ext']);
 	});
 
+	test('a bag imported as `{default as X}` has its local name, like a default import', () => {
+		const externalTypesOf = (clause: string): Array<string> =>
+			runFilter(
+				[
+					{
+						path: '/src/lib/external/bag.ts',
+						content: `export default interface Bag { x: string }`
+					},
+					{
+						path: '/src/lib/test.ts',
+						content: `
+							import type ${clause} from './external/bag.js';
+							export type P = Local & { own: boolean };
+						`
+					}
+				],
+				'P',
+				isExternal
+			).externalTypes;
+		assert.deepEqual(externalTypesOf('Local'), ['Local']);
+		assert.deepEqual(externalTypesOf('{default as Local}'), ['Local']);
+	});
+
 	test('an indexed access under a renamed import keeps its written key', () => {
 		// Substitution is identifier-scoped, so only the object name moves —
 		// the index-access shape the field carries verbatim is untouched.

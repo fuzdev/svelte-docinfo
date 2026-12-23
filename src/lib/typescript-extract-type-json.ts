@@ -377,13 +377,28 @@ export const optionalWideningTarget = (
 };
 
 /**
- * The name of the type's symbol, or `undefined` when it has none or is anonymous. TypeScript names
- * the symbols of anonymous shapes with a leading `__` (`__type`, `__object`, `__function`). Test
- * for one with this and not `ObjectFlags.Anonymous`, which a mapped type doesn't have.
+ * A symbol's name as its declaration writes it. TypeScript names the symbol of a class or interface
+ * declared with `export default` `default`, though it prints the declaration's name. A class
+ * declared without a name stays `default`.
+ */
+const declaredSymbolName = (symbol: ts.Symbol): string => {
+	if (symbol.name !== 'default') return symbol.name;
+	for (const declaration of symbol.declarations ?? []) {
+		const name = ts.getNameOfDeclaration(declaration);
+		if (name && ts.isIdentifier(name)) return name.text;
+	}
+	return symbol.name;
+};
+
+/**
+ * The name of the type's symbol (`declaredSymbolName`), or `undefined` when it has none or is
+ * anonymous. TypeScript names the symbols of anonymous shapes with a leading `__` (`__type`,
+ * `__object`, `__function`). Test for one with this and not `ObjectFlags.Anonymous`, which a mapped
+ * type doesn't have.
  */
 export const namedSymbolName = (type: ts.Type): string | undefined => {
-	const name = type.symbol?.name;
-	return name && !name.startsWith('__') ? name : undefined;
+	const symbol: ts.Symbol | undefined = type.symbol;
+	return symbol?.name && !symbol.name.startsWith('__') ? declaredSymbolName(symbol) : undefined;
 };
 
 /**
@@ -528,6 +543,12 @@ export const unionMemberSetKey = (type: ts.UnionType): string | undefined => {
 	return ids.join(',');
 };
 
+const isSameUnionBesidesUndefined = (a: ts.Type, b: ts.Type): boolean => {
+	if (!a.isUnion() || !b.isUnion()) return false;
+	const key = unionMemberSetKey(a);
+	return key !== undefined && key === unionMemberSetKey(b);
+};
+
 /** The name that the annotation at a site gives a type (`buildWrittenNameMap`). */
 type WrittenNameLookup = (type: ts.Type) => string | undefined;
 
@@ -535,12 +556,10 @@ type WrittenNameLookup = (type: ts.Type) => string | undefined;
  * The name under which a module exports an imported or re-exported symbol, the one another file can
  * import: `Bag` for `import {Bag as B}`, and `Public` for `export {Internal as Public}`.
  * `undefined` when no import or export specifier declares the symbol, as for a default or namespace
- * import.
+ * import, and when the name is `default`, as for `import {default as X}`.
  *
  * It stops at the specifier and doesn't follow the alias to the declaration, whose own name
  * (`Internal`) the module may not export.
- *
- * `import {default as X}` gives `default`, which names nothing a reader can look up.
  */
 export const specifierExportedName = (symbol: ts.Symbol): string | undefined => {
 	if (!(symbol.flags & ts.SymbolFlags.Alias)) return undefined;
@@ -549,13 +568,16 @@ export const specifierExportedName = (symbol: ts.Symbol): string | undefined => 
 	// an import binding is the nearer hop when a symbol carries both, and the
 	// only one whose local spelling can differ from what it names
 	const imported = decls.find(ts.isImportSpecifier);
-	if (imported) return (imported.propertyName ?? imported.name).text;
-	return decls.find(ts.isExportSpecifier)?.name.text;
+	const name = imported
+		? (imported.propertyName ?? imported.name).text
+		: decls.find(ts.isExportSpecifier)?.name.text;
+	return name === 'default' ? undefined : name;
 };
 
 /**
  * The name a written type reference is recovered under: the one its module exports
  * (`specifierExportedName`), else the declaration's own, through a default or namespace import too.
+ * A component imported by default has the local name, since its declaration's is svelte2tsx's.
  */
 const referenceNodeName = (
 	node: ts.TypeReferenceNode,
@@ -565,7 +587,10 @@ const referenceNodeName = (
 	if (!symbol) return undefined;
 	const exported = specifierExportedName(symbol);
 	if (exported !== undefined) return exported;
-	return symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol).name : symbol.name;
+	if (!(symbol.flags & ts.SymbolFlags.Alias)) return symbol.name;
+	const { name } = checker.getAliasedSymbol(symbol);
+	if (!isSvelte2tsxInternal(name)) return name;
+	return ts.isIdentifier(node.typeName) ? node.typeName.text : undefined;
 };
 
 /**
@@ -968,12 +993,12 @@ const aliasUnionNode = (type: ts.Type): ts.UnionTypeNode | undefined => {
 };
 
 /**
- * A union's members in written order. A member in `groupNames` is a union whose alias the checker
- * dropped, written whole at that position. `buildUnion` emits it as a reference to the mapped name.
+ * A union's members in written order. A member in `groups` is a union whose alias the checker
+ * dropped, written whole at that position. `buildUnion` emits the mapped reference for it.
  */
 interface WrittenUnionOrder {
 	members: ReadonlyArray<ts.Type>;
-	groupNames: ReadonlyMap<ts.Type, string>;
+	groups: ReadonlyMap<ts.Type, TypeJson>;
 	/** The written node of each member written as itself, for `followWrittenMember`. */
 	writtenNodes: ReadonlyMap<ts.Type, ts.TypeNode>;
 }
@@ -986,10 +1011,11 @@ interface WrittenUnionOrder {
  * A written union that isn't itself a slot is one the checker flattened:
  *
  * - **A bare reference to a union whose alias was dropped** (`Lost | null`) is placed whole, under
- *   the name `writtenReferenceName` gives it. The written reference is the only trace of that
- *   union. All its members have to be slots that aren't placed yet, so it isn't grouped when
- *   `string` absorbed one of them, when a member before it has one (`'a' | Lost | 'c'`), or when an
- *   optional position dropped its own `undefined`.
+ *   the name `writtenReferenceName` gives it. A written form that gives none, such as an import type
+ *   (`import('./a.ts').Lost | null`) or a generic with arguments, has the alias registry's name, or
+ *   isn't grouped where the registry has none. All its members have to be slots that aren't placed
+ *   yet, so it isn't grouped when `string` absorbed one of them, when a member before it has one
+ *   (`'a' | Lost | 'c'`), or when an optional position dropped its own `undefined`.
  * - **Any other union** places its members one by one, in the order its alias writes, else in the
  *   checker's.
  *
@@ -998,7 +1024,8 @@ interface WrittenUnionOrder {
 const orderByWrittenUnion = (
 	unionNode: ts.UnionTypeNode,
 	slots: ReadonlyArray<ts.Type>,
-	checker: ts.TypeChecker
+	checker: ts.TypeChecker,
+	registry: AliasRegistry | undefined
 ): WrittenUnionOrder | undefined => {
 	const slotOf = new Map<ts.Type, ts.Type>();
 	for (const slot of slots) {
@@ -1011,7 +1038,7 @@ const orderByWrittenUnion = (
 	}
 	const ordered: Array<ts.Type> = [];
 	const placed = new Set<ts.Type>();
-	const groupNames = new Map<ts.Type, string>();
+	const groups = new Map<ts.Type, TypeJson>();
 	const writtenNodes = new Map<ts.Type, ts.TypeNode>();
 	const place = (type: ts.Type, node?: ts.TypeNode): boolean => {
 		const slot = slotOf.get(type);
@@ -1027,8 +1054,15 @@ const orderByWrittenUnion = (
 	// places a written alias-lost union as one named group, or declines
 	const placeGroup = (node: ts.TypeNode, type: ts.UnionType): boolean => {
 		if (unionAlias(type) !== undefined) return false;
-		const name = writtenReferenceName(node, type, checker);
+		// a written form that gives no name (such as an import type or a generic
+		// with arguments) has the registry's, as in `recoveredReference`
+		const written = writtenReferenceName(node, type, checker);
+		const entry = written === undefined ? registry?.byType.get(type) : undefined;
+		const name = written ?? entry?.name;
 		if (name === undefined) return false;
+		const group: TypeJson = entry
+			? { kind: 'reference', name, module: entry.module }
+			: { kind: 'reference', name };
 		const leaves: Array<ts.Type> = [];
 		flattenUnionMembers(type.types, leaves);
 		const covered = new Set<ts.Type>();
@@ -1046,7 +1080,7 @@ const orderByWrittenUnion = (
 		}
 		for (const slot of covered) placed.add(slot);
 		ordered.push(type);
-		groupNames.set(type, name);
+		groups.set(type, group);
 		return true;
 	};
 	// guards a recursive alias against revisiting its own declaration
@@ -1083,14 +1117,15 @@ const orderByWrittenUnion = (
 		if (!(slot.flags & ts.TypeFlags.Undefined)) return undefined;
 		ordered.push(slot);
 	}
-	return { members: ordered, groupNames, writtenNodes };
+	return { members: ordered, groups, writtenNodes };
 };
 
 /**
  * A union's members in written order, or `undefined` to keep the checker's. The definition of the
  * union's own alias comes first (`aliasUnionNode`), so it orders every use, inferred ones included.
  * Next is the union written in the annotation at the site. One that doesn't account for every
- * member is passed over (`orderByWrittenUnion`).
+ * member is passed over (`orderByWrittenUnion`), and so is one that is a single group: that would
+ * name the whole union, where `type A = Lost | never` has to keep `A`.
  */
 const writtenUnionMemberTypes = (
 	type: ts.UnionType,
@@ -1099,17 +1134,30 @@ const writtenUnionMemberTypes = (
 ): WrittenUnionOrder | undefined => {
 	const aliasNode = aliasUnionNode(type);
 	if (aliasNode !== undefined) {
-		const ordered = orderByWrittenUnion(aliasNode, unionMemberTypes(type), checker);
+		const ordered = orderByWrittenUnion(
+			aliasNode,
+			unionMemberTypes(type),
+			checker,
+			recovery.registry
+		);
 		// an alias's right-hand side orders its members, but only a site's own
 		// annotation is followed (`followWrittenMember`)
-		if (ordered !== undefined) return { ...ordered, writtenNodes: new Map() };
+		if (ordered !== undefined && ordered.members.length > 1) {
+			return { ...ordered, writtenNodes: new Map() };
+		}
 	}
 	// consulted only past the alias source, so the site map stays unbuilt
 	// wherever aliases answer
 	const site = recovery.writtenUnions?.(type);
 	if (site === undefined) return undefined;
-	const ordered = orderByWrittenUnion(site.node, unionMemberTypes(type), checker);
-	return ordered && site.ambiguous ? { ...ordered, writtenNodes: new Map() } : ordered;
+	const ordered = orderByWrittenUnion(
+		site.node,
+		unionMemberTypes(type),
+		checker,
+		recovery.registry
+	);
+	if (ordered === undefined || ordered.members.length === 1) return undefined;
+	return site.ambiguous ? { ...ordered, writtenNodes: new Map() } : ordered;
 };
 
 /** Moves `null`, then `undefined`, to the end, where the checker prints them. */
@@ -1174,9 +1222,9 @@ const buildUnion = (
 			}
 			continue;
 		}
-		const groupName = written?.groupNames.get(memberType);
-		if (groupName !== undefined) {
-			members.push({ kind: 'reference', name: groupName });
+		const group = written?.groups.get(memberType);
+		if (group !== undefined) {
+			members.push(group);
 			continue;
 		}
 		const writtenMember = recovery.followMembers
@@ -1314,7 +1362,9 @@ const buildTuple = (
 		const writtenElement = writtenElements && writtenTupleElementType(writtenElements[i]!);
 		const usual = buildTypeJson(target, checker, depth + 1, recovery, { dropUndefined });
 		const built =
-			(writtenElement && followedOver(usual, writtenElement, target, checker, recovery)) ?? usual;
+			(writtenElement &&
+				followedOver(usual, writtenElement, target, checker, recovery, dropUndefined)) ??
+			usual;
 		const node: TypeJson = el.rest ? { kind: 'array', element: built } : built;
 		// `name` leads the literal so the wire keys read name-first
 		const name = tupleElementName(el);
@@ -1482,8 +1532,9 @@ const buildTypeJson = (
  * parameter's default, which the checker fills in whether or not the source
  * wrote them (`x: Action` reads as `Action<ActionSpecUnion>`). An argument
  * written equal to its default drops too: the type is the same. Arguments
- * and parameters that don't line up one to one are kept whole. A default that names another
- * parameter (`V = T`) isn't recognized.
+ * and parameters that don't line up one to one are kept whole. A default that is an earlier
+ * parameter (`V = T`) is that parameter's argument. One built from a parameter (`V = T[]`) isn't
+ * recognized.
  *
  * @param params - the generic's own type parameters, in order
  */
@@ -1493,10 +1544,13 @@ const withoutDefaultTypeArgs = (
 	checker: ts.TypeChecker
 ): ReadonlyArray<ts.Type> => {
 	if (!params || params.length !== args.length) return args;
+	const defaultArg = (i: number): ts.Type | undefined => {
+		const type = checker.getDefaultFromTypeParameter(params[i]!);
+		const earlier = type ? params.indexOf(type) : -1;
+		return earlier === -1 ? type : args[earlier];
+	};
 	let end = args.length;
-	while (end > 0 && checker.getDefaultFromTypeParameter(params[end - 1]!) === args[end - 1]) {
-		end--;
-	}
+	while (end > 0 && defaultArg(end - 1) === args[end - 1]) end--;
 	return end === args.length ? args : args.slice(0, end);
 };
 
@@ -1702,9 +1756,10 @@ export const resolveWrittenTypeInfo = (
 		const arrayElement = writtenArrayElement(written);
 		if (arrayElement) {
 			// present where the checker's reading is (`string[]` has no tree),
-			// and where the element alone has one (`C<typeof a>[]`)
-			const element = resolveWrittenTypeInfo(arrayElement, ctx, always);
-			if (!element && !typeInfo) return undefined;
+			// and where the written element is a reference or has structure
+			// (`Name[]`, `C<typeof a>[]`)
+			const element = resolveWrittenTypeInfo(arrayElement, ctx, true);
+			if (!typeInfo && !always && !(element && elementQualifies(element))) return undefined;
 			return written === arrayElement.parent
 				? { kind: 'array', element: element ?? writtenTypeArgInfo(arrayElement, ctx) }
 				: {
@@ -1723,8 +1778,8 @@ export const resolveWrittenTypeInfo = (
 			(entity.name === 'Array' || entity.name === 'ReadonlyArray') &&
 			(typeInfo === undefined || typeInfo.kind === 'array')
 		) {
-			const element = resolveWrittenTypeInfo(writtenArgs[0]!, ctx, always);
-			if (!element && !typeInfo) return undefined;
+			const element = resolveWrittenTypeInfo(writtenArgs[0]!, ctx, true);
+			if (!typeInfo && !always && !(element && elementQualifies(element))) return undefined;
 			const node: TypeJson = {
 				kind: 'array',
 				element: element ?? writtenTypeArgInfo(writtenArgs[0]!, ctx)
@@ -1764,8 +1819,15 @@ export const resolveWrittenTypeInfo = (
 			type.aliasSymbol === entity &&
 			writtenArgs.length === 0 &&
 			(typeInfo?.kind === 'union' || typeInfo?.kind === 'intersection');
-		if (entity.flags & WRITTEN_NAMED_FLAGS && !aliasNamed && isLinkableEntity(entity)) {
-			if (writtenArgs.length > 0) return { kind: 'reference', name, typeArgs: args() };
+		if (
+			entity.flags & WRITTEN_NAMED_FLAGS &&
+			!aliasNamed &&
+			isLinkableEntity(entity, name, checker)
+		) {
+			if (writtenArgs.length > 0) {
+				const reference: TypeJson = { kind: 'reference', name, typeArgs: args() };
+				return always || hasTypeStructure(reference) ? reference : undefined;
+			}
 			return always ? { kind: 'reference', name } : undefined;
 		}
 		// a component's svelte2tsx class name never shows; the written one does
@@ -1784,18 +1846,18 @@ export const resolveWrittenTypeInfo = (
 
 /**
  * Whether a written name is one a reader can look up: its declaration has `export`, is a JSDoc
- * typedef or callback, or is in a Svelte file, a package, or a `.d.ts`. A `@nodocs` declaration
- * doesn't count, nor does a name svelte2tsx generates.
+ * typedef or callback, or is in a Svelte file, a package, or a `.d.ts`, or its module exports it in
+ * a separate `export {A}` or `export default A` (`isExportedSeparately`). A `@nodocs` declaration or
+ * export statement doesn't count, nor does a name svelte2tsx generates.
  *
- * A declaration exported by a separate `export {A}` reads as private.
+ * @param name - the name the output would show, which differs from the declaration's after
+ * `export {A as B}`
  */
-const isLinkableEntity = (entity: ts.Symbol): boolean =>
+const isLinkableEntity = (entity: ts.Symbol, name: string, checker: ts.TypeChecker): boolean =>
 	!isSvelte2tsxInternal(entity.name) &&
 	!!entity.declarations?.some((decl) => {
 		const file = decl.getSourceFile();
-		if (readTags(ts.getJSDocTags(decl)).some((tag) => tag.tagName.text === 'nodocs')) {
-			return false;
-		}
+		if (hasNodocsTag(decl)) return false;
 		return (
 			file.isDeclarationFile ||
 			file.fileName.includes('/node_modules/') ||
@@ -1804,9 +1866,44 @@ const isLinkableEntity = (entity: ts.Symbol): boolean =>
 			isSvelteVirtualPath(file.fileName) ||
 			ts.isJSDocTypedefTag(decl) ||
 			ts.isJSDocCallbackTag(decl) ||
-			(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export) !== 0
+			(ts.getCombinedModifierFlags(decl) & ts.ModifierFlags.Export) !== 0 ||
+			isExportedSeparately(entity, name, file, checker)
 		);
 	});
+
+const hasNodocsTag = (node: ts.Node): boolean =>
+	readTags(ts.getJSDocTags(node)).some((tag) => tag.tagName.text === 'nodocs');
+
+/**
+ * Whether a file exports `entity` from an `export {…}` or `export default A` statement without
+ * `@nodocs`. Under the
+ * declaration's own name, only an export by that name or as `default` counts. Any other name came
+ * through an import, which may be of another module's re-export, so every export counts.
+ */
+const isExportedSeparately = (
+	entity: ts.Symbol,
+	name: string,
+	file: ts.SourceFile,
+	checker: ts.TypeChecker
+): boolean => {
+	const exports = checker.getSymbolAtLocation(file)?.exports;
+	if (!exports) return false;
+	for (const [key, symbol] of exports) {
+		const exported = ts.unescapeLeadingUnderscores(key);
+		if (name === entity.name && exported !== name && exported !== 'default') continue;
+		// `export default 1 + 1` is an export assignment too, but not an alias
+		if (!(symbol.flags & ts.SymbolFlags.Alias)) continue;
+		const statement = symbol.declarations
+			?.map((d) =>
+				ts.isExportSpecifier(d) ? d.parent.parent : ts.isExportAssignment(d) ? d : undefined
+			)
+			.find((d) => d !== undefined);
+		if (statement && !hasNodocsTag(statement) && checker.getAliasedSymbol(symbol) === entity) {
+			return true;
+		}
+	}
+	return false;
+};
 
 /**
  * The kinds of declaration that a written reference names even where the checker reads through
@@ -1826,11 +1923,10 @@ const opaqueWrittenText = (node: ts.TypeNode, checker: ts.TypeChecker): string =
 	while (ts.isQualifiedName(head)) head = head.left;
 	const symbol = checker.getSymbolAtLocation(head);
 	const exported = symbol && specifierExportedName(symbol);
-	// `{default as x}` and a string-named import have no name a query can spell
+	// a string-named import has no name a query can spell
 	if (
 		exported === undefined ||
 		exported === head.text ||
-		exported === 'default' ||
 		!/^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u.test(exported)
 	) {
 		return text;
@@ -1857,6 +1953,24 @@ const writtenArrayElement = (node: ts.TypeNode): ts.TypeNode | undefined => {
 		return (skipParentheses(node.type) as ts.ArrayTypeNode).elementType;
 	}
 	return undefined;
+};
+
+/**
+ * Whether a written array is, at any depth, one of a computed type (`Array<typeof a>`) or of an
+ * object or function type whose checker printing loses a name (`writtenLiteralNode`).
+ */
+const isArrayOfLostText = (node: ts.TypeNode, ctx: WrittenTypeContext): boolean => {
+	const elementNode =
+		writtenArrayElement(node) ??
+		(isWrittenReference(node) && SPELLING_ONLY_NAMES.has(writtenNameNode(node)?.getText() ?? '')
+			? node.typeArguments?.[0]
+			: undefined);
+	if (!elementNode) return false;
+	const element = skipParentheses(elementNode);
+	if (isOpaqueWrittenType(element)) return true;
+	return isWrittenLiteral(element)
+		? writtenLiteralNode(element, ctx.checker.getTypeFromTypeNode(element), ctx) !== undefined
+		: isArrayOfLostText(element, ctx);
 };
 
 type WrittenReference = ts.TypeReferenceNode | ts.ExpressionWithTypeArguments | ts.ImportTypeNode;
@@ -1908,6 +2022,10 @@ const writtenEntitySymbol = (
 	return symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 };
 
+/** Whether a declaration is `import X from` or `import {default as X} from`. */
+const isDefaultImport = (decl: ts.Declaration): boolean =>
+	ts.isImportClause(decl) || (ts.isImportSpecifier(decl) && decl.propertyName?.text === 'default');
+
 /**
  * The name a written reference is given: the one its module exports (`specifierExportedName`), the
  * local name of a default import, else the declaration's own.
@@ -1919,13 +2037,13 @@ const writtenExportedName = (
 ): string => {
 	const nameNode = writtenNameNode(node);
 	const symbol = nameNode && checker.getSymbolAtLocation(nameNode);
-	if (!symbol) return entity.name;
+	if (!symbol) return declaredSymbolName(entity);
 	// a default import names nothing its module exports by name (a Svelte
 	// component's class is svelte2tsx's), so it reads as written
-	if (symbol.declarations?.some(ts.isImportClause) && nameNode && ts.isIdentifier(nameNode)) {
+	if (symbol.declarations?.some(isDefaultImport) && nameNode && ts.isIdentifier(nameNode)) {
 		return nameNode.text;
 	}
-	return specifierExportedName(symbol) ?? entity.name;
+	return specifierExportedName(symbol) ?? declaredSymbolName(entity);
 };
 
 const NOT_FOLLOWED: unique symbol = Symbol('not followed');
@@ -1988,8 +2106,14 @@ const followWrittenAnnotation = (
 ): TypeJson | undefined | typeof NOT_FOLLOWED => {
 	// some sites pass an enclosing annotation as a name-recovery source (a
 	// snippet's parameters, its `Snippet<[…]>`); only the site's own type follows
-	const { target } = optionalWideningTarget(type, checker, optional);
+	const widened = optionalWideningTarget(type, checker, optional);
 	const nodeType = checker.getTypeFromTypeNode(node);
+	// a union with `null` keeps the widening in `widened.target`, so the site's
+	// own type is the one written with the same members
+	const target =
+		widened.dropUndefined && isSameUnionBesidesUndefined(nodeType, type)
+			? nodeType
+			: widened.target;
 	if (nodeType !== type && nodeType !== target) return NOT_FOLLOWED;
 	const written = skipParentheses(node);
 	const ctx: WrittenTypeContext = { checker, aliasRegistry };
@@ -2046,22 +2170,22 @@ const followWrittenAnnotation = (
 		const named = reading();
 		if (named?.kind === 'reference' && named.module !== undefined) return named;
 		const info = resolveWrittenTypeInfo(node, ctx);
-		const flat = printType(target, checker, false).replace(/<\[\]>$/, '');
+		const printed = printType(target, checker, false);
+		const flat = printed.replace(/<\[\]>$/, '');
 		if (info?.kind === 'reference' && !info.typeArgs && info.name === flat) return undefined;
 		if (info || printsAsWritten(target, written, checker)) return info;
 		// a bare reference the flat sibling prints otherwise (`x: A` as
 		// `A<string>`, its default filled in) carries its node, as does an
-		// array of a computed type (`Array<typeof a>`); an array the flat
-		// sibling only spells differently (`Array<string>` as `string[]`) says
-		// nothing more, so stays absent
+		// array whose element the flat sibling expands (`isArrayOfLostText`);
+		// an array it only spells differently (`Array<string>` as `string[]`)
+		// says nothing more, so stays absent
 		const bare = resolveWrittenTypeInfo(node, ctx, true);
-		if (bare?.kind === 'reference') return bare;
-		const element =
-			writtenArrayElement(written) ??
-			(isWrittenReference(written) ? written.typeArguments?.[0] : undefined);
-		return bare?.kind === 'array' && element && isOpaqueWrittenType(skipParentheses(element))
-			? bare
-			: undefined;
+		// (a written `Snippet<[]>` aside, which the flat sibling says as much as)
+		if (bare?.kind === 'reference') {
+			const saysAsMuch = bare.typeArgs && printed !== flat && bare.name === flat;
+			return saysAsMuch && !member ? undefined : bare;
+		}
+		return bare?.kind === 'array' && isArrayOfLostText(written, ctx) ? bare : undefined;
 	}
 	if (isWrittenLiteral(written)) return writtenLiteralNode(written, target, ctx) ?? NOT_FOLLOWED;
 	if (ts.isIntersectionTypeNode(written)) {
@@ -2083,7 +2207,8 @@ const followWrittenMember = (
 	node: ts.TypeNode,
 	type: ts.Type,
 	checker: ts.TypeChecker,
-	recovery: NameRecovery
+	recovery: NameRecovery,
+	optional: boolean
 ): TypeJson | undefined => {
 	// a recursive alias's members are its own written nodes again
 	// (`type R = string | Array<R>`), and a followed member starts its own
@@ -2091,7 +2216,14 @@ const followWrittenMember = (
 	if (followingMembers.has(node)) return undefined;
 	followingMembers.add(node);
 	try {
-		const followed = followWrittenAnnotation(node, type, checker, recovery.registry, false, true);
+		const followed = followWrittenAnnotation(
+			node,
+			type,
+			checker,
+			recovery.registry,
+			optional,
+			true
+		);
 		return followed === NOT_FOLLOWED ? undefined : followed;
 	} finally {
 		followingMembers.delete(node);
@@ -2112,9 +2244,10 @@ const followedOver = (
 	node: ts.TypeNode,
 	type: ts.Type,
 	checker: ts.TypeChecker,
-	recovery: NameRecovery
+	recovery: NameRecovery,
+	optional = false
 ): TypeJson | undefined => {
-	const followed = followWrittenMember(node, type, checker, recovery);
+	const followed = followWrittenMember(node, type, checker, recovery, optional);
 	if (followed === undefined || topName(followed) === topName(built)) return undefined;
 	recovery.followed = true;
 	return followed;
@@ -2220,7 +2353,7 @@ const writtenLiteralNode = (
 						entity &&
 						entity.flags & (WRITTEN_NAMED_FLAGS | ts.SymbolFlags.Value) &&
 						!(entity.flags & ts.SymbolFlags.TypeParameter) &&
-						!isLinkableEntity(entity)
+						!isLinkableEntity(entity, (symbol && specifierExportedName(symbol)) ?? id.text, checker)
 					) {
 						found = true;
 					}
@@ -2237,6 +2370,14 @@ const writtenLiteralNode = (
 		if (!ts.isIdentifier(entity)) return false;
 		const symbol = checker.getSymbolAtLocation(entity);
 		return !!symbol?.declarations?.some(ts.isNamespaceImport);
+	};
+	// a written name, or the declaration's own for the `default` of a module
+	const spelledName = (id: ts.Identifier): string => {
+		const symbol = id.text === 'default' ? checker.getSymbolAtLocation(id) : undefined;
+		if (!symbol) return id.text;
+		return declaredSymbolName(
+			symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol
+		);
 	};
 	// the name the checker gives a computed subtype, when it prints one
 	const checkerName = (sub: ts.TypeNode): string | undefined => {
@@ -2283,7 +2424,11 @@ const writtenLiteralNode = (
 			// an import type reads as the name its module exports, as a reference
 			// does (`import('./a.ts').A` as `A`), never by its relative path
 			if (ts.isImportTypeNode(n) && !n.isTypeOf && n.qualifier) {
-				const name = ts.isQualifiedName(n.qualifier) ? n.qualifier.right.text : n.qualifier.text;
+				const name = spelledName(ts.isQualifiedName(n.qualifier) ? n.qualifier.right : n.qualifier);
+				if (isSvelte2tsxInternal(name)) {
+					declined = true;
+					return n;
+				}
 				if (!printsName(n, name)) lost.push(name);
 				const visited = ts.visitEachChild(n, visit, context);
 				return factory.createTypeReferenceNode(name, visited.typeArguments);
@@ -2303,20 +2448,29 @@ const writtenLiteralNode = (
 					}
 				}
 				const nameNode = ts.isQualifiedName(n.typeName) ? n.typeName.right : n.typeName;
-				const text = nameNode.text;
-				if (isSvelte2tsxInternal(text) || (isJsdoc && JSDOC_REMAPPED_NAMES.has(text))) {
-					declined = true;
-					return n;
-				}
+				const text = spelledName(nameNode);
 				const symbol = checker.getSymbolAtLocation(nameNode);
 				const entity =
 					symbol && symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol;
 				const exported =
 					symbol && ts.isIdentifier(n.typeName) ? specifierExportedName(symbol) : undefined;
 				const name = exported ?? text;
+				if (
+					isSvelte2tsxInternal(text) ||
+					(isJsdoc && JSDOC_REMAPPED_NAMES.has(text)) ||
+					// a string-named import has no name a type can spell
+					!FLAT_NAME_MATCHER.test(name)
+				) {
+					declined = true;
+					return n;
+				}
 				if (!SPELLING_ONLY_NAMES.has(name) && !printsName(n, name)) {
 					lost.push(name);
-					if (entity && entity.flags & WRITTEN_NAMED_FLAGS && !isLinkableEntity(entity)) {
+					if (
+						entity &&
+						entity.flags & WRITTEN_NAMED_FLAGS &&
+						!isLinkableEntity(entity, name, checker)
+					) {
 						declined = true;
 						return n;
 					}
