@@ -8,6 +8,9 @@
  * import {modules, diagnostics} from 'virtual:svelte-docinfo';
  * ```
  *
+ * Empty arrays and `false` flags are left out of `modules` (see `AnalyzeResultJsonWire`).
+ * `parseAnalyzeResult` restores them.
+ *
  * For its types, add this to `app.d.ts`:
  *
  * ```ts
@@ -16,30 +19,14 @@
  *
  * In dev the plugin keeps one `AnalysisSession` and passes it the files that change, in batches
  * (`hmrDebounceMs`). When the output differs, it invalidates the virtual module in every
- * environment that loaded it, and reloads the page if the browser loaded it. The module is data
- * that its importers compute values from, so there is no update in place.
+ * environment that loaded it, and reloads the page if the browser loaded it.
  *
  * Dev output should match a fresh build of the same tree, so only the files that discovery selects
  * become modules. An edit to any other file the session owns only refreshes what the checker sees.
- * A file that appears runs discovery again.
+ * A new source file runs discovery again.
  *
- * Each start stores its output under Vite's `cacheDir`. A later start that watches nothing (a build,
- * or a server with `server.watch: null`, as `vitest run` has) takes it when everything the analysis
- * read is as it was (`analysis-cache.ts`). A start that watches always analyzes, since it needs the
- * session. So does one with a function among its options, `exclude` and `declarationFileRoots` aside,
- * and an analysis that logged a warning isn't stored, or the next start wouldn't log it.
- *
- * These rules cover the dev server's lifecycle:
- *
- * - Dev uses only the server APIs that Vite 6 added per environment, so it gives no warning under
- *   Vite's `future` flags. `configureServer` throws when `server.environments` is missing.
- * - The plugin serves one server at a time. `configureServer` only records a server. The
- *   `buildStart` of its client environment adopts it, once the server starts.
- * - When a restart reuses the plugin object and fails before the new server starts, the plugin
- *   stays on the old server, which Vite keeps running. Watcher events from a server that was never
- *   adopted are dropped.
- * - `buildEnd` disposes only the session that its own environment's `buildStart` created. A
- *   middleware-mode restart runs the new `buildStart` before the old `buildEnd`.
+ * Dev needs Vite 6 or later (`configureServer` throws without it), and a plugin object serves one
+ * dev server at a time.
  *
  * @example
  * ```ts
@@ -94,7 +81,10 @@ const RESOLVED_VIRTUAL_ID = '\0virtual:svelte-docinfo';
 /** Stable resolver identity for Vite's plugin-container resolver in dev mode. */
 const VITE_DEV_IDENTITY = 'vite-plugin-container';
 
-/** An option that can't be used throws at startup, with a message that says why. */
+/**
+ * Startup throws on `discovery: 'exports'` with `include`, on a source path or `include` pattern
+ * outside `projectRoot`, and on a tsconfig that can't be loaded.
+ */
 export interface VitePluginSvelteDocinfoOptions {
 	/**
 	 * The project's root directory, which every other path and pattern here is relative to. A
@@ -107,10 +97,12 @@ export interface VitePluginSvelteDocinfoOptions {
 	 */
 	projectRoot?: string;
 	/**
-	 * Globs for the files to analyze, relative to `projectRoot`, or absolute inside it. Files they
-	 * match outside `sourceOptions.sourcePaths` are documented too, since the directory each
-	 * pattern starts from joins those paths. That can change the module paths, which are relative
-	 * to the directory the source paths share.
+	 * Globs for the files to analyze, relative to `projectRoot`, or absolute inside it.
+	 *
+	 * The directory each pattern starts from joins `sourceOptions.sourcePaths`. That can change the
+	 * module paths, which are relative to the directory the source paths share. With
+	 * `sourceOptions.sourceRoot` set, they stay relative to it, and a pattern that starts outside it
+	 * throws.
 	 *
 	 * Left out, `discovery` decides which files are found.
 	 */
@@ -128,24 +120,24 @@ export interface VitePluginSvelteDocinfoOptions {
 	 * empty.
 	 *
 	 * It also stops the search for files that discovery leaves out, such as those in `internal/`.
-	 * Types taken from a component there are then `any`, a re-export of one has no props, and in
-	 * dev an edit to such a file goes unnoticed. No diagnostic says so.
+	 * Types taken from a component there can then be lost, often to `any`, a re-export of one has no
+	 * props, and in dev an edit to such a file goes unnoticed. No diagnostic says so.
 	 *
-	 * @default `true`
+	 * @default true
 	 */
 	resolveDependencies?: boolean;
 	/**
 	 * How to find the source files: from package.json `exports`, by glob, or from `exports` with a
 	 * glob when that finds none (see `Discovery`).
 	 *
-	 * @default `'auto'`
+	 * @default 'auto'
 	 */
 	discovery?: Discovery;
 	/**
 	 * The build output's directory, which package.json `exports` paths are mapped back from. It's
 	 * relative to `projectRoot`, or absolute inside it. Discovery by glob doesn't use it.
 	 *
-	 * @default `'dist'`
+	 * @default 'dist'
 	 */
 	distDir?: string;
 	/**
@@ -167,7 +159,7 @@ export interface VitePluginSvelteDocinfoOptions {
 	 *
 	 * An edit to the tsconfig takes effect when the dev server restarts.
 	 *
-	 * @default `'tsconfig.json'`
+	 * @default 'tsconfig.json'
 	 */
 	tsconfig?: string | false;
 	/** Compiler options merged over the tsconfig's (see `LoadTsconfigOptions.compilerOptions`). */
@@ -183,14 +175,18 @@ export interface VitePluginSvelteDocinfoOptions {
 	 * that files saved together are analyzed together. The wait starts at the first change, and
 	 * later ones don't extend it.
 	 *
-	 * @default `100`
+	 * @default 100
 	 */
 	hmrDebounceMs?: number;
 	/**
-	 * Whether a start that watches nothing, such as a build or a `vitest run`, can take the output
-	 * of an earlier one when nothing it was made from has changed. It's kept in Vite's `cacheDir`.
+	 * Whether a build, or a server that watches nothing such as `vitest run`'s, can take the output
+	 * that an earlier start kept in Vite's `cacheDir`, when nothing it was made from has changed.
 	 *
-	 * @default `true`
+	 * A function for `rootFileNames` or `sourceOptions.getAnalyzerType` turns this off, other than
+	 * `declarationFileRoots` and `getDefaultAnalyzer`. An analysis that logged a warning or an error
+	 * isn't kept, or the next start wouldn't log it.
+	 *
+	 * @default true
 	 */
 	cache?: boolean;
 }
@@ -198,12 +194,10 @@ export interface VitePluginSvelteDocinfoOptions {
 /**
  * Creates the plugin that serves a project's analysis as `virtual:svelte-docinfo`.
  *
- * A build analyzes when it starts. The dev server analyzes when it starts, then again as
- * source files change, and reloads the page when the output does. A page that gets the data only
- * from the server isn't reloaded.
+ * In dev the page reloads when the output changes, if the browser has loaded the module.
  *
- * A problem in a source file, such as a component that doesn't parse, doesn't fail the build or the
- * dev server. It is reported in the virtual module's `diagnostics`.
+ * A component that doesn't parse doesn't fail the analysis. It is reported in the virtual module's
+ * `diagnostics`. A syntax error in a TypeScript file isn't reported.
  */
 const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => {
 	const {
@@ -229,10 +223,10 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	 * The dev server that the session serves: resolving imports, invalidating, and reloading go
 	 * through it. `null` in a build.
 	 *
-	 * `configureServer` only records a server as `pendingServer`. The `buildStart` of its client
-	 * environment adopts it here, which runs when the server starts (in middleware mode during
-	 * creation, otherwise at `listen`) or on the first resolve through that environment, whichever
-	 * comes first.
+	 * `configureServer` records a server as `pendingServer` without switching to it. The
+	 * `buildStart` of its client environment adopts it here, which runs when the server starts (in
+	 * middleware mode during creation, otherwise at `listen`) or on the first resolve through that
+	 * environment, whichever comes first.
 	 *
 	 * Adopting in `configureServer` would break a restart that fails. A restart that reuses this
 	 * plugin builds the new server before it closes the old one. When a later plugin's
@@ -262,9 +256,9 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	let sessionEnvironment: Environment | null = null;
 
 	/**
-	 * The diagnostics of the last discovery pass, which runs at the start and when a file appears.
-	 * They are kept here because the session doesn't know of discovery: it takes the files that the
-	 * plugin passes it.
+	 * The diagnostics of the last discovery pass, which runs at the start and when a source file
+	 * appears. They are kept here because the session doesn't know of discovery: it takes the files
+	 * that the plugin passes it.
 	 */
 	let discoveryDiagnostics: Array<Diagnostic> = [];
 
@@ -292,8 +286,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 
 	// In-flight analysis tracking
 	// Initial analysis runs once in buildStart; HMR flushes run on debounce.
-	// `load()` awaits both so we never serve stale JSON to a freshly-importing
-	// module.
+	// `load()` awaits both, so an import during one gets its result.
 	let initialPromise: Promise<void> | null = null;
 	let hmrFlushPromise: Promise<void> | null = null;
 	const waitInflight = async (): Promise<void> => {
@@ -310,16 +303,16 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	 * Paths with an `add` event not yet acted on, the event that can change what discovery selects
 	 * (see `flushBatch`). A path is recorded when the event fires, not when its read lands: a
 	 * `change` arriving during the read supersedes the content, and the file is no less new for it.
-	 * A path leaves when a flush carries its content, or on its `unlink`.
+	 * A path leaves when a flush carries its content, or when the file or the session is gone.
 	 */
 	const pendingAdds = new Set<string>();
 
 	let eventSeqCounter = 0;
 	/**
 	 * The number of the latest watcher event for each path. A handler that reads the file takes the
-	 * number first, and drops what it read if a newer event has come in since. Without this, an
+	 * number first, and drops what it read if a newer event has been counted since. Without this, an
 	 * `unlink` that arrives during a `change`'s read is lost when the read lands with the content
-	 * of a file that is gone.
+	 * of a file that is gone. The `unlink` of a file the session doesn't own isn't counted.
 	 */
 	const eventSeqs = new Map<string, number>();
 	const stampEvent = (path: string): number => {
@@ -352,15 +345,9 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		modules: ReadonlyArray<unknown>,
 		queryDiagnostics: ReadonlyArray<Diagnostic>
 	): boolean => {
-		// `JSON.stringify([], compactReplacer)` returns the JS `undefined` because
-		// the replacer strips empty arrays — we embed the JSON into a template
-		// literal where that would interpolate as the literal text `"undefined"`,
-		// so handle the empty-modules case explicitly.
+		// `compactReplacer` gives `undefined` for an empty array at the root
 		const newModulesJson = modules.length === 0 ? '[]' : JSON.stringify(modules, compactReplacer);
-		// Pull cumulative ingest diagnostics from the session — every owned
-		// entry's `ingestDiagnostics` are walked there. Discovery diagnostics
-		// don't pass through the session (file discovery happens before ingest),
-		// so we maintain those separately and merge at publish time.
+		// the session has no discovery diagnostics (see `discoveryDiagnostics`)
 		const ingest = session ? session.allIngestDiagnostics() : [];
 		const merged: Array<Diagnostic> = [...ingest, ...discoveryDiagnostics, ...queryDiagnostics];
 		const newDiagnosticsJson = JSON.stringify(merged);
@@ -404,8 +391,8 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	 * context, such as an `internal/` module that a public one imports. A context file emits no
 	 * module, but its types reach the output of those that do.
 	 *
-	 * A context file created after its importer was last ingested is owned from the importer's next
-	 * change, since the dev resolver doesn't cache misses (see
+	 * A context file that fails `isSource`, created after its importer was last ingested, is owned
+	 * from the importer's next change, since the dev resolver doesn't cache misses (see
 	 * `AnalysisSessionOptions.contextClosure`). Until then its events are dropped.
 	 */
 	const isWatchedFile = (file: string): boolean =>
@@ -416,8 +403,8 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	 * module. Everything else it owns is context.
 	 *
 	 * The session takes a file's role from each call (`SetFileOptions.context`), so the plugin has
-	 * to remember it. Otherwise an edit to a context file would turn it into a module, which a cold
-	 * build of the same tree wouldn't have.
+	 * to remember it. Otherwise an edit to a context file that passes `isSource` would turn it
+	 * into a module, which a cold build of the same tree wouldn't have.
 	 */
 	let inputIds: Set<string> = new Set();
 
@@ -453,8 +440,8 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	};
 
 	/**
-	 * The first analysis, run by `buildStart`: from the cache when nothing watches, else through a
-	 * new session.
+	 * The first analysis, run by `buildStart`: from the cache when nothing watches and the entry
+	 * still holds, else through a new session.
 	 *
 	 * @param resolver - `undefined` for the session's default
 	 */
@@ -570,9 +557,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 		// not), so ask again. "Appeared" is an `add` event — whether or not the
 		// session owns the file yet, since the closure can ingest a new file as
 		// context before its event arrives, when an importer's edit lands
-		// first — or, failing that, a file the session has never seen, which
-		// covers an add whose read failed. The pass re-reads the tree, but an
-		// edit to a file the session knows never triggers it.
+		// first — or, failing that, a file the session doesn't own.
 		const appeared = changed.filter(
 			(f) => !inputIds.has(f.id) && (addedIds.has(f.id) || !current.has(f.id))
 		);
@@ -620,8 +605,6 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			(inputIds.has(file.id) ? toAdd : toRefresh).push(file);
 		}
 
-		// Apply deletions first so re-adds (rare but possible: unlink+add same
-		// path within one debounce window) work correctly.
 		for (const path of toDelete) {
 			await current.deleteFile(path);
 			if (session !== current) return;
@@ -641,9 +624,6 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 
 		if (!anyChanged) return;
 
-		// `updateOutputFromQuery` pulls the cumulative ingest diagnostics from
-		// `session.allIngestDiagnostics()` itself — no per-batch survival
-		// tracking needed at the plugin layer.
 		const result = current.query({ onDuplicates, log: logger ?? undefined });
 		const updated = updateOutputFromQuery(result.modules, result.diagnostics);
 		if (updated) invalidateAndReload();
@@ -735,24 +715,14 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			} else if (server) {
 				sessionResolver = viteDevResolver;
 			} else {
-				// Build mode: resolve via the session's TS-based default
-				// (`createDefaultResolver`, reached by leaving `resolveImport`
-				// undefined) rather than Rollup's `this.resolve`. `this.resolve`
-				// mutates the active build's module graph, so resolving a bare
-				// package specifier from the analyzed source — e.g. `vite`,
-				// imported (type-only) by this module — pulls the whole
-				// toolchain (vite → rollup → esbuild) into the client bundle.
-				// It tree-shakes away, but floods the log with "externalized for
-				// browser" warnings. `ts.resolveModuleName` is side-effect-free
-				// and honors tsconfig `paths` and package.json `imports` (e.g.
-				// `#lib/*`), which covers internal dependency edges. Node builtins
-				// are already filtered before the resolver (see `session.ts`).
+				// Build mode: leaving `resolveImport` undefined gives the session's
+				// TS-based default (`createDefaultResolver`), which honors tsconfig
+				// `paths` and package.json `imports`.
 				sessionResolver = undefined;
 			}
 
-			// Recreate session on each buildStart so `vite build --watch` cycles
-			// get a fresh LS — the document registry across builds isn't a
-			// guaranteed-stable contract from Vite's side.
+			// `vite build --watch` runs this for each rebuild, and no watcher events
+			// reach a session there, so each one starts from the files on disk.
 			session?.dispose();
 			session = null;
 			sessionEnvironment = this.environment;
@@ -763,11 +733,12 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 			await initialPromise;
 		},
 
-		// Releases the session's language service. In dev, Vite runs this once
-		// (for the client environment) when the server closes, middleware mode
-		// included, where there's no `httpServer` to listen on. In build mode
-		// (no `server`) it runs after the bundle's `load` calls, and
-		// `buildStart` creates a fresh session for a `--watch` rebuild.
+		// Releases the session's language service. In dev, Vite runs this for the
+		// client environment when the server closes (for each one under
+		// `server.perEnvironmentStartEndDuringDev`), middleware mode included,
+		// where there's no `httpServer` to listen on. In build mode (no `server`)
+		// it runs after the bundle's `load` calls, and `buildStart` creates a fresh
+		// session for a `--watch` rebuild.
 		buildEnd() {
 			// Dispose only the session this environment's `buildStart` created: a
 			// middleware-mode restart that reuses this plugin runs the new server's
@@ -784,14 +755,14 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 
 		async load(id) {
 			if (id !== RESOLVED_VIRTUAL_ID) return undefined;
-			// Wait for any in-flight analysis (initial or HMR-triggered) so we
-			// never serve stale JSON to a freshly-importing module.
 			await waitInflight();
 			return buildModuleCode();
 		},
 
 		configureServer(devServer) {
-			// `server.environments` arrived in Vite 6; dev touches nothing else
+			// `server.environments` arrived in Vite 6. For modules, resolving, and
+			// reloading, dev uses these per-environment APIs, which give no warning
+			// under Vite's `future` flags.
 			if (!devServer.environments) {
 				throw new Error('svelte-docinfo: the Vite plugin requires Vite 6 or later');
 			}
@@ -862,8 +833,9 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 				if (!adoptedServers.has(devServer)) return;
 				const file = toPosixPath(rawFile);
 				pendingAdds.delete(file);
-				// Use session.has() as the gate: paths outside source paths were
-				// never owned, so nothing to do.
+				// TODO: this also drops the `unlink` of a new file whose `add` isn't
+				// ingested yet. If its content was read, the session then ingests a file that
+				// is gone, and what imports it takes its types.
 				if (!session?.has(file)) return;
 				stampEvent(file);
 				enqueueChange(file, null);

@@ -166,9 +166,9 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
 - **Overloads** — every public signature with its own JSDoc (`extractOverloads`);
   `@param`/`@returns` flow to their overload, and the primary overload (the one the
   member's docs come from, by identity) documents the symbol. Symbol-scope tags on another
-  overload warn `misplaced_tag`; borrowed signatures (`m: typeof g`) have no primary and
-  warn nothing. A documented implementation is hidden, as TS hides it, and warns
-  `implementation_doc_hidden`. JS `@overload` (`jsdocOverloadSignatures`) documents like a
+  overload warn `misplaced_tag`; signatures from the parent's type, borrowed (`m: typeof g`)
+  or written in it (`m: {(a: A): B}`), have no primary and warn nothing. A documented
+  implementation is hidden, as TS hides it, and warns `implementation_doc_hidden`. JS `@overload` (`jsdocOverloadSignatures`) documents like a
   TS overload, on functions, arrows, methods, and constructors, never accessors.
 - **Merged value+type symbols** — `const Foo = z.strictObject(...)` +
   `type Foo = z.infer<typeof Foo>` documents the type (`selectDeclarationNode`), with
@@ -334,8 +334,9 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   and the envelope schemas `AnalyzeResultJson`/`AnalyzeResultJsonWire` with
   `parseAnalyzeResult`.
 - `vite.ts` — default export `svelteDocinfo`, serving `virtual:svelte-docinfo`. Vite 6+,
-  per-environment dev APIs only; one dev server at a time. The module TSDoc owns the
-  lifecycle and restart policy; `vite.dev.test.ts` drives real middleware-mode servers.
+  one dev server at a time. The comments on `server` and `adoptedServers` in the
+  plugin's body own the lifecycle and restart policy; `vite.dev.test.ts` drives real
+  middleware-mode servers.
   - Hooks: `configResolved`, `buildStart`, `buildEnd` (disposes the session),
     `resolveId`/`load`, `configureServer` (watch plus debounced re-analysis, gated on
     `isSource(file) || session.has(file)`).
@@ -629,7 +630,8 @@ shared doc fields (`docFields` in `types.ts`); `ParameterJson` carries none of `
 - **Class visibility** — public and protected in, `private` (a JS `@private` too) and `#`
   out, by one rule (`isPrivateMemberDeclaration`) for the class and any structural alias
   over it. Getters and setters merge by name, and a pair with either side private is out
-  whole.
+  whole. Two JS gaps let an alias list a private member (the `TODO`s in
+  `isPrivateMemberDeclaration` and `isPrivateProperty`).
 - **`defaultValue`** — verbatim author text (initializer, `@default`, or a parameter's
   `@param [b=0]`), quotes included.
 - **`sourceLine`** — synthesized aliases carry the local export specifier's line; Svelte

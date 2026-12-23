@@ -181,7 +181,8 @@ svelteDocinfo({
 		<p>
 			Nothing is kept from an analysis that logged a warning, or with a function for
 			<code>rootFileNames</code> (other than <code>declarationFileRoots</code>) or
-			<code>getAnalyzerType</code>. Set <code>cache: false</code> to turn it off.
+			<code>getAnalyzerType</code> (other than <code>getDefaultAnalyzer</code>). Set
+			<code>cache: false</code> to turn it off.
 		</p>
 	</TomeSection>
 
@@ -189,8 +190,8 @@ svelteDocinfo({
 		<TomeSectionHeader text="Dev behavior" />
 		<p>
 			Options are validated when Vite resolves its config, so a bad one (like
-			<Code lang="ts" inline content="discovery: 'exports'" /> with <code>include</code>, or a path
-			outside the project root) fails at startup.
+			<Code lang="ts" inline content="discovery: 'exports'" /> with <code>include</code>, or a
+			source path or <code>include</code> pattern outside the project root) fails at startup.
 		</p>
 		<p>
 			In dev the plugin watches the source files and the files they import, re-analyzes

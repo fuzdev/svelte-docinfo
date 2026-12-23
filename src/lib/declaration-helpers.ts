@@ -48,8 +48,7 @@ export const compactReplacer = (key: string, value: unknown): unknown =>
  * The name of a declaration or member with its generic parameters, their modifiers, constraints,
  * and defaults included (`Box<T extends string = 'a'>`).
  *
- * A default export's name is `'default'`. For another label, check for that name before calling
- * this.
+ * A default export is named `'default'`, except a component, which is named after its file.
  *
  * @example
  * ```ts
@@ -121,10 +120,7 @@ export const generateImport = (
 		return `import ${binding} from '${specifier}';`;
 	}
 
-	// A merged value+type symbol is importable as a runtime value — `import
-	// type` would break value use (`Foo.parse(...)` on a schema/type pair).
-	// Absent `mergedValue` (wire-form input with the default stripped) means
-	// not merged, so the type-only rendering is safe.
+	// `mergedValue` is absent, not `false`, where the defaults weren't restored
 	const typeOnly =
 		(declaration.kind === 'type' || declaration.kind === 'interface') && !declaration.mergedValue;
 	return `${typeOnly ? 'import type' : 'import'} {${declaration.name}} from '${specifier}';`;
