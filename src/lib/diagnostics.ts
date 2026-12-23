@@ -225,7 +225,10 @@ export interface ClassMemberDiagnosticInput extends s.SchemaObjectInput<
 const SveltePropDiagnosticEntries = diagnosticEntries({
 	kind: s.literal('svelte_prop_failed'),
 	componentName: s.string,
-	/** Name of the prop, or of the props type when `$props()` couldn't be resolved. */
+	/**
+	 * Name of the prop, or the text of the `$props()` type when that couldn't be resolved, cut at
+	 * 80 characters with a `…`.
+	 */
 	propName: s.string
 });
 /** @nodocs */
@@ -236,17 +239,19 @@ export interface SveltePropDiagnosticSchema extends s.Schema<
 	typeof SveltePropDiagnosticEntries
 > {}
 /**
- * Some or all of a component's props couldn't be read. A type name that doesn't exist isn't
- * reported: TypeScript reads it as `any`. `message` says which of these happened:
+ * Some or all of a component's props couldn't be read. `message` says which of these happened:
  *
  * - TypeScript threw on one prop's type. The prop stays, usually with the type `any`.
- * - TypeScript threw on the type of `$props()`, written as a plain name. The component documents no
- *   props.
+ * - The type of `$props()` doesn't resolve, as when a name in it doesn't exist or is imported from a
+ *   missing file, or TypeScript threw on it. The component documents no props. The position is the
+ *   type's.
  * - A legacy component's props type couldn't be found in what svelte2tsx generated. It documents no
- *   props, and there is one diagnostic for each `export let`, at its line. A space in a closing
- *   `</script >` causes this.
+ *   props, and there is one diagnostic for each `export let`, at its line.
  * - TypeScript threw on the type of `children`, so `acceptsChildren` can be `false` when it
  *   shouldn't be.
+ *
+ * One missing name in a larger type can go unreported. `Omit<Missing, 'a'>` gives no props and no
+ * diagnostic, and a prop whose own type is missing gives none either.
  *
  * Nothing is marked `partial`. In the first case the position is absent when the prop is declared
  * outside the component, as in an imported props type.

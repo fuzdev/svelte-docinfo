@@ -4,7 +4,7 @@
 		{
 			"name": "ReexportsExternalPackage",
 			"kind": "component",
-			"sourceLine": 9
+			"sourceLine": 1
 		}
 	],
 	"externalReExports": [

@@ -3,14 +3,14 @@
  * virtual that doesn't say what the analyzer needs yields no props and a
  * `svelte_prop_failed` per export, never a guess.
  *
- * Most of these shapes are ones svelte2tsx doesn't write, so the virtual is
- * doctored (`analyzeDoctored`) to stand in for a version that does:
+ * These shapes are ones svelte2tsx doesn't write for the component, so the
+ * virtual is doctored (`analyzeDoctored`) to stand in for a version that does:
  *
  * 1. the props anchor — a `$$render` return whose `props` value or written
  *    type isn't recognized
  * 2. the mode reading — a `bindings` value that says neither legacy nor runes,
  *    for the props and for the default slot
- * 3. exports svelte2tsx didn't read — the one refusal a real source reaches
+ * 3. exports svelte2tsx didn't read — an empty `props` value
  *
  * What a recognized legacy component documents is in
  * `analyze.legacy-components.test.ts`.
@@ -21,12 +21,8 @@ import type ts from 'typescript';
 
 import { byKind } from '#lib/diagnostics.ts';
 
-import { findComponent, lineOf } from './test-helpers.ts';
-import {
-	analyzeDoctored,
-	analyzeTestProject,
-	type DoctoredAnalysis
-} from './test-module-helpers.ts';
+import { lineOf } from './test-helpers.ts';
+import { analyzeDoctored, type DoctoredAnalysis } from './test-module-helpers.ts';
 
 /**
  * Assert no props, and one `svelte_prop_failed` per name and nothing else,
@@ -215,72 +211,43 @@ describe('legacy render classification', () => {
 });
 
 describe('legacy exports svelte2tsx did not read', () => {
-	// The scan reads exports svelte2tsx doesn't: Svelte's parser, and so
-	// `findScriptTags`, take a closing tag with whitespace before its `>`,
-	// while svelte2tsx's own tag matcher skips the whole script and writes an
-	// empty props value. Markup above the script so original and virtual lines
-	// can't coincide.
+	// The scan has exports and the virtual's props value is empty, as svelte2tsx
+	// writes it when it reads another script than Svelte does. Markup above the
+	// script so original and virtual lines can't coincide.
 	const SOURCE = `<div>text1</div>
 
 <script>
 	export let a = 1;
 	/** @type {string} */
 	export let b;
-</script >
+</script>
 `;
 	const TS_SOURCE = `<div>text1</div>
 
 <script lang="ts">
 	export let a = 1;
 	export let b: string;
-</script >
+</script>
 `;
-	// the JS form of the empty value is a JSDoc cast on `({})`
-	const EMPTY_VALUE = '/** @type {Record<string, never>} */ ({})';
-	const TS_EMPTY_VALUE = '{} as Record<string, never>';
 
-	/** Analyze `source`, asserting the premise: the scan has exports to read, and svelte2tsx found none. */
-	const analyzeProbe = (
-		source: string,
-		emptyValue: string,
-		content?: (content: string) => string
-	): DoctoredAnalysis => {
-		const result = analyzeDoctored('LegacyUnreadProbe', source, { content });
-		assert.include(result.transformed.scriptTags?.[0]?.content, 'export let a');
-		assert.include(result.transformed.content, `props: ${emptyValue}`);
-		return result;
-	};
+	/** Replace the props value of the `$$render` return. */
+	const withPropsValue =
+		(value: string) =>
+		(content: string): string =>
+			content.replace(
+				/return \{ props: [^]*?, exports: /,
+				() => `return { props: ${value}, exports: `
+			);
 
-	test('an untyped component yields no props and one failure per export', () => {
-		const result = analyzeProbe(SOURCE, EMPTY_VALUE);
-		assertRefused(result, SOURCE, ['a', 'b']);
-		// the message names the cause a user can act on
-		assert.include(result.diagnostics[0]!.message, '</script >');
-	});
-
-	test('a typed component yields no props and one failure per export', () => {
-		assertRefused(analyzeProbe(TS_SOURCE, TS_EMPTY_VALUE), TS_SOURCE, ['a', 'b']);
-	});
-
-	test('an unrecognized mode refuses the same way', () => {
-		const result = analyzeProbe(SOURCE, EMPTY_VALUE, (content) =>
-			content.replace('bindings: ""', 'was: ""')
-		);
-		assertRefused(result, SOURCE, ['a', 'b']);
-	});
-
-	test('a runes component closed the same way has no props and no failure', async () => {
-		// svelte2tsx reads no script, so there's no `$props()` to anchor on, and
-		// the scan finds no `export let` to report
-		const { modules, diagnostics } = await analyzeTestProject({
-			'src/lib/Comp.svelte': `<script lang="ts">
-	let { a }: { a: string } = $props();
-</script >
-<div>{a}</div>
-`
+	test.each([
+		['a JSDoc cast', SOURCE, '/** @type {Record<string, never>} */ ({})'],
+		['a cast', TS_SOURCE, '{} as Record<string, never>'],
+		['a bare object, as beside $$props', SOURCE, '{}']
+	])('%s of nothing yields no props and one failure per export', (_, source, value) => {
+		const result = analyzeDoctored('LegacyUnreadProbe', source, {
+			content: withPropsValue(value)
 		});
-		assert.deepStrictEqual(findComponent(modules).props, []);
-		assert.deepStrictEqual(diagnostics, []);
+		assertRefused(result, source, ['a', 'b']);
 	});
 });
 
@@ -326,11 +293,13 @@ describe('legacy refusal diagnostic fields', () => {
 
 <script lang="ts">
 	export let a: string;
-</script >
+</script>
 `;
 
 	test('the refusal is a warning whose message names the prop and the component', () => {
-		const { diagnostics } = analyzeDoctored('LegacyRefusalFieldsProbe', SOURCE);
+		const { diagnostics } = analyzeDoctored('LegacyRefusalFieldsProbe', SOURCE, {
+			content: (content) => content.replace('bindings: ""', 'was: ""')
+		});
 		const [failure] = byKind(diagnostics, 'svelte_prop_failed');
 		assert.ok(failure);
 		assert.strictEqual(diagnostics.length, 1);

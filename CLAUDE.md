@@ -261,8 +261,9 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   (`resolveRunesPropsAnchor`, `resolveExportLetPropsAnchor`); snippet helpers;
   `remapVirtualDiagnosticPositions`.
 - `svelte-scripts.ts` (`@internal`, not in the barrel) — `findScriptTags`,
-  `scanScriptTags`, `isModuleScript`, `findHtmlComments` (skips script and style text),
-  `blankVerbatimContent`.
+  `scanScriptTags`, `isModuleScript`, `findHtmlComments` (skips script and style text,
+  attribute values, and expressions), `blankVerbatimContent`, `toSvelte2tsxSource` (the copy
+  svelte2tsx reads).
 - `svelte-legacy.ts` (`@internal`, not in the barrel) — `scanLegacyExports`,
   `resolveLegacyPropsAnchor`.
 - `svelte-css.ts` (`@internal`, not in the barrel) — `analyzeComponentCss` (every
@@ -424,7 +425,7 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
   sees; the raw `.svelte` never reaches the LS. `.svelte` imports map to virtuals via
   `resolveSvelteVirtualSpecifier`. `<script module>` exports analyze through the virtual,
   with svelte2tsx internals filtered (`isSvelte2tsxGeneratedExport`) and positions
-  remapped to the original source, with the exceptions `analyzeSvelteModule` names.
+  remapped to the original source.
 - **Script tags** — only a top-level `<script>` is the instance or module script, as in
   Svelte. `findScriptTags` (`svelte-scripts.ts` TSDoc) settles the scripts-first case by
   regex (`provenTopLevel`) and otherwise asks Svelte's parser. It runs once at transform;
@@ -448,9 +449,9 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
 - **`acceptsChildren`** — a `Snippet`-typed `children` prop, template use of children, or a
   legacy component's default slot (`<slot />` or a declared `$$Slots`, via
   `hasDefaultSlot`). A runes component's `<slot />` and named slots don't count.
-- **`docComment`** — in-script JSDoc at or above `$props()` beats the HTML `@component`
-  comment (`duplicate_comment` warns when both exist); type-only blocks don't count
-  (`hasDocContent`), and `@nodocs` is read from the winner.
+- **`docComment`** — JSDoc on a top-level script variable at or above `$props()` beats the
+  HTML `@component` comment (`duplicate_comment` warns when both exist); type-only blocks
+  don't count (`hasDocContent`), and `@nodocs` is read from the winner.
 - **HTML `@component` comment** — read from the original source, not svelte2tsx's re-emitted
   JSDoc: the first HTML comment with a line starting `@component`, parsed like an HTML
   module comment (`parseHtmlComponentComment`). svelte2tsx, and so editor hover, takes the
@@ -810,9 +811,6 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   like `$lib/…`) still depends on the ambient `*.svelte` module: a bare `variable`, or an
   `externalReExports`/`externalStarExports` entry once another component has a virtual.
 - `ParameterJson` deliberately has no doc fields, unlike `ComponentPropJson`.
-- `</script >` (whitespace before `>`): Svelte and `findScriptTags` accept it, svelte2tsx
-  doesn't, so a component written that way loses its props, or a `<script module>` its
-  exports. Only a legacy component's props warn (`svelte_prop_failed` per `export let`).
 - Custom properties: a preprocessor-language `<style>` (`css_lang_unsupported`); custom
   properties set from script (`style.setProperty`), a dynamic `style={…}` value, or an
   expression in a `style` attribute's property position (`style="{a}: 1"`) count as unset,

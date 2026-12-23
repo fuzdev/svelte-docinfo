@@ -1187,9 +1187,9 @@ const ComponentDeclarationJsonEntries = {
 	props: s.with_default_fn(s.array(ComponentPropJson), () => []),
 	/**
 	 * Whether the component accepts children: it has a snippet-typed `children` prop, even one from
-	 * a package type that `props` leaves out, renders `children` by name in its template
-	 * (`{@render children()}`), or is a legacy component with a default slot. A runes component's
-	 * `<slot />` doesn't set it.
+	 * a package type that `props` leaves out, renders `children` in its template
+	 * (`{@render children()}`), even under another name (`let {children: a} = $props()`), or is a
+	 * legacy component with a default slot. A runes component's `<slot />` doesn't set it.
 	 */
 	acceptsChildren: s.with_default(s.boolean, false),
 	/**

@@ -32,7 +32,7 @@
 				{
 					"name": "ReexportsTypedefBlockNodocs",
 					"kind": "component",
-					"sourceLine": 17,
+					"sourceLine": 1,
 					"lang": "js"
 				}
 			],

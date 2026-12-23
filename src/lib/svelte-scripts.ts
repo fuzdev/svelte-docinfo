@@ -72,18 +72,58 @@ export interface HtmlComment {
 
 /**
  * The HTML comments (`<!-- ... -->`) in a Svelte source, in order. A `<!--` in a script's or
- * style's text, such as in a string, isn't one, as in Svelte. One in an attribute value or a
- * template expression is still taken for a comment, unlike in Svelte.
+ * style's text, an attribute value, or a template expression isn't one, as in Svelte.
+ *
+ * Svelte's parser is asked only when it could matter: when a match with an `@` in it, so one that
+ * can document something, comes after more than whitespace and other comments. Otherwise, and when
+ * the parser throws, every match is returned, and one can be text in an attribute value or an
+ * expression.
  */
 export const findHtmlComments = (svelteSource: string): Array<HtmlComment> => {
 	const comments: Array<HtmlComment> = [];
+	let atRoot = true;
+	let unproven = false;
+	let cursor = 0;
 	HTML_COMMENT_MATCHER.lastIndex = 0;
 	let match;
 	while ((match = HTML_COMMENT_MATCHER.exec(svelteSource)) !== null) {
 		const content = match[1];
-		if (content !== undefined) comments.push({ content, start: match.index });
+		atRoot &&= content !== undefined && isWhitespaceBetween(svelteSource, cursor, match.index);
+		cursor = match.index + match[0].length;
+		if (content === undefined) continue;
+		comments.push({ content, start: match.index });
+		unproven ||= !atRoot && content.includes('@');
 	}
-	return comments;
+	if (!unproven) return comments;
+	let parsed: SvelteTemplateScripts;
+	try {
+		parsed = parseSvelteTemplate(blankVerbatimContent(svelteSource, scanScriptTags(svelteSource)));
+	} catch (_) {
+		return comments;
+	}
+	const parsedComments: Array<HtmlComment> = [];
+	visitTemplate(parsed.fragment, (node) => {
+		if (node.type !== 'Comment') return;
+		// without the `<!--` and `-->`
+		const content = svelteSource.slice(node.start + 4, node.end - 3);
+		parsedComments.push({ content, start: node.start });
+	});
+	return parsedComments.sort((a, b) => a.start - b.start);
+};
+
+/** What `visitTemplate` hands over: any node of the template, or of an expression in it. */
+interface TemplateNode {
+	type: string;
+	start: number;
+	end: number;
+	name?: unknown;
+}
+
+/** Call `visit` on every node under `value`, a parsed template or a part of one. */
+const visitTemplate = (value: unknown, visit: (node: TemplateNode) => void): void => {
+	if (typeof value !== 'object' || value === null) return;
+	if ('type' in value && 'start' in value) visit(value as TemplateNode);
+	for (const child of Object.values(value)) visitTemplate(child, visit);
 };
 
 /**
@@ -246,6 +286,8 @@ export interface SvelteTemplateScripts {
 	instance?: { start: number } | null;
 	/** The module script, at the offset of its opening `<`. */
 	module?: { start: number } | null;
+	/** The template. */
+	fragment?: unknown;
 }
 
 /**
@@ -277,7 +319,15 @@ export interface FoundScriptTags {
 	/** The component's script tags, in source order. */
 	tags: Array<SvelteScriptTag>;
 	decidedBy: ScriptTagsDecision;
+	/**
+	 * Offsets of the opening `<` of each match that the parser reads as text, such as one in an
+	 * attribute value, an expression, or a style. A match inside a nested script is left out. Empty
+	 * unless `decidedBy` is `'parser'`.
+	 */
+	spelled: ReadonlySet<number>;
 }
+
+const NONE_SPELLED: ReadonlySet<number> = new Set();
 
 export interface FindScriptTagsOptions {
 	/**
@@ -306,14 +356,8 @@ const toScriptTag = ({ attributes, content, start }: ScannedScriptTag): SvelteSc
  * starts with its scripts, nothing is parsed. Otherwise Svelte's parser decides, on the source with
  * script and style content blanked. If it throws, every tag is returned, nested ones included.
  *
- * In two cases svelte2tsx reads another script than the one returned here, or none:
- *
- * - a `<script>` or `<script module>` spelled in a template expression's string or an attribute
- *   value, which svelte2tsx takes for the component's unless a real one of its kind comes after it
- * - a tag closed with whitespace before the `>` (`</script >`), which it doesn't match
- *
- * The component can then miss its props or its `<script module>` exports, or document the wrong
- * script's. The only warning is a legacy component's `svelte_prop_failed`, for its `export let`s.
+ * svelte2tsx finds the tags by its own regex, so it's given a copy that corrects for that
+ * (`toSvelte2tsxSource`).
  *
  * A `</script>` or `</style>` inside a string or comment ends that tag's content early, and what's
  * left over is parsed as template.
@@ -323,9 +367,9 @@ export const findScriptTags = (
 	options?: FindScriptTagsOptions
 ): FoundScriptTags => {
 	const scripts = scanScriptTags(svelteSource);
-	if (scripts.length === 0) return { tags: [], decidedBy: 'scan' };
+	if (scripts.length === 0) return { tags: [], decidedBy: 'scan', spelled: NONE_SPELLED };
 	if (options?.scanProof !== false && scripts.every((tag) => tag.provenTopLevel)) {
-		return { tags: scripts.map(toScriptTag), decidedBy: 'scan' };
+		return { tags: scripts.map(toScriptTag), decidedBy: 'scan', spelled: NONE_SPELLED };
 	}
 	const parseTemplate = options?.parseTemplate ?? parseSvelteTemplate;
 	let parsed: SvelteTemplateScripts;
@@ -338,11 +382,68 @@ export const findScriptTags = (
 		// admits, and in any version on the few errors `loose` doesn't absorb.
 		// TODO: remove this fallback when the `svelte` peer floor reaches a
 		// version with `loose` parsing
-		return { tags: scripts.map(toScriptTag), decidedBy: 'unparsed' };
+		return { tags: scripts.map(toScriptTag), decidedBy: 'unparsed', spelled: NONE_SPELLED };
 	}
 	const topLevel = new Set([parsed.instance?.start, parsed.module?.start]);
+	const spelled = new Set<number>();
+	for (const { open } of scripts) if (!topLevel.has(open)) spelled.add(open);
+	if (spelled.size) {
+		visitTemplate(parsed.fragment, ({ type, name, start, end }) => {
+			if (type !== 'RegularElement' || name !== 'script') return;
+			// a nested script, and what is matched inside it
+			for (const open of spelled) if (start <= open && open < end) spelled.delete(open);
+		});
+	}
 	return {
 		tags: scripts.filter((tag) => topLevel.has(tag.open)).map(toScriptTag),
-		decidedBy: 'parser'
+		decidedBy: 'parser',
+		spelled
 	};
+};
+
+/**
+ * Stands in for `script` in a spelled tag. It has the same length, so no offset moves, and
+ * `transformSvelteSource` puts `script` back in the output. The private-use character is there
+ * because an author's text is unlikely to hold it: the name is replaced wherever it appears.
+ */
+export const SPELLED_TAG_NAME = '\ue000cript';
+
+/**
+ * Copy `svelteSource` for svelte2tsx, which finds the component's script tags by a regex. The copy
+ * corrects for two cases where the regex and Svelte differ. Every offset and line stays the same.
+ *
+ * - It doesn't match a closing tag with whitespace before its `>` (`</script >`), so the whitespace
+ *   goes after the `>`. A nested script is left alone, since Svelte doesn't end one there either.
+ * - It takes a tag spelled in text, such as an attribute value or an expression, for the
+ *   component's own, so a spelled tag gets another name.
+ *
+ * No tag is renamed when the parser threw (`'unparsed'`). A spelled `<script>` whose match runs past
+ * the end of its string can cause that, and the transform then fails, though Svelte compiles the
+ * component.
+ *
+ * A leading byte-order mark becomes a space, as in `blankVerbatimContent`.
+ *
+ * @param found - what `findScriptTags` returns for `svelteSource`
+ */
+export const toSvelte2tsxSource = (svelteSource: string, found: FoundScriptTags): string => {
+	const topLevelStarts = new Set(found.tags.map((tag) => tag.start));
+	let copy = '';
+	let cursor = 0;
+	for (const { open, start, content, end } of scanScriptTags(svelteSource)) {
+		// just past the `</script` that closes the tag
+		const closeNameEnd = start + content.length + 8;
+		if (found.spelled.has(open)) {
+			copy +=
+				svelteSource.slice(cursor, open + 1) +
+				SPELLED_TAG_NAME +
+				svelteSource.slice(open + 7, closeNameEnd - 6) +
+				SPELLED_TAG_NAME;
+			cursor = closeNameEnd;
+		} else if (topLevelStarts.has(start)) {
+			copy +=
+				svelteSource.slice(cursor, closeNameEnd) + '>' + svelteSource.slice(closeNameEnd, end - 1);
+			cursor = end;
+		}
+	}
+	return (copy + svelteSource.slice(cursor)).replace(/^\ufeff/, ' ');
 };

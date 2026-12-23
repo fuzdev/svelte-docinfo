@@ -74,12 +74,26 @@ describe('scanLegacyExports', () => {
 		assert.deepStrictEqual([...accessors].sort(), ['C', 'a', 'b', 'fn', 'fn3']);
 	});
 
-	test('a destructured declaration is skipped, and its neighbors are still read', () => {
-		const { props } = scan(`let { x } = o, a = 1;\nexport { a };\nexport let [y] = o, b = 2;`);
-		assert.deepStrictEqual(
-			props.map((p) => p.name),
-			['a', 'b']
+	test('a destructured declaration gives each name it binds, with no default', () => {
+		const { props, accessors } = scan(
+			`let { x } = o, a = 1;\nexport { x, a };\nexport let [y, { z: z2 = 3 }, ...r] = o, b = 2;\nexport const { c } = o;`
 		);
+		assert.deepStrictEqual(
+			props.map(({ name, hasInitializer, defaultValue }) => ({
+				name,
+				hasInitializer,
+				defaultValue
+			})),
+			[
+				{ name: 'x', hasInitializer: true, defaultValue: undefined },
+				{ name: 'a', hasInitializer: true, defaultValue: '1' },
+				{ name: 'y', hasInitializer: true, defaultValue: undefined },
+				{ name: 'z2', hasInitializer: true, defaultValue: undefined },
+				{ name: 'r', hasInitializer: true, defaultValue: undefined },
+				{ name: 'b', hasInitializer: true, defaultValue: '2' }
+			]
+		);
+		assert.deepStrictEqual([...accessors], ['c']);
 	});
 
 	test('a using binding exported through a clause is an accessor', () => {

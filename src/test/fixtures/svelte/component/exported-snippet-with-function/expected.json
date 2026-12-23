@@ -4,7 +4,7 @@
 		{
 			"name": "ComponentExportedSnippetWithFunction",
 			"kind": "component",
-			"sourceLine": 4
+			"sourceLine": 1
 		},
 		{
 			"name": "greet",

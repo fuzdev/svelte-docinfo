@@ -2321,8 +2321,7 @@ describe('synthesizeSnippetTypeSignature', () => {
 describe('svelte acceptsChildren detection', () => {
 	test('Path B: template children usage without $props() declaration', () => {
 		// Template-only component using {@render children?.()} without declaring children in $props().
-		// This triggers Path B detection via the __sveltets_2_ensureSnippet(children pattern
-		// in the svelte2tsx virtual source.
+		// This triggers Path B detection (`rendersChildren`).
 		const svelteContent = '<div>{@render children?.()}</div>';
 
 		const result = analyzeTestComponent(

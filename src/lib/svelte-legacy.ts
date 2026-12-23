@@ -23,13 +23,13 @@ export interface LegacyProp {
 	/** Offset, within the script's content, of the exported name or its export clause entry. */
 	pos: number;
 	/**
-	 * Whether the binding has an initializer. This is what makes the prop optional when the props
-	 * type can't say (`LegacyPropsAnchor.kind`).
+	 * Whether the binding has an initializer, as a destructured one always does. This is what makes
+	 * the prop optional when the props type can't say (`LegacyPropsAnchor.kind`).
 	 */
 	hasInitializer: boolean;
 	/**
-	 * Verbatim source text of the initializer. Absent without one, and for an
-	 * explicit `undefined`, which says the same as no default.
+	 * Verbatim source text of the initializer. Absent without one, for a destructured binding, and
+	 * for an explicit `undefined`, which says the same as no default.
 	 */
 	defaultValue?: string;
 }
@@ -49,15 +49,24 @@ export interface LegacyExports {
 
 /** What a top-level binding in the instance script is, for the export-clause forms. */
 type BindingInfo =
-	{ kind: 'mutable'; initializer: ts.Expression | undefined } | { kind: 'accessor' };
+	| { kind: 'mutable'; hasInitializer: boolean; initializer: ts.Expression | undefined }
+	| { kind: 'accessor' };
+
+/** The identifiers that a declaration's name binds: itself, or each one in a pattern. */
+const boundIdentifiers = (name: ts.BindingName): Array<ts.Identifier> =>
+	ts.isIdentifier(name)
+		? [name]
+		: name.elements.flatMap((element) =>
+				ts.isBindingElement(element) ? boundIdentifiers(element.name) : []
+			);
 
 /**
  * Scan an instance script for a legacy component's props and accessors.
  *
  * A mutable binding that is exported is a prop, either directly (`export let a`, `export var a`) or
- * by a clause (`let a; export {a as b}`), which can name a prop with a reserved word. An exported
- * `const`, function, or class is an accessor. An exported type is neither. A destructured
- * `export let {a} = b` is skipped, though Svelte takes `a` for a prop.
+ * by a clause (`let a; export {a as b}`), which can name a prop with a reserved word. A destructured
+ * `export let {a: b} = c` makes a prop of each name it binds, `b` here, with no `defaultValue`. An
+ * exported `const`, function, or class is an accessor. An exported type is neither.
  *
  * The scan says what a script exports, not whether that is a prop. A mutable binding that a runes
  * component exports is an instance export, so don't scan a runes component (`classifyRenderMode` in
@@ -75,9 +84,9 @@ export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports =>
 	const toProp = (
 		name: string,
 		pos: number,
-		initializer: ts.Expression | undefined
+		{ hasInitializer, initializer }: BindingInfo & { kind: 'mutable' }
 	): LegacyProp => {
-		const prop: LegacyProp = { name, pos, hasInitializer: initializer !== undefined };
+		const prop: LegacyProp = { name, pos, hasInitializer };
 		if (initializer && !(ts.isIdentifier(initializer) && initializer.text === 'undefined')) {
 			prop.defaultValue = initializer.getText(scriptSource);
 		}
@@ -98,21 +107,27 @@ export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports =>
 		// const/using/await-using bindings aren't reassignable — accessors, not props
 		const mutable = !(statement.declarationList.flags & (ts.NodeFlags.Const | ts.NodeFlags.Using));
 		for (const declaration of statement.declarationList.declarations) {
-			// a destructured `export let` makes props in Svelte, but isn't read here
-			if (!ts.isIdentifier(declaration.name)) continue;
-			const name = declaration.name.text;
-			// a directly-exported binding can still be renamed by a clause, so
-			// record it either way — `export let a; export {a as b}` scans as
-			// `a` and `b`, and svelte2tsx's props value then keeps only `b`
-			bindings.set(
-				name,
-				mutable ? { kind: 'mutable', initializer: declaration.initializer } : { kind: 'accessor' }
-			);
-			if (!exported) continue;
-			if (mutable) {
-				props.push(toProp(name, declaration.name.getStart(scriptSource), declaration.initializer));
-			} else {
-				accessors.add(name);
+			// a destructured name's value is a part of the initializer, which has no
+			// source text of its own
+			const binding: BindingInfo = mutable
+				? {
+						kind: 'mutable',
+						hasInitializer: declaration.initializer !== undefined,
+						initializer: ts.isIdentifier(declaration.name) ? declaration.initializer : undefined
+					}
+				: { kind: 'accessor' };
+			for (const identifier of boundIdentifiers(declaration.name)) {
+				const name = identifier.text;
+				// a directly-exported binding can still be renamed by a clause, so
+				// record it either way — `export let a; export {a as b}` scans as
+				// `a` and `b`, and svelte2tsx's props value then keeps only `b`
+				bindings.set(name, binding);
+				if (!exported) continue;
+				if (binding.kind === 'mutable') {
+					props.push(toProp(name, identifier.getStart(scriptSource), binding));
+				} else {
+					accessors.add(name);
+				}
 			}
 		}
 	}
@@ -133,7 +148,7 @@ export const scanLegacyExports = (scriptSource: ts.SourceFile): LegacyExports =>
 			const binding = bindings.get((spec.propertyName ?? spec.name).text);
 			if (!binding) continue;
 			if (binding.kind === 'mutable') {
-				props.push(toProp(spec.name.text, spec.getStart(scriptSource), binding.initializer));
+				props.push(toProp(spec.name.text, spec.getStart(scriptSource), binding));
 			} else {
 				accessors.add(spec.name.text);
 			}
@@ -205,7 +220,7 @@ const classifyWrittenPropsType = (node: ts.TypeNode): 'generated' | 'authored' |
  * `undefined`, so that the caller can report it rather than document guessed props. It is
  * `undefined` too when the checker throws.
  *
- * One of the others is an empty object under a cast (`{} as Record<string, never>`), which
+ * One of the others is an empty object, bare or under a cast (`{} as Record<string, never>`), which
  * svelte2tsx writes when it finds no exports. The caller asks only when its own scan found some, so
  * an empty object means that svelte2tsx read another script than the scan did.
  *
@@ -229,6 +244,7 @@ export const resolveLegacyPropsAnchor = (
 	let node: ts.Node;
 	let kind: LegacyPropsAnchor['kind'];
 	if (ts.isObjectLiteralExpression(propsValue)) {
+		if (propsValue.properties.length === 0) return undefined;
 		node = propsValue;
 		kind = 'untyped';
 	} else if (ts.isAsExpression(propsValue)) {
