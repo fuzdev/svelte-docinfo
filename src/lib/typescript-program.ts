@@ -582,7 +582,7 @@ export const buildRootFileNames = (
  * ```
  */
 export const createAnalysisProgram = (
-	options?: AnalysisProgramOptions,
+	options?: Omit<AnalysisProgramOptions, 'system'>,
 	log?: AnalysisLog
 ): ts.Program => {
 	const { compilerOptions: configured, rootFileNames } = loadTsconfig(options, log);

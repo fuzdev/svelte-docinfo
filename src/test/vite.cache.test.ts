@@ -15,7 +15,7 @@
  */
 
 import { test, assert, describe } from 'vitest';
-import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { build, createServer, type InlineConfig, type Logger } from 'vite';
 
@@ -162,6 +162,24 @@ describe('a start that watches nothing', () => {
 			true
 		],
 		[
+			'a missing package is installed',
+			(r) => write(r, 'node_modules/absent/index.d.ts', 'export declare const absent: 1;\n'),
+			true
+		],
+		[
+			"a package's `types` moves",
+			(r) => write(r, 'node_modules/dep/package.json', '{"name":"dep","types":"b.d.ts"}'),
+			true
+		],
+		[
+			'a linked package is linked elsewhere',
+			async (r) => {
+				await rm(join(r, 'node_modules/linked'));
+				await symlink('../real_b', join(r, 'node_modules/linked'));
+			},
+			true
+		],
+		[
 			'a declaration file that nothing imports appears',
 			(r) => write(r, 'types/ambient.d.ts', 'declare type Ambient = 1;\n'),
 			true
@@ -186,6 +204,13 @@ describe('a start that watches nothing', () => {
 					"import type { Deep } from './deep.js';\nexport interface Outside { x: number; deep: Deep }\n",
 				'src/deep.d.ts': 'export type Deep = number;\n',
 				'src/lib/h.ts': 'export const h = null as unknown as Ambient;\n',
+				'src/lib/i.ts':
+					"import { absent } from 'absent';\nimport { dep } from 'dep';\nimport { linked } from 'linked';\nexport const i = { absent, dep, linked };\n",
+				'node_modules/dep/package.json': '{"name":"dep","types":"a.d.ts"}',
+				'node_modules/dep/a.d.ts': 'export declare const dep: 1;\n',
+				'node_modules/dep/b.d.ts': 'export declare const dep: 2;\n',
+				'real_a/index.d.ts': 'export declare const linked: 1;\n',
+				'real_b/index.d.ts': 'export declare const linked: 2;\n',
 				'tsconfig.json': JSON.stringify({
 					compilerOptions: TEST_TSCONFIG_COMPILER_OPTIONS,
 					include: ['src/lib', 'types']
@@ -194,6 +219,7 @@ describe('a start that watches nothing', () => {
 					"import type { Outside } from '../outside.ts';\nexport const e = null as unknown as Outside['deep'];\n"
 			};
 			await withTestProject(files, async (root) => {
+				await symlink('../real_a', join(root, 'node_modules/linked'));
 				const first = await startBuild(root);
 				await change(root);
 				const cached = await startBuild(root);
@@ -214,6 +240,40 @@ describe('a start that watches nothing', () => {
 				assert.isTrue((await startBuild(root, { exclude: ['**/b.js'] })).analyzed);
 				assert.isFalse((await startBuild(root)).analyzed);
 				assert.isFalse((await startBuild(root, { exclude: () => ['**/b.js'] })).analyzed);
+			});
+		},
+		TIMEOUT
+	);
+
+	test(
+		'analyzes again over an entry that other code wrote',
+		async () => {
+			await withTestProject(FILES, async (root) => {
+				await startBuild(root);
+				const [entry] = await readEntries(root);
+				const [head, ...rest] = (await readFile(entry!, 'utf-8')).split('\n');
+				const parts = JSON.parse(head!) as Array<unknown>;
+				parts[1] = 'other';
+				await writeFile(entry!, [JSON.stringify(parts), ...rest].join('\n'));
+				assert.isTrue((await startBuild(root)).analyzed);
+			});
+		},
+		TIMEOUT
+	);
+
+	test(
+		'keeps one whole output when several start at once',
+		async () => {
+			await withTestProject(FILES, async (root) => {
+				const starts = await Promise.all([1, 2, 3].map(() => startServer(root, null)));
+				for (const { logs } of starts) {
+					assert.isFalse(
+						logs.some((l) => l.includes("couldn't be cached")),
+						logs.join('\n')
+					);
+				}
+				assert.lengthOf(await readEntries(root), 1);
+				assert.isFalse((await startServer(root, null)).analyzed);
 			});
 		},
 		TIMEOUT

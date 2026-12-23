@@ -13,7 +13,7 @@
  * @module
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -202,14 +202,19 @@ const hashCode = (): Promise<string> =>
 		const texts = await mapConcurrent(names, MAX_FILE_CONCURRENCY, (name) =>
 			readFile(join(dir, name), 'utf-8')
 		);
-		const svelte2tsx = createRequire(import.meta.url).resolve('svelte2tsx/package.json');
+		const { resolve } = createRequire(import.meta.url);
+		const manifests = await mapConcurrent(
+			['svelte2tsx', '@jridgewell/trace-mapping', 'picomatch'],
+			MAX_FILE_CONCURRENCY,
+			(name) => readFile(resolve(`${name}/package.json`), 'utf-8')
+		);
 		return hashText(
 			JSON.stringify([
 				names,
 				texts.map(hashText),
 				ts.version,
 				SVELTE_VERSION,
-				hashText(await readFile(svelte2tsx, 'utf-8'))
+				manifests.map(hashText)
 			])
 		);
 	})());
@@ -258,7 +263,7 @@ export const createAnalysisCache = (dir: string, options: string): AnalysisCache
 			const body = [JSON.stringify(answers), modulesJson, diagnosticsJson].join('\n');
 			await mkdir(dir, { recursive: true });
 			// renamed into place, so another process never reads half of one
-			const temp = `${path}.${process.pid}.tmp`;
+			const temp = `${path}.${randomUUID()}.tmp`;
 			try {
 				await writeFile(temp, `${await head(inputs)}\n${hashText(body)}\n${body}`);
 				await rename(temp, path);
