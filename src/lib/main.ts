@@ -11,9 +11,9 @@
 import { runCli } from './cli.ts';
 
 try {
-	const exitCode = await runCli();
-	process.exit(exitCode);
+	// not `process.exit`, which drops what a pipe hasn't taken yet
+	process.exitCode = await runCli();
 } catch (error) {
 	console.error('Fatal error:', error);
-	process.exit(2);
+	process.exitCode = 2;
 }

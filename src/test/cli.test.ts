@@ -1213,6 +1213,22 @@ describe('runCli (subprocess tests)', () => {
 		}
 	});
 
+	test('writes the whole output to a pipe', async () => {
+		// more than a pipe holds, so the process has to outlive its last write
+		const source = Array.from(
+			{ length: 2000 },
+			(_, i) => `/** ${'x'.repeat(500)} */\nexport const v${i} = ${i};\n`
+		).join('');
+		await withTestProject({ ...SIMPLE_PROJECT, 'src/lib/big.ts': source }, async (projectRoot) => {
+			const result = await runNodeSubprocess(CLI_PATH, [projectRoot, '--quiet']);
+
+			assert.strictEqual(result.code, 0, result.stderr);
+			assert.isAbove(result.stdout.length, 1_000_000);
+			const { modules } = parseAnalyzeResult(JSON.parse(result.stdout));
+			assert.lengthOf(modules.find((m) => m.path === 'big.ts')!.declarations, 2000);
+		});
+	}, 30_000);
+
 	test('--help shows usage information, flags, and examples', async () => {
 		const result = await runNodeSubprocess(CLI_PATH, ['--help']);
 
