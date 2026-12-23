@@ -156,14 +156,14 @@
 						<td><code>svelte_prop_failed</code></td>
 						<td>
 							<strong>Trigger:</strong> a Svelte component prop type couldn't be resolved.
-							<strong>Consequence:</strong> that prop's type usually falls back to
-							<Code lang="ts" inline content={'"any"'} />; if the whole props type on
-							<code>$props()</code> is unresolvable, <code>props</code> is empty. When the check for
-							a <code>children</code> snippet fails, only template use of <code>children</code> can
-							set <code>acceptsChildren</code>. A legacy
-							<Code lang="ts" inline content="export let" /> component whose svelte2tsx output has
-							no recognized props type reports each exported prop, at its export's line, and has
-							empty <code>props</code>.
+							<strong>Consequence:</strong> that prop's type is usually
+							<Code lang="ts" inline content={'"any"'} /> or the name that is missing; if the whole
+							props type on <code>$props()</code> is unresolvable, <code>props</code> is empty. When
+							the check for a <code>children</code> snippet fails, only template use of
+							<code>children</code> can set <code>acceptsChildren</code>. A legacy
+							<Code lang="ts" inline content="export let" /> component whose <code>$$Props</code>
+							doesn't resolve, or whose svelte2tsx output has no recognized props type, reports each
+							exported prop, at its export's line, and has empty <code>props</code>.
 						</td>
 					</tr>
 					<tr>
@@ -393,6 +393,17 @@
 						</td>
 					</tr>
 					<tr>
+						<td><code>script_parse_failed</code></td>
+						<td>
+							<strong>Trigger:</strong> a component's
+							<Code lang="svelte" inline content={'<' + 'script>'} /> or
+							<Code lang="svelte" inline content={'<' + 'script module>'} /> has a syntax error that
+							TypeScript's parser finds, one diagnostic per script, at its first.
+							<strong>Consequence:</strong> the component is documented from what TypeScript makes
+							of the rest, so props and exports can be wrong or missing.
+						</td>
+					</tr>
+					<tr>
 						<td><code>source_map_failed</code></td>
 						<td>
 							<strong>Trigger:</strong> the source map svelte2tsx produced for a
@@ -437,9 +448,8 @@ for (const d of byKind(diagnostics, 'misplaced_tag')) {
 				incomplete data, from <code>type_extraction_failed</code>,
 				<code>signature_analysis_failed</code>, or <code>class_member_failed</code>, and a
 				<code>ModuleJson</code> is <code>partial</code> when it's a <code>transform_failed</code>
-				placeholder. <code>svelte_prop_failed</code> sets no flag; the prop's type usually falls
-				back to <code>any</code>. Check <code>partial</code> directly instead of matching
-				diagnostics by file and line.
+				placeholder. <code>svelte_prop_failed</code> and <code>script_parse_failed</code> set no
+				flag. Check <code>partial</code> directly instead of matching diagnostics by file and line.
 			</p>
 		</TomeSection>
 

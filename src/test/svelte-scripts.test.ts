@@ -17,6 +17,8 @@ import { parse } from 'svelte/compiler';
 import { globSync } from 'tinyglobby';
 
 import {
+	blankVerbatimContent,
+	findHtmlComments,
 	findScriptTags,
 	isModuleScript,
 	scanScriptTags,
@@ -432,11 +434,11 @@ const ADVERSARIAL_SOURCES: Array<AdversarialSource> = [
 	{
 		// The regex reads `data-a` as the bare value `"x` and ends the tag at
 		// the first `>`, then matches a second script. Svelte reads the quoted
-		// value through to the second `"`, takes `data-b= "y"` (whitespace
-		// after `=`, which the regex can't match), and finds one script whose
+		// value through to the second `"`, takes `data-b="y"` with no whitespace
+		// before it, which the regex can't match, and finds one script whose
 		// content is `let b = 2;`: the second match is attribute text.
 		name: 'a quoted value the regex backtracks out of',
-		source: `<script data-a="x>let a = 1;</script> <script>" data-b= "y">let b = 2;</script>`,
+		source: `<script data-a="x>let a = 1;</script> <script>"data-b="y">let b = 2;</script>`,
 		proven: 'uu'
 	},
 	{
@@ -464,7 +466,7 @@ const ADVERSARIAL_SOURCES: Array<AdversarialSource> = [
 	{
 		name: 'whitespace after an attribute =',
 		source: `<script data-a= "b">let a = 1;</script>\n<script module>export const b = 2;</script>`,
-		proven: 'u'
+		proven: 'uu'
 	},
 	{
 		name: 'duplicate instance scripts',
@@ -605,6 +607,33 @@ describe('scan proof conditions without an existing case', () => {
 		assert.strictEqual(provenOf(`<script a:b>let a = 1;</script>`), 'u');
 		assert.strictEqual(provenOf(`<script {a}>let a = 1;</script>`), 'u');
 		assert.strictEqual(provenOf(`<script 1a>let a = 1;</script>`), 'u');
+	});
+});
+
+describe("whitespace after an attribute's `=`", () => {
+	test('the value is read past it', () => {
+		const { tags } = findScriptTags('<script data-a= "module">let b;</script>');
+		assert.deepStrictEqual(
+			tags.map((tag) => [...tag.attributes]),
+			[[['data-a', 'module']]]
+		);
+	});
+
+	test('a comment spelled in such a script or style is not one', () => {
+		for (const source of [
+			'<script lang= "ts">// <!-- a -->\n</script>',
+			'<style lang= "scss">/* <!-- a --> */</style>'
+		]) {
+			assert.deepStrictEqual(findHtmlComments(source), [], source);
+		}
+	});
+
+	test('the content of such a style is blanked', () => {
+		const source = '<style lang= "scss">a{$b:1}</style>';
+		assert.strictEqual(
+			blankVerbatimContent(source, []),
+			`<style lang= "scss">${' '.repeat(7)}</style>`
+		);
 	});
 });
 

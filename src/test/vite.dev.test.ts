@@ -170,6 +170,121 @@ const EXPORTS_PROJECT_FILES = {
 	'src/lib/b.ts': 'export const b = 1;\n'
 };
 
+describe('svelteDocinfo dev event order', () => {
+	const GHOST_PROJECT_FILES = {
+		'src/lib/a.ts': "import { c } from './c.ts';\nexport const a = c;\n"
+	};
+
+	test(
+		'a file deleted before its add is flushed is not analyzed',
+		async () => {
+			await withDevServer(
+				async (server, projectRoot) => {
+					await loadVirtual(server, 'ssr');
+					const file = join(projectRoot, 'src/lib/c.ts');
+					await writeFile(file, 'export const c = { ghost: 1 };\n');
+					server.watcher.emit('add', file);
+					// the content is read, and the debounce is still pending
+					await new Promise((r) => setTimeout(r, 100));
+					await rm(file);
+					server.watcher.emit('unlink', file);
+					await new Promise((r) => setTimeout(r, 600));
+					assert.notInclude(await loadVirtual(server, 'ssr'), 'ghost');
+					assert.deepEqual(await servedModulePaths(server), ['lib/a.ts']);
+				},
+				undefined,
+				{ hmrDebounceMs: 300 },
+				GHOST_PROJECT_FILES
+			);
+		},
+		TEST_TIMEOUT
+	);
+
+	/**
+	 * A plugin that runs `fn` once, while a flush is resolving the import `trigger`, and holds the
+	 * flush until the plugin has read what `fn` changed.
+	 */
+	const duringFlush = (fn: () => Promise<void>): { plugin: Plugin; ran: () => boolean } => {
+		let ran = false;
+		return {
+			ran: () => ran,
+			plugin: {
+				name: 'during-flush',
+				enforce: 'pre',
+				async resolveId(id) {
+					if (id !== 'trigger' || ran) return;
+					ran = true;
+					await fn();
+					await new Promise((r) => setTimeout(r, 100));
+				}
+			}
+		};
+	};
+
+	test(
+		'a file deleted while its add is being ingested leaves the output',
+		async () => {
+			let server!: ViteDevServer;
+			let file!: string;
+			const { plugin, ran } = duringFlush(async () => {
+				await rm(file);
+				server.watcher.emit('unlink', file);
+			});
+			await withDevServer(
+				async (devServer, projectRoot) => {
+					server = devServer;
+					await loadVirtual(server, 'ssr');
+					file = join(projectRoot, 'src/lib/c.ts');
+					await writeFile(file, "import 'trigger';\nexport const c = { ghost: 1 };\n");
+					server.watcher.emit('add', file);
+					await waitFor(ran, 'the flush');
+					await new Promise((r) => setTimeout(r, 600));
+					assert.notInclude(await loadVirtual(server, 'ssr'), 'ghost');
+					assert.deepEqual(await servedModulePaths(server), ['lib/a.ts']);
+				},
+				{ plugins: [plugin] },
+				undefined,
+				GHOST_PROJECT_FILES
+			);
+		},
+		TEST_TIMEOUT
+	);
+
+	test(
+		'an edit during a flush that throws is flushed without another event',
+		async () => {
+			let server!: ViteDevServer;
+			let root!: string;
+			const logs: CapturedLogs = { warnings: [], errors: [] };
+			const { plugin, ran } = duringFlush(async () => {
+				// removes the duplicate that this flush throws for
+				const file = join(root, 'src/lib/b.ts');
+				await writeFile(file, 'export const renamed = 1;\n');
+				server.watcher.emit('change', file);
+			});
+			await withDevServer(
+				async (devServer, projectRoot) => {
+					server = devServer;
+					root = projectRoot;
+					await loadVirtual(server, 'ssr');
+					const file = join(projectRoot, 'src/lib/a.ts');
+					await writeFile(file, "import 'trigger';\nexport const b = 1;\n");
+					server.watcher.emit('change', file);
+					await waitFor(ran, 'the flush');
+					await waitFor(() => logs.errors.length > 0, 'the duplicate error');
+					await new Promise((r) => setTimeout(r, 600));
+					assert.include(await loadVirtual(server, 'ssr'), 'renamed');
+					assert.strictEqual(logs.errors.length, 1);
+				},
+				{ customLogger: createCapturingLogger(logs), plugins: [plugin] },
+				{ onDuplicates: 'throw' },
+				{ 'src/lib/a.ts': 'export const a = 1;\n', 'src/lib/b.ts': 'export const b = 1;\n' }
+			);
+		},
+		TEST_TIMEOUT
+	);
+});
+
 describe('svelteDocinfo dev inputs', () => {
 	test(
 		'an edit to a context file reaches its importer without emitting a module',

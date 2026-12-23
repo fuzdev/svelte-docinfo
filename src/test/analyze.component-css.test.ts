@@ -212,6 +212,33 @@ describe('@cssprop warnings', () => {
 		);
 	});
 
+	test("a tag takes its own line, not that of another JSDoc's", async () => {
+		for (const lang of [' lang="ts"', '']) {
+			const { diagnostics } = await analyzeTestProject({
+				'src/lib/Comp.svelte': `<div></div>
+<script${lang}>
+	/**
+	 * Description 1
+	 *
+	 * @cssprop --zz - Description 2
+	 */
+	function fn() {}
+	/**
+	 * Description 1
+	 *
+	 * @cssprop --zz - Description 2
+	 */
+	const { a } = $props();
+</script>
+`
+			});
+			assert.deepStrictEqual(
+				byKind(diagnostics, 'unknown_cssprop').map(({ line }) => line),
+				[12]
+			);
+		}
+	});
+
 	test('a misplaced tag warns once, at the canonical, not again per alias', async () => {
 		const { diagnostics } = await analyzeTestProject({
 			'src/lib/a.ts':

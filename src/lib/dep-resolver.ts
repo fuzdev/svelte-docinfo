@@ -74,14 +74,21 @@ export const normalizeResolveImport = (
 ): ImportResolver | undefined =>
 	value === undefined ? undefined : typeof value === 'function' ? wrapResolveImport(value) : value;
 
+/** Whether a call of `node` is a dynamic import: `import` or `import.defer`. */
+const isImportCallee = (node: ts.Expression): boolean =>
+	node.kind === ts.SyntaxKind.ImportKeyword ||
+	(ts.isMetaProperty(node) &&
+		node.keywordToken === ts.SyntaxKind.ImportKeyword &&
+		node.name.text === 'defer');
+
 /**
  * The import specifiers in a file's text, in source order, without type checking. A specifier
  * imported twice is listed twice.
  *
  * Collected at the top level are `import` and `export … from` statements, type-only ones included,
  * `import x = require('…')`, and `declare module '…'` in a file that is a module. Collected at any
- * depth is `import('…')`, as a call or a type. Left out are `require('…')` calls, `import()` of
- * anything but a fixed string, and imports written in JSDoc.
+ * depth is `import('…')`, as a call or a type, and `import.defer('…')`. Left out are `require('…')`
+ * calls, dynamic imports of anything but a fixed string, and imports written in JSDoc.
  *
  * @param content - TypeScript or JS. For a component, pass the code that svelte2tsx generated
  *   (`SvelteVirtualFile.content`), not the `.svelte` source
@@ -119,9 +126,9 @@ export const lexImports = (content: string, path?: string): Array<string> => {
 	}
 	// dynamic imports and import types can sit at any depth, so the full walk
 	// runs only when the text could contain one
-	if (/\bimport\s*[(/]/.test(content)) {
+	if (/\bimport\s*[(/.]/.test(content)) {
 		const visit = (node: ts.Node): void => {
-			if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+			if (ts.isCallExpression(node) && isImportCallee(node.expression)) {
 				add(node.arguments[0]);
 			} else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
 				add(node.argument.literal);

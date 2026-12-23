@@ -69,6 +69,15 @@ describe('lexImports', () => {
 		}
 	});
 
+	test('keeps `import.defer` calls, and not another `import.meta` member', () => {
+		const content = [
+			"const a = import.defer('./a.ts');",
+			"const b = import . /* c */ defer ('./b.ts');",
+			"const c = import.meta.resolve('./c.ts');"
+		].join('\n');
+		assert.deepEqual(lexImports(content), ['./a.ts', './b.ts']);
+	});
+
 	test('keeps literal dynamic imports, omits non-literal ones and require calls', () => {
 		const content = [
 			"const a = await import('./a.ts');",

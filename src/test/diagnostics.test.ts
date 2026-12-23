@@ -725,6 +725,7 @@ describe('diagnostic type discrimination', () => {
 				case 'source_map_failed':
 				case 'duplicate_declaration':
 				case 'transform_failed':
+				case 'script_parse_failed':
 				case 'resolver_failed':
 				case 'alias_lost':
 				case 'commonjs_unsupported':

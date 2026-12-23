@@ -512,7 +512,8 @@ The workflow is in the `analyzeSvelteModule` TSDoc; the policies:
     dropped. Consumers can filter to `documented` entries when a component has any.
 - **Legacy `export let`** (`svelte-legacy.ts` TSDoc) — every prop is `bindable`; type and
   optionality come from svelte2tsx's props literal or the author's `$$Props` (an
-  `export let` it doesn't declare is dropped), else (JS, or TS whose exports are all untyped
+  `export let` it doesn't declare is dropped; a `$$Props` that doesn't resolve gives no props and a
+  `svelte_prop_failed` per export), else (JS, or TS whose exports are all untyped
   and uninitialized) from each binding's JSDoc `@type` and initializer. Accessors and
   type-only exports aren't props; slots and events aren't modeled. An unrecognized mode or
   props value yields no props and a `svelte_prop_failed` per export. `docComment` is the
@@ -616,7 +617,8 @@ shared doc fields (`docFields` in `types.ts`); `ParameterJson` carries none of `
 - **`externalTypes`** (`typescript-extract-shared.ts`) — contributions from external
   packages are dropped by *declaration origin* at every granularity (named properties,
   index signatures, call/construct signatures, through intersections and utility
-  wrappers); declaration-less contributions fail open. Dropped bags are labeled by an AST
+  wrappers); a contribution with no declaration is kept, except a package class's `prototype`
+  and implicit constructor. Dropped bags are labeled by an AST
   walk that descends through project-local names, so
   `interface Props extends HTMLButtonAttributes` and
   `type Props = HTMLButtonAttributes & {…}` record the same bag. Props the `$props()`
@@ -631,8 +633,7 @@ shared doc fields (`docFields` in `types.ts`); `ParameterJson` carries none of `
 - **Class visibility** — public and protected in, `private` (a JS `@private` too) and `#`
   out, by one rule (`isPrivateMemberDeclaration`) for the class and any structural alias
   over it. Getters and setters merge by name, and a pair with either side private is out
-  whole. Two JS gaps let an alias list a private member (the `TODO`s in
-  `isPrivateMemberDeclaration` and `isPrivateProperty`).
+  whole.
 - **`defaultValue`** — verbatim author text (initializer, `@default`, or a parameter's
   `@param [b=0]`), quotes included.
 - **`sourceLine`** — synthesized aliases carry the local export specifier's line; Svelte
@@ -734,8 +735,9 @@ The opt-in `findDuplicates` flags duplicate names by canonical identity after re
   (`resolveExportSurface` reports it unresolved), else drops. A missing or out-of-root
   file documents nothing.
 - **Namespace** (`export * as ns from './x'`) → `NamespaceDeclarationJson` whose `module`
-  points at the projected source, detected via `ValueModule` before `analyzeDeclaration`
-  (which would leak `typeof import(...)`).
+  points at the projected source, detected by `resolvesToModule` before `analyzeDeclaration`
+  (which would leak `typeof import(...)`). A re-exported `namespace Foo {}` is an ordinary
+  declaration, unless its module sets it with `export =`.
 - **Svelte component** re-exports → a `kind: 'component'` placeholder that phase-2
   `resolveComponentAliases` fills from the canonical (gaps only; gated canonicals supplied
   as lookup-only context). Re-exported `<script module>` functions and types analyze as
@@ -756,11 +758,12 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   checker's own CommonJS reading documents `exports.x`, and `module.exports = {a, b}` when
   every property is shorthand, with no warning. Any other object literal, or a function,
   documents nothing. The warning sees only a `module.exports`/`exports.x`
-  assignment that is a whole top-level statement or variable initializer, chained ones
-  (`exports = module.exports = …`, `const a = module.exports = …`) included. Where TypeScript
+  assignment that is a top-level statement or variable initializer, chained ones
+  (`exports = module.exports = …`, `const a = module.exports = …`), parenthesized ones, and
+  operands of a comma expression included. Where TypeScript
   doesn't bind the file, exports made another way emit an empty module silently, such as
   `Object.defineProperty(exports, …)` (tsc's own CommonJS output), UMD wrappers, and
-  assignments nested in a block or a comma expression. `.cjs`/`.cts` files aren't
+  assignments nested in a block. `.cjs`/`.cts` files aren't
   analyzed by default.
 - Glob discovery documents same-stem sources side by side (`a.ts` beside `a.tsx` or `a.js`)
   as separate modules, and `generateImport` gives both the one shipped specifier
@@ -788,9 +791,9 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   lists once, for the first entry to reach its declaration: `extends Box<string>, Box<number> &
   {…}` lists neither, and `extends Box<number> & {…}, Box<string> & {…}` only `(v: number)`,
   where the alias twin lists both.
-- An interface extending an alias of `typeof C`, where neither `C` nor a base of it writes a
-  constructor, lists no `(construct)` (the synthesized signature has no declaration); the alias
-  twin lists it.
+- An interface extending an alias of `typeof C`, where neither the project's class `C` nor a base
+  of it writes a constructor, lists no `(construct)` (the synthesized signature has no
+  declaration); the alias twin lists it.
 - Standalone `namespace Foo {}` documents as a bare `kind: 'variable'` (`export * as ns` is
   supported). Decorators aren't modeled.
 - `@nodocs` on members and component props is ignored with no warning.
@@ -799,9 +802,7 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   `typeInfo` in it.
 - `@cssprop` drops silently on a prop's or member's JSDoc and on a non-primary overload.
   A tag TS reads mid-line reports the component's line (`findCsspropTagLine` matches
-  line-leading tags only), and a line-leading mention earlier in the instance script (a
-  `/* … */` block's ` * @cssprop` line, a template-literal line) takes the tag's line, or
-  shifts a later malformed or repeated tag's.
+  line-leading tags only).
 - A `var()` inside a dynamic attribute expression (`style="color: {c ? 'var(--a)' : ''}"`)
   or in a `<svelte:head>` `<style>` isn't a read, so a `@cssprop` for it warns
   `unknown_cssprop`. So does one on a wrapper component whose child reads the property
@@ -810,8 +811,12 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   but only the component holding the rule marks its reads `registered`.
 - `cssprop_default_mismatch` compares text, so an equivalent spelling (`red` against
   `#f00`) warns.
-- Silently dropped: indirect external re-exports, unresolvable specifiers, the type-only
-  marker of `export type * from` and of a renamed value (`export type {c as d} from`).
+- Silently dropped: indirect external re-exports, an `export *` whose specifier doesn't
+  resolve, the type-only marker of a `starExports` or `externalStarExports` entry and of a
+  synthesized alias (`export type {c as d} from`).
+- A named or `export * as` re-export that doesn't resolve (a missing file or package, or a name
+  the module lacks) documents as a bare `kind: 'variable'`, with no warning. One from a missing
+  relative `.svelte` file documents nothing.
 - A `<script module>` name re-exported from a component with no virtual usually documents as a
   bare `kind: 'variable'`.
 - A virtual-less component re-exported through a non-relative specifier (a `paths` alias

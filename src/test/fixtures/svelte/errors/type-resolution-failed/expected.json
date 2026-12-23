@@ -12,5 +12,17 @@
 				}
 			]
 		}
+	],
+	"diagnostics": [
+		{
+			"kind": "svelte_prop_failed",
+			"file": "src/lib/ErrorsTypeResolutionFailed.svelte",
+			"line": 9,
+			"column": 3,
+			"message": "The checker could not resolve the type of prop \"prop1\" in ErrorsTypeResolutionFailed. A name in it may not exist, or its import may not resolve.",
+			"severity": "warning",
+			"componentName": "ErrorsTypeResolutionFailed",
+			"propName": "prop1"
+		}
 	]
 }

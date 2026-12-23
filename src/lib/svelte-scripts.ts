@@ -40,20 +40,20 @@ export interface ScannedScriptTag extends SvelteScriptTag {
  * its content in group 2. A script in a comment is consumed with the comment.
  *
  * It is the regex of Svelte's preprocessor (`svelte/src/compiler/preprocess`), in which a `>` in a
- * quoted attribute value doesn't end the tag, and a self-closing tag has no content. Two things are
- * added: the `d` flag, for the content's offset, and the `\s*` before the closing `>`, as in the
- * parser's `/<\/script\s*>/`. It has to stay case-sensitive, since `<Script>` is a component.
+ * quoted attribute value doesn't end the tag, and a self-closing tag has no content. Three things
+ * are added: the `d` flag, for the content's offset, and, as in Svelte's parser, whitespace after an
+ * attribute's `=` and before the closing tag's `>`. It has to stay case-sensitive, since `<Script>`
+ * is a component.
  */
-// TODO: a tag with whitespace after an attribute's `=` is missed, though Svelte accepts it
 const SCRIPT_TAG_MATCHER =
-	/<!--[^]*?-->|<script((?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)(?:\/>|>([^]*?)<\/script\s*>)/dg;
+	/<!--[^]*?-->|<script((?:\s+[^=>'"/\s]+=\s*(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)(?:\/>|>([^]*?)<\/script\s*>)/dg;
 
 /**
  * `SCRIPT_TAG_MATCHER` for style tags, whose content `blankVerbatimContent`
  * blanks: attributes in group 1, content in group 2.
  */
 const STYLE_TAG_MATCHER =
-	/<!--[^]*?-->|<style((?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)>([^]*?)<\/style\s*>/dg;
+	/<!--[^]*?-->|<style((?:\s+[^=>'"/\s]+=\s*(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*)>([^]*?)<\/style\s*>/dg;
 
 /**
  * Matches, left to right, an HTML comment (its content captured), a script
@@ -62,7 +62,7 @@ const STYLE_TAG_MATCHER =
  * a `<!--` doesn't start a comment.
  */
 const HTML_COMMENT_MATCHER =
-	/<!--([^]*?)-->|<script(?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*(?:\/>|>[^]*?<\/script\s*>)|<style(?:\s+[^=>'"/\s]+=(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*>[^]*?<\/style\s*>/g;
+	/<!--([^]*?)-->|<script(?:\s+[^=>'"/\s]+=\s*(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*(?:\/>|>[^]*?<\/script\s*>)|<style(?:\s+[^=>'"/\s]+=\s*(?:"[^"]*"|'[^']*'|[^>\s]+)|\s+[^=>'"/\s]+)*\s*>[^]*?<\/style\s*>/g;
 
 /** An HTML comment's raw content (between `<!--` and `-->`) and where the comment starts. */
 export interface HtmlComment {
@@ -199,7 +199,7 @@ export const scanScriptTags = (svelteSource: string): Array<ScannedScriptTag> =>
  */
 const parseAttributes = (attrs: string): Map<string, string | true> => {
 	const attributes: Map<string, string | true> = new Map();
-	const attributeRegex = /([^=>'"/\s]+)(?:=(?:"([^"]*)"|'([^']*)'|([^>\s]+)))?/g;
+	const attributeRegex = /([^=>'"/\s]+)(?:=\s*(?:"([^"]*)"|'([^']*)'|([^>\s]+)))?/g;
 	let match;
 	while ((match = attributeRegex.exec(attrs)) !== null) {
 		attributes.set(match[1]!, match[2] ?? match[3] ?? match[4] ?? true);
@@ -403,11 +403,30 @@ export const findScriptTags = (
 export const SPELLED_TAG_NAME = '\ue000cript';
 
 /**
+ * Move the whitespace after each attribute's `=` to the end of an opening tag's attribute string,
+ * whose length stays the same. The token grammar is `parseAttributes`'s.
+ */
+const tightenAttributes = (attrs: string): string => {
+	let moved = '';
+	const tight = attrs.replace(
+		/([^=>'"/\s]+=)(\s*)("[^"]*"|'[^']*'|[^>\s]+)/g,
+		(_, name: string, space: string, value: string) => {
+			moved += space;
+			return name + value;
+		}
+	);
+	return tight + moved;
+};
+
+/**
  * Copy `svelteSource` for svelte2tsx, which finds the component's script tags by a regex. The copy
- * corrects for two cases where the regex and Svelte differ. Every offset and line stays the same.
+ * corrects for three cases where the regex and Svelte differ. No offset or line changes outside the
+ * tags themselves.
  *
  * - It doesn't match a closing tag with whitespace before its `>` (`</script >`), so the whitespace
  *   goes after the `>`. A nested script is left alone, since Svelte doesn't end one there either.
+ * - It doesn't match an opening tag with whitespace after an attribute's `=` (`data-a= "b"`), so the
+ *   whitespace goes to the end of the tag.
  * - It takes a tag spelled in text, such as an attribute value or an expression, for the
  *   component's own, so a spelled tag gets another name.
  *
@@ -435,7 +454,11 @@ export const toSvelte2tsxSource = (svelteSource: string, found: FoundScriptTags)
 			cursor = closeNameEnd;
 		} else if (topLevelStarts.has(start)) {
 			copy +=
-				svelteSource.slice(cursor, closeNameEnd) + '>' + svelteSource.slice(closeNameEnd, end - 1);
+				svelteSource.slice(cursor, open + 7) +
+				tightenAttributes(svelteSource.slice(open + 7, start - 1)) +
+				svelteSource.slice(start - 1, closeNameEnd) +
+				'>' +
+				svelteSource.slice(closeNameEnd, end - 1);
 			cursor = end;
 		}
 	}

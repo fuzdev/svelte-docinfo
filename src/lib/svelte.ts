@@ -439,7 +439,45 @@ export const extractModuleScriptContent = (svelteSource: string): string | undef
  * script's language. Parents are set, which `getStart()` needs.
  */
 const parseScriptContent = (scriptContent: string): ts.SourceFile =>
-	ts.createSourceFile('script.ts', scriptContent, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+	ts.createSourceFile(
+		'script.ts',
+		scriptContent,
+		{
+			languageVersion: ts.ScriptTarget.Latest,
+			// a script is a module even without an import or export, so a top-level `await` is an operator
+			setExternalModuleIndicator: (file) => {
+				(file as { externalModuleIndicator?: true }).externalModuleIndicator = true;
+			}
+		},
+		true,
+		ts.ScriptKind.TS
+	);
+
+/**
+ * Report the first syntax error in a script as `script_parse_failed`. The transform doesn't fail on
+ * one, since svelte2tsx parses scripts with TypeScript, which recovers.
+ */
+const reportScriptError = (
+	tag: SvelteScriptTag,
+	script: ts.SourceFile,
+	svelteSource: string,
+	diagnosticFile: string,
+	diagnostics: Array<Diagnostic>
+): void => {
+	// not in TypeScript's public types, where only a program gives syntax errors
+	const [error] =
+		(script as { parseDiagnostics?: Array<ts.DiagnosticWithLocation> }).parseDiagnostics ?? [];
+	if (!error) return;
+	const offset = tag.start + error.start;
+	diagnostics.push({
+		kind: 'script_parse_failed',
+		file: diagnosticFile,
+		line: lineOfOffset(svelteSource, offset),
+		column: offset - svelteSource.lastIndexOf('\n', offset - 1),
+		message: `Syntax error in <script${isModuleScript(tag.attributes) ? ' module' : ''}>: ${ts.flattenDiagnosticMessageText(error.messageText, '\n')}`,
+		severity: 'warning'
+	});
+};
 
 /** 1-based line number of `offset` within `text`. */
 const lineOfOffset = (text: string, offset: number): number => {
@@ -544,7 +582,11 @@ interface ComponentTsdoc {
 	tsdoc: TsdocParsedComment;
 	/** `script` for in-script JSDoc, `html` for the `@component` comment. */
 	source: 'script' | 'html';
+	/** The JSDoc's offsets in the virtual, for `script`. */
+	range?: TextRange;
 }
+
+type TextRange = [start: number, end: number];
 
 /**
  * The component's doc comment: the JSDoc in its instance script, else the HTML `@component`
@@ -564,8 +606,8 @@ const extractComponentTsdoc = (
 ): ComponentTsdoc | undefined => {
 	const renderBody = nodes.renderFunction?.body;
 	if (renderBody) {
-		const tsdoc = findInstanceTsdoc(renderBody, sourceFile);
-		if (tsdoc) return { tsdoc, source: 'script' };
+		const found = findInstanceTsdoc(renderBody, sourceFile);
+		if (found) return found;
 	}
 	if (htmlComponentComment) {
 		const tsdoc = parseHtmlComponentComment(htmlComponentComment);
@@ -588,16 +630,16 @@ const extractComponentTsdoc = (
 const findInstanceTsdoc = (
 	renderBody: ts.Block,
 	sourceFile: ts.SourceFile
-): TsdocParsedComment | undefined => {
+): ComponentTsdoc | undefined => {
 	const { statements } = renderBody;
 	const anchorIndex = statements.findIndex(isPropsDeclaration);
 	if (anchorIndex === -1) return undefined;
 	for (let i = 0; i <= anchorIndex; i++) {
 		const statement = statements[i]!;
-		const tsdoc = ts.isVariableStatement(statement)
+		const found = ts.isVariableStatement(statement)
 			? findComponentTsdoc(statement, sourceFile)
 			: undefined;
-		if (tsdoc) return tsdoc;
+		if (found) return found;
 	}
 	return undefined;
 };
@@ -631,12 +673,43 @@ const isPropsDeclaration = (statement: ts.Statement): boolean =>
 const findComponentTsdoc = (
 	statement: ts.VariableStatement,
 	sourceFile: ts.SourceFile
-): TsdocParsedComment | undefined => {
+): ComponentTsdoc | undefined => {
 	for (const node of [statement, ...statement.declarationList.declarations]) {
 		const tsdoc = parseComment(node, sourceFile, false);
-		if (tsdoc && hasDocContent(tsdoc)) return tsdoc;
+		if (!tsdoc || !hasDocContent(tsdoc)) continue;
+		// a declaration's blocks include its statement's, which documents nothing here
+		const blocks = ts.getJSDocCommentsAndTags(node).filter(ts.isJSDoc);
+		return {
+			tsdoc,
+			source: 'script',
+			range: blocks.length
+				? [Math.min(...blocks.map((b) => b.pos)), Math.max(...blocks.map((b) => b.end))]
+				: undefined
+		};
 	}
 	return undefined;
+};
+
+/**
+ * Map a range of a virtual to the original `.svelte` source. `undefined` when nothing maps it, or
+ * when the text there isn't the same.
+ */
+const mapVirtualRange = (
+	[start, end]: TextRange,
+	virtualSource: ts.SourceFile,
+	svelteSource: string,
+	sourceMap: SourceMap | null
+): TextRange | undefined => {
+	if (!sourceMap) return undefined;
+	const { line, character } = virtualSource.getLineAndCharacterOfPosition(start);
+	const mapped = mapSourcePosition(sourceMap, line + 1, character);
+	if (!mapped) return undefined;
+	let offset = 0;
+	for (let i = 1; i < mapped.line; i++) offset = svelteSource.indexOf('\n', offset) + 1;
+	offset += mapped.column - 1;
+	return svelteSource.startsWith(virtualSource.text.slice(start, end), offset)
+		? [offset, offset + end - start]
+		: undefined;
 };
 
 /**
@@ -1141,6 +1214,90 @@ const writtenPropsType = (typeNode: ts.TypeNode, checker: ts.TypeChecker): ts.Ty
 	return typeNode;
 };
 
+/** Whether a type is the checker's error type, which also prints as `any` or as the missing name. */
+const isErrorType = (type: ts.Type): boolean =>
+	(type as { intrinsicName?: string }).intrinsicName === 'error';
+
+/**
+ * Whether an error type stands for a class, an enum, or an enum's member of the component's script.
+ * svelte2tsx can move an interface or alias out of its render function, and leaves the classes and
+ * enums inside, so such a name doesn't resolve where the interface now is. On its own the type still
+ * prints right. In a union, an optional prop's included, or an intersection, it is lost as `any`, and
+ * this is `false`.
+ *
+ * TODO: this is also `true` for `B['x']` and `Partial<B>` of a class `B`, which print as `B`
+ *
+ * @param node - a node inside the render function
+ */
+const isScriptClassOrEnum = (type: ts.Type, node: ts.Node, checker: ts.TypeChecker): boolean => {
+	const names: Array<string> = [];
+	// a dotted name (`Enum.Member`) is a chain of parents
+	let unresolved: (ts.Symbol & { parent?: ts.Symbol }) | undefined = type.aliasSymbol;
+	for (; unresolved; unresolved = unresolved.parent) names.unshift(unresolved.name);
+	const [first, ...members] = names;
+	let symbol = checker
+		.getSymbolsInScope(node, ts.SymbolFlags.Class | ts.SymbolFlags.Enum)
+		.find((s) => s.name === first);
+	for (const member of members) symbol = symbol?.exports?.get(ts.escapeLeadingUnderscores(member));
+	// a class's static members are in its `exports` too, and aren't types
+	return symbol !== undefined && (symbol.flags & ts.SymbolFlags.Type) !== 0;
+};
+
+/**
+ * Whether a written type has a name in it that doesn't resolve, at any depth, including in the
+ * project's own aliases and interfaces that it names. The types of members don't count, since a
+ * missing one leaves the member in place.
+ */
+const hasUnresolvedName = (written: ts.Node, ctx: ExtractContext): boolean => {
+	const { checker } = ctx;
+	const visited = new Set<ts.Node>();
+	const visit = (node: ts.Node): boolean => {
+		if (visited.has(node) || ts.isTypeElement(node) || ts.isJSDocPropertyTag(node)) return false;
+		visited.add(node);
+		if (ts.isTypeNode(node) && isErrorType(checker.getTypeFromTypeNode(node))) return true;
+		const name = ts.isTypeReferenceNode(node)
+			? node.typeName
+			: ts.isExpressionWithTypeArguments(node)
+				? node.expression
+				: ts.isImportTypeNode(node)
+					? node.qualifier
+					: undefined;
+		if (name) {
+			let symbol = checker.getSymbolAtLocation(name);
+			if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+			for (const declaration of symbol?.declarations ?? []) {
+				if (
+					(ts.isTypeAliasDeclaration(declaration) ||
+						ts.isInterfaceDeclaration(declaration) ||
+						ts.isJSDocTypedefTag(declaration)) &&
+					!ctx.isExternalFile(declaration.getSourceFile()) &&
+					visit(declaration)
+				) {
+					return true;
+				}
+			}
+		}
+		return ts.forEachChild(node, visit) ?? false;
+	};
+	return visit(written);
+};
+
+/**
+ * Whether a props type is taken to have lost its props to a name that doesn't resolve: it is the
+ * error type, or, as with `Omit<Missing, 'a'>`, it has no props and `hasUnresolvedName` finds one.
+ *
+ * @param isProp - which of the type's properties are props. All are when absent
+ */
+const isUnresolvedPropsType = (
+	type: ts.Type,
+	node: ts.Node,
+	ctx: ExtractContext,
+	isProp: (name: string) => boolean = () => true
+): boolean =>
+	isErrorType(type) ||
+	(!ctx.checker.getPropertiesOfType(type).some((p) => isProp(p.name)) &&
+		hasUnresolvedName(node, ctx));
+
 /** How much of a `$props()` type a diagnostic quotes, in characters. An inline one can run to thousands. */
 const PROPS_TYPE_TEXT_MAX = 80;
 
@@ -1149,8 +1306,8 @@ const PROPS_TYPE_TEXT_MAX = 80;
  * declaration has no type, such as an undestructured `let props = $props()`, or when the checker
  * throws on the type.
  *
- * A type that the checker throws on is reported as `svelte_prop_failed`, and so is one that doesn't
- * resolve, which has no properties to read. An `any` that the author wrote isn't.
+ * A type that the checker throws on is reported as `svelte_prop_failed`, and so is one that has no
+ * properties to read because a name in it doesn't resolve. An `any` that the author wrote isn't.
  */
 const resolveRunesPropsAnchor = (
 	metadata: PropsMetadata,
@@ -1173,13 +1330,14 @@ const resolveRunesPropsAnchor = (
 	// `filterDocumentedProperties` and snippet extraction walk, so a resolved
 	// type without one is useless
 	let type: ts.Type | undefined;
+	let unresolved = false;
 	try {
 		// not `getTypeAtLocation`, which gives an error type for JSDoc-only syntax (`*`, `!Props`)
 		type = ctx.checker.getTypeFromTypeNode(typeNode);
+		unresolved = isUnresolvedPropsType(type, typeNode, ctx);
 	} catch (_) {
-		// reported below
+		// reported below when there is no type
 	}
-	const unresolved = (type as { intrinsicName?: string } | undefined)?.intrinsicName === 'error';
 	if (!type || unresolved) {
 		const written = writtenPropsType(typeNode, ctx.checker);
 		// a JSDoc type over several lines has a `*` at the start of each
@@ -1222,8 +1380,9 @@ const resolveRunesPropsAnchor = (
  * the types (`resolveLegacyPropsAnchor`). A component that svelte2tsx read as runes isn't scanned,
  * since its exported bindings are instance exports.
  *
- * When the render mode or the `props` value isn't recognized, no prop is documented, and each
- * exported one is reported as `svelte_prop_failed`.
+ * When the render mode or the `props` value isn't recognized, or the author's `$$Props` has no props
+ * because a name in it doesn't resolve, no prop is documented, and each exported one is reported as
+ * `svelte_prop_failed`.
  *
  * @param svelteSource - the original source, for the lines of the diagnostics
  */
@@ -1244,19 +1403,42 @@ const resolveExportLetPropsAnchor = (
 		renderMode === 'legacy'
 			? resolveLegacyPropsAnchor(renderReturnValue(nodes, 'props'), ctx.checker)
 			: undefined;
-	if (!legacyAnchor) {
+	const reportProps = (reason: string): void => {
 		for (const prop of props) {
 			ctx.diagnostics.push({
 				kind: 'svelte_prop_failed',
 				file: diagnosticFile,
 				line: lineOfOffset(svelteSource, instanceScript.tag.start + prop.pos),
-				message: `Failed to extract prop "${prop.name}" in ${componentName}: the svelte2tsx output has no recognized props type for its legacy export let syntax. svelte2tsx may not have read the instance script, or its version may be incompatible.`,
+				message: `Failed to extract prop "${prop.name}" in ${componentName}: ${reason}`,
 				severity: 'warning',
 				componentName,
 				propName: prop.name
 			});
 		}
+	};
+	if (!legacyAnchor) {
+		reportProps(
+			'the svelte2tsx output has no recognized props type for its legacy export let syntax. svelte2tsx may not have read the instance script, or its version may be incompatible.'
+		);
 		return undefined;
+	}
+	if (legacyAnchor.kind === 'authored') {
+		let unresolved = false;
+		try {
+			unresolved = isUnresolvedPropsType(
+				legacyAnchor.type,
+				legacyAnchor.node,
+				ctx,
+				(name) => !accessors.has(name)
+			);
+		} catch (_) {
+			// the props are read as usual
+		}
+		if (unresolved) {
+			reportProps(
+				'the checker could not resolve $$Props. A name in it may not exist, or its import may not resolve.'
+			);
+		}
 	}
 
 	const scriptNames = props.map((p) => p.name);
@@ -1287,7 +1469,10 @@ const resolveExportLetPropsAnchor = (
  * properties are props, and in what order.
  *
  * A prop whose type the checker throws on is usually typed `any`, with a `svelte_prop_failed`
- * warning. A prop's type that doesn't resolve, such as a missing import, gets no warning.
+ * warning. One whose type doesn't resolve, such as a missing import, gets the warning too, and is
+ * typed as the checker prints it. A type with a missing name inside it (`Missing[]`) gets none, and
+ * neither does a required prop written as just a class or enum of the script, as in `{b: B}`
+ * (`isScriptClassOrEnum`).
  */
 const extractPropsViaChecker = (
 	virtualSource: ts.SourceFile,
@@ -1381,8 +1566,39 @@ const extractPropsViaChecker = (
 		let typeInfo: TypeJson | undefined;
 		let callableParams: Array<ParameterJsonInput> | undefined;
 		let callbackReturn: SignatureReturnTarget | undefined;
+		const reportProp = (message: string): void => {
+			// a prop declared outside the virtual, as in an imported props type, has no position here
+			let position: { line: number; column: number } | undefined;
+			if (propDecl) {
+				const propSource = propDecl.getSourceFile();
+				if (propSource.fileName === virtualSource.fileName) {
+					position = mapVirtualPosition(propDecl, propSource, sourceMap);
+				}
+			}
+			diagnostics.push({
+				kind: 'svelte_prop_failed',
+				file: diagnosticFile,
+				line: position?.line,
+				column: position?.column,
+				message,
+				severity: 'warning',
+				componentName,
+				propName: prop.name
+			});
+		};
 		try {
 			const propType = checker.getTypeOfSymbolAtLocation(prop, propsTypeNode);
+			if (
+				isErrorType(propType) &&
+				!(
+					propDecl?.getSourceFile() === ownFile &&
+					isScriptClassOrEnum(propType, propsTypeNode, checker)
+				)
+			) {
+				reportProp(
+					`The checker could not resolve the type of prop "${prop.name}" in ${componentName}. A name in it may not exist, or its import may not resolve.`
+				);
+			}
 			// a legacy JS prop made optional by its initializer is stripped the same way
 			const widened = optionalWidened(ctx, optional);
 			typeString = getTypeSignature(propType, checker, widened);
@@ -1422,26 +1638,9 @@ const extractPropsViaChecker = (
 				}
 			}
 		} catch (err) {
-			// a prop declared outside the virtual, as in an imported props type, has no position here
-			let finalLine: number | undefined;
-			let finalColumn: number | undefined;
-			if (propDecl) {
-				const propSource = propDecl.getSourceFile();
-				if (propSource.fileName === virtualSource.fileName) {
-					const mapped = mapVirtualPosition(propDecl, propSource, sourceMap);
-					if (mapped) ({ line: finalLine, column: finalColumn } = mapped);
-				}
-			}
-			diagnostics.push({
-				kind: 'svelte_prop_failed',
-				file: diagnosticFile,
-				line: finalLine,
-				column: finalColumn,
-				message: `Failed to resolve type for prop "${prop.name}" in ${componentName}, falling back to 'any': ${toErrorMessage(err)}`,
-				severity: 'warning',
-				componentName,
-				propName: prop.name
-			});
+			reportProp(
+				`Failed to resolve type for prop "${prop.name}" in ${componentName}, falling back to 'any': ${toErrorMessage(err)}`
+			);
 		}
 
 		props.push(
@@ -1665,6 +1864,16 @@ export const analyzeSvelteModule = (
 	const instanceScriptSource = instanceScript
 		? parseScriptContent(instanceScript.content)
 		: undefined;
+	const moduleScript = scriptTags.find((tag) => isModuleScript(tag.attributes));
+	const moduleScriptSource = moduleScript ? parseScriptContent(moduleScript.content) : undefined;
+	for (const [tag, script] of [
+		[moduleScript, moduleScriptSource],
+		[instanceScript, instanceScriptSource]
+	] as const) {
+		if (tag && script) {
+			reportScriptError(tag, script, sourceFile.content, diagnosticFile, diagnostics);
+		}
+	}
 
 	// Locate the svelte2tsx landmarks once — the legacy props anchor, the
 	// default slot, generics, doc comment, and source line all read from them
@@ -1759,13 +1968,22 @@ export const analyzeSvelteModule = (
 	// query, like the other per-component warnings
 	const css = virtualFile.css ?? analyzeComponentCss(sourceFile.content);
 	const csspropTags = componentTsdoc?.tsdoc.cssProperties ?? [];
-	// the range to look for the tags in: the HTML comment, or the whole instance
-	// script for a JSDoc
+	// the range to look for the tags in: the HTML comment or the JSDoc, or the whole
+	// instance script when the JSDoc can't be mapped, as without a source map
+	const jsdocRange =
+		componentTsdoc?.range &&
+		mapVirtualRange(
+			componentTsdoc.range,
+			virtualTsSource,
+			sourceFile.content,
+			virtualFile.sourceMap
+		);
 	const [docStart, docEnd] =
 		componentTsdoc?.source === 'script'
-			? instanceScript
-				? [instanceScript.start, instanceScript.start + instanceScript.content.length]
-				: [0, 0]
+			? (jsdocRange ??
+				(instanceScript
+					? [instanceScript.start, instanceScript.start + instanceScript.content.length]
+					: [0, 0]))
 			: htmlComponentComment
 				? [
 						htmlComponentComment.start,
@@ -1881,9 +2099,8 @@ export const analyzeSvelteModule = (
 	const instanceModuleComment = instanceScriptSource
 		? extractModuleComment(instanceScriptSource)
 		: undefined;
-	const moduleScript = scriptTags.find((tag) => isModuleScript(tag.attributes));
-	const scriptModuleComment = moduleScript
-		? extractSvelteModuleComment(moduleScript.content)
+	const scriptModuleComment = moduleScriptSource
+		? extractModuleComment(moduleScriptSource)
 		: undefined;
 	const htmlModuleComment = extractHtmlModuleComment(sourceFile.content);
 	const moduleCommentSources = [

@@ -71,6 +71,7 @@ export const DiagnosticKind = s.literals([
 	'source_map_failed',
 	'duplicate_declaration',
 	'transform_failed',
+	'script_parse_failed',
 	'resolver_failed',
 	'alias_lost',
 	'commonjs_unsupported',
@@ -237,20 +238,22 @@ export interface SveltePropDiagnosticSchema extends s.Schema<
 /**
  * Some or all of a component's props couldn't be read. `message` says which of these happened:
  *
- * - TypeScript threw on one prop's type. The prop stays, usually with the type `any`.
- * - The type of `$props()` doesn't resolve, as when a name in it doesn't exist or is imported from a
- *   missing file, or TypeScript threw on it. The component documents no props. The position is the
- *   type's.
- * - A legacy component's props type couldn't be found in what svelte2tsx generated. It documents no
- *   props, and there is one diagnostic for each `export let`, at its line.
+ * - One prop's type doesn't resolve, as when it is imported from a missing file, or TypeScript threw
+ *   on it. The prop stays, usually with the type `any` or the name that is missing.
+ * - The type of `$props()` doesn't resolve, or TypeScript threw on it. The component documents no
+ *   props. The position is the type's.
+ * - A legacy component's `$$Props` doesn't resolve, or its props type couldn't be found in what
+ *   svelte2tsx generated. It documents no props, and there is one diagnostic for each `export let`,
+ *   at its line.
  * - TypeScript threw on the type of `children`, so `acceptsChildren` can be `false` when it
  *   shouldn't be.
  *
- * One missing name in a larger type can go unreported. `Omit<Missing, 'a'>` gives no props and no
- * diagnostic, and a prop whose own type is missing gives none either.
+ * A missing name in a larger type can go unreported, such as in a prop's type (`Missing[]`), or in
+ * the props type when others of its props are read (`Omit<Missing, 'a'> & {b: string}`).
  *
- * Nothing is marked `partial`. In the first case the position is absent when the prop is declared
- * outside the component, as in an imported props type.
+ * Nothing is marked `partial`. In the first case the position is absent for an `export let` in a
+ * component without `$$Props`, and for a prop with no declaration of its own in the component, as in
+ * an imported props type or `Record<'a', Missing>`.
  */
 export const SveltePropDiagnostic: SveltePropDiagnosticSchema = s.object(
 	SveltePropDiagnosticEntries
@@ -443,9 +446,10 @@ export interface MisplacedTagDiagnosticSchema extends s.Schema<
 /**
  * A tag has no effect where it's written, so the output drops it.
  *
- * - **On an overload after the first**: a tag that describes the function as a whole (`@example`,
- *   `@deprecated`, `@internal`, `@since`, `@see`, `@throws`, `@mutates`, `@default`, `@nodocs`).
- *   Move it to the first overload's comment. There is one diagnostic per tag name, at the overload.
+ * - **On an overload other than the one that documents the function**, usually the first: a tag
+ *   that describes the function as a whole (`@example`, `@deprecated`, `@internal`, `@since`,
+ *   `@see`, `@throws`, `@mutates`, `@default`, `@nodocs`).
+ *   Move it to that overload's comment. There is one diagnostic per tag name, at the overload.
  *   On any overload written in the type of a `const` or a member (`const f: {…}`), such a tag is
  *   dropped with no warning.
  * - **In a module comment**: a tag that only describes a declaration (`@param`, `@returns`,
@@ -734,8 +738,8 @@ export interface TransformFailedDiagnosticSchema extends s.Schema<
 > {}
 /**
  * svelte2tsx couldn't transform a `.svelte` file, usually because of a syntax error in the markup,
- * which `message` describes. A syntax error in a script isn't reported. The module is in the output
- * as a placeholder with `partial: true` and no declarations.
+ * which `message` describes. The module is in the output as a placeholder with `partial: true` and no
+ * declarations. A syntax error in a script is a `script_parse_failed` instead.
  */
 export const TransformFailedDiagnostic: TransformFailedDiagnosticSchema = s.object(
 	TransformFailedDiagnosticEntries
@@ -745,6 +749,35 @@ export interface TransformFailedDiagnostic extends s.SchemaObjectOutput<
 > {}
 export interface TransformFailedDiagnosticInput extends s.SchemaObjectInput<
 	typeof TransformFailedDiagnosticEntries
+> {}
+
+const ScriptParseFailedDiagnosticEntries = diagnosticEntries({
+	kind: s.literal('script_parse_failed')
+});
+/** @nodocs */
+export interface ScriptParseFailedDiagnosticSchema extends s.Schema<
+	ScriptParseFailedDiagnostic,
+	ScriptParseFailedDiagnosticInput,
+	'object',
+	typeof ScriptParseFailedDiagnosticEntries
+> {}
+/**
+ * A component's `<script>` or `<script module>` has a syntax error. The component is still
+ * documented, from what TypeScript makes of the rest of the script, so its props and exports can be
+ * wrong or missing. Nothing is marked `partial`.
+ *
+ * There is one diagnostic for each script in which TypeScript's parser finds an error, at the first,
+ * whose text is in `message`. An error that only Svelte reports, such as a type annotation without
+ * `lang="ts"`, gives none.
+ */
+export const ScriptParseFailedDiagnostic: ScriptParseFailedDiagnosticSchema = s.object(
+	ScriptParseFailedDiagnosticEntries
+);
+export interface ScriptParseFailedDiagnostic extends s.SchemaObjectOutput<
+	typeof ScriptParseFailedDiagnosticEntries
+> {}
+export interface ScriptParseFailedDiagnosticInput extends s.SchemaObjectInput<
+	typeof ScriptParseFailedDiagnosticEntries
 > {}
 
 const ResolverFailedDiagnosticEntries = diagnosticEntries({
@@ -928,6 +961,7 @@ export const Diagnostic = s.tagged_union('kind', [
 	SourceMapFailedDiagnostic,
 	DuplicateDeclarationDiagnostic,
 	TransformFailedDiagnostic,
+	ScriptParseFailedDiagnostic,
 	ResolverFailedDiagnostic,
 	AliasLostDiagnostic,
 	CommonjsUnsupportedDiagnostic,
@@ -955,6 +989,7 @@ export type Diagnostic =
 	| SourceMapFailedDiagnostic
 	| DuplicateDeclarationDiagnostic
 	| TransformFailedDiagnostic
+	| ScriptParseFailedDiagnostic
 	| ResolverFailedDiagnostic
 	| AliasLostDiagnostic
 	| CommonjsUnsupportedDiagnostic

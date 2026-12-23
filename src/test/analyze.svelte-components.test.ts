@@ -85,6 +85,40 @@ describe('script tags svelte2tsx reads otherwise than Svelte', () => {
 		assert.deepStrictEqual(diagnostics, []);
 	});
 
+	test('scripts with whitespace after an attribute = have their props and exports', async () => {
+		const { component, exports, diagnostics } =
+			await analyzeComponent(`<script module data-a= "b= c" lang= "ts">
+	export const a = 1;
+</script>
+<script
+	data-a=
+		'>'
+	lang=  ts
+	data-b
+>
+	let { b }: { b: string; c: Missing } = $props();
+</script >
+{'<script lang= "ts">let { d } = $props();</script>'}
+`);
+		assert.deepStrictEqual(
+			exports.map(({ name, sourceLine }) => ({ name, sourceLine })),
+			[{ name: 'a', sourceLine: 2 }]
+		);
+		assert.deepStrictEqual(
+			component.props.map(({ name, type }) => ({ name, type })),
+			[
+				{ name: 'b', type: 'string' },
+				{ name: 'c', type: 'Missing' }
+			]
+		);
+		assert.strictEqual(component.sourceLine, 4);
+		// the content keeps its offset
+		assert.deepStrictEqual(
+			diagnostics.map(({ kind, line, column }) => ({ kind, line, column })),
+			[{ kind: 'svelte_prop_failed', line: 10, column: 26 }]
+		);
+	});
+
 	test('a script closed with whitespace has its props after a byte-order mark', async () => {
 		const { component, diagnostics } = await analyzeComponent(`\ufeff<script lang="ts">
 	let { a }: { a: string } = $props();

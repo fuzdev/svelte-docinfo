@@ -718,8 +718,8 @@ const csspropTagText = (text: string, tagEnd: number): string => {
  * Of the tags there that name the property `name`, or of the malformed ones when `name` is
  * `undefined`, it is the one at index `occurrence`.
  *
- * Pass the range of the HTML comment the tag came from. For a JSDoc pass the whole instance script,
- * where a tag in another JSDoc can be taken for it.
+ * Pass the range of the comment the tag came from. When a JSDoc's range isn't known, pass the whole
+ * instance script, where a tag in another JSDoc can be taken for it.
  *
  * Only a tag at the start of a line is found, though TypeScript reads one in the middle of a line
  * too. A line of prose that starts with `@cssprop` is taken for a tag, unless it is in a closed

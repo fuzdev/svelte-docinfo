@@ -312,7 +312,7 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 	 * The number of the latest watcher event for each path. A handler that reads the file takes the
 	 * number first, and drops what it read if a newer event has been counted since. Without this, an
 	 * `unlink` that arrives during a `change`'s read is lost when the read lands with the content
-	 * of a file that is gone. The `unlink` of a file the session doesn't own isn't counted.
+	 * of a file that is gone.
 	 */
 	const eventSeqs = new Map<string, number>();
 	const stampEvent = (path: string): number => {
@@ -648,6 +648,8 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 				errorLog(err);
 			} finally {
 				hmrFlushPromise = null;
+				// changes that arrived during a flush that threw
+				if (pendingChanges.size > 0) void scheduleFlush();
 			}
 		})();
 		return hmrFlushPromise;
@@ -833,10 +835,9 @@ const svelteDocinfo = (options: VitePluginSvelteDocinfoOptions = {}): Plugin => 
 				if (!adoptedServers.has(devServer)) return;
 				const file = toPosixPath(rawFile);
 				pendingAdds.delete(file);
-				// TODO: this also drops the `unlink` of a new file whose `add` isn't
-				// ingested yet. If its content was read, the session then ingests a file that
-				// is gone, and what imports it takes its types.
-				if (!session?.has(file)) return;
+				// not only a file the session has: the `add` of a new one may not be
+				// ingested yet, and its content would outlive it
+				if (!isWatchedFile(file)) return;
 				stampEvent(file);
 				enqueueChange(file, null);
 			});
