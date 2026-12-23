@@ -577,7 +577,10 @@ export const d = seed;
 		});
 
 	const deepOf = (result: AnalyzeResultJson): DeclarationJson =>
-		declOf(result.modules.find((m) => m.path === 'deep.ts')!, 'd');
+		declOf(
+			result.modules.find((m) => m.path === 'deep.ts')!,
+			'd'
+		);
 
 	test('a container within the bound registers and recovers', async () => {
 		const result = await analyzeDeep(9);
