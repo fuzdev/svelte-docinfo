@@ -488,6 +488,13 @@ describe('baselineExcludesForBase', () => {
 		]);
 	});
 
+	test('escapes glob characters in the base', () => {
+		assert.deepStrictEqual(baselineExcludesForBase('src/[slug]'), [
+			'src/\\[slug\\]/**/node_modules/**',
+			'src/\\[slug\\]/**/.*/**'
+		]);
+	});
+
 	test("'' anchors at the project root", () => {
 		assert.deepStrictEqual(baselineExcludesForBase(''), ['**/node_modules/**', '**/.*/**']);
 	});
@@ -502,6 +509,16 @@ describe('includePatternBase', () => {
 	test('literal patterns yield their directory', () => {
 		assert.strictEqual(includePatternBase('src/foo.ts'), 'src');
 		assert.strictEqual(includePatternBase('vite.config.ts'), '');
+	});
+
+	test('an escaped glob character is part of the directory name', () => {
+		assert.strictEqual(includePatternBase('src/routes/\\[slug\\]/**/*.ts'), 'src/routes/[slug]');
+		assert.strictEqual(includePatternBase('src/routes/\\(app\\)/a.ts'), 'src/routes/(app)');
+		assert.strictEqual(includePatternBase('src/\\{x\\}/**/*.ts'), 'src/{x}');
+		// Only the opening bracket has to be escaped
+		assert.strictEqual(includePatternBase('src/\\[a\\]/\\[b]/**/*.ts'), 'src/[a]/[b]');
+		// An escaped backslash leaves the brace after it a brace
+		assert.strictEqual(includePatternBase('src/a\\\\{b,c}/*.ts'), 'src');
 	});
 
 	test('negated patterns yield null', () => {
@@ -617,6 +634,12 @@ describe('normalizeIncludePatterns', () => {
 		assert.deepStrictEqual(normalizeIncludePatterns([`!${ROOT}/src/gen/**`], ROOT), [
 			'!src/gen/**'
 		]);
+	});
+
+	test('a doubled slash after the root leaves no leading slash', () => {
+		const normalized = normalizeIncludePatterns([`${ROOT}//src/**`, `!${ROOT}///gen/**`], ROOT);
+		assert.deepStrictEqual(normalized, ['src/**', '!gen/**']);
+		assert.deepStrictEqual(normalizeIncludePatterns(normalized, ROOT), normalized);
 	});
 
 	test('an out-of-root absolute pattern throws', () => {

@@ -351,6 +351,11 @@ describe('deriveIncludePatterns', () => {
 		]);
 	});
 
+	test('escapes glob characters in a source path', () => {
+		const [pattern] = deriveIncludePatterns(['src/routes/(app)/[slug]']);
+		assert.ok(pattern!.startsWith('src/routes/\\(app\\)/\\[slug\\]/**/*.'), pattern);
+	});
+
 	test('returns an empty array for an empty input', () => {
 		assert.deepStrictEqual(deriveIncludePatterns([]), []);
 	});

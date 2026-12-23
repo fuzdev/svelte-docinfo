@@ -87,8 +87,9 @@ npx svelte-docinfo | jq -r '.modules[].declarations[].name'  # list all exported
 					<tr>
 						<td class="white-space:nowrap"><code>-o, --output &lt;file&gt;</code></td>
 						<td>
-							output file (default: stdout; <code>-</code> also means stdout, so
-							<Code lang="bash" inline content={'-o "$OUT"'} /> works when <code>$OUT=-</code>)
+							output file, relative to the working directory (default: stdout; <code>-</code> also
+							means stdout, so <Code lang="bash" inline content={'-o "$OUT"'} /> works when
+							<code>$OUT=-</code>)
 						</td>
 					</tr>
 					<tr>
@@ -175,9 +176,9 @@ npx svelte-docinfo | jq -r '.modules[].declarations[].name'  # list all exported
 			</p>
 			<p>
 				Exit codes: <strong>0</strong> success, <strong>1</strong> analysis errors,
-				<strong>2</strong> CLI errors (an unknown flag, a missing or invalid option value) or a
-				thrown analysis error (a missing or unloadable <code>tsconfig.json</code>, strict exports
-				discovery failing).
+				<strong>2</strong> CLI errors (an unknown flag, a missing or invalid option value, a project
+				root that isn't a directory) or a thrown analysis error (a missing or unloadable
+				<code>tsconfig.json</code>, strict exports discovery failing).
 			</p>
 		</TomeSection>
 

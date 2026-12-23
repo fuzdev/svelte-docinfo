@@ -159,7 +159,7 @@ export interface AnalyzeFromFilesOptions {
 	discovery?: Discovery;
 	/**
 	 * The build output's directory, which `exports` paths are mapped back from. It's relative to
-	 * `projectRoot`, with no `./` or trailing slash.
+	 * `projectRoot`, or absolute inside it.
 	 * @default 'dist'
 	 */
 	distDir?: string;

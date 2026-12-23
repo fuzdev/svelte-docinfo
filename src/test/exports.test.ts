@@ -2,7 +2,12 @@ import { test, assert, describe } from 'vitest';
 import { writeFile, mkdir, chmod } from 'node:fs/promises';
 import { join } from 'node:path';
 
-import { parsePackageExports, mapDistToSource, discoverFromExports } from '#lib/exports.ts';
+import {
+	parsePackageExports,
+	mapDistToSource,
+	discoverFromExports,
+	type ExportsDiscoveryOptions
+} from '#lib/exports.ts';
 
 import { withTestDir } from './test-helpers.ts';
 
@@ -158,6 +163,54 @@ describe('parsePackageExports', () => {
 		});
 	});
 
+	test('a string, an array, or bare conditions are the `.` entry, as in Node', async () => {
+		const parse = async (exports: unknown) => {
+			let result: Awaited<ReturnType<typeof parsePackageExports>> | undefined;
+			await withTestDir(async (dir) => {
+				await writeFile(join(dir, 'package.json'), JSON.stringify({ exports }));
+				result = await parsePackageExports(dir);
+			});
+			assert.ok(result);
+			return result;
+		};
+		for (const exports of [
+			'./dist/index.js',
+			['./dist/index.js'],
+			{ types: './dist/index.d.ts', default: './dist/index.js' }
+		]) {
+			const result = await parse(exports);
+			assert.deepStrictEqual(result, await parse({ '.': exports }));
+			assert.ok(result.hasExports);
+			assert.deepStrictEqual(
+				result.entries.map((e) => [e.specifier, e.conditions.default]),
+				[['.', './dist/index.js']]
+			);
+		}
+	});
+
+	test('a `.cjs` or `.d.cts` target never replaces another', async () => {
+		await withTestDir(async (dir) => {
+			const esm = { types: './dist/a.d.ts', default: './dist/a.js' };
+			const cjs = { types: './dist/a.d.cts', default: './dist/a.cjs' };
+			await writeFile(
+				join(dir, 'package.json'),
+				JSON.stringify({
+					exports: {
+						'./a.js': { import: esm, require: cjs },
+						'./b.js': { require: cjs, import: esm },
+						'./c.js': { require: cjs }
+					}
+				})
+			);
+
+			const { entries } = await parsePackageExports(dir);
+			assert.deepStrictEqual(
+				entries.map((e) => ({ ...e.conditions })),
+				[esm, esm, cjs]
+			);
+		});
+	});
+
 	test('parses mixed concrete and wildcard entries', async () => {
 		await withTestDir(async (dir) => {
 			await writeFile(
@@ -201,6 +254,11 @@ describe('mapDistToSource', () => {
 	test('keeps .svelte for svelte condition', () => {
 		const result = mapDistToSource('./dist/Button.svelte', 'svelte', defaults);
 		assert.strictEqual(result, 'src/lib/Button.svelte');
+	});
+
+	test('maps .js to .ts for svelte condition', () => {
+		const result = mapDistToSource('./dist/index.js', 'svelte', defaults);
+		assert.strictEqual(result, 'src/lib/index.ts');
 	});
 
 	test('keeps .css extension', () => {
@@ -338,7 +396,8 @@ describe('condition priority via mapDistToSource', () => {
  */
 const discoverWith = async (
 	files: Record<string, string>,
-	exports: Record<string, unknown>
+	exports: unknown,
+	options?: Partial<ExportsDiscoveryOptions>
 ): Promise<Array<string>> => {
 	let discovered: Array<string> = [];
 	await withTestDir(async (dir) => {
@@ -348,7 +407,7 @@ const discoverWith = async (
 			await writeFile(absPath, content);
 		}
 		await writeFile(join(dir, 'package.json'), JSON.stringify({ exports }));
-		const result = await discoverFromExports({ projectRoot: dir });
+		const result = await discoverFromExports({ projectRoot: dir, ...options });
 		assert.ok(result.files);
 		discovered = result.files.map((f) => f.id.slice(dir.length + 1)).sort();
 	});
@@ -356,6 +415,21 @@ const discoverWith = async (
 };
 
 describe('discoverFromExports', () => {
+	test('finds the source of a package whose `.js` is CommonJS and whose `.mjs` is ESM', async () => {
+		assert.deepStrictEqual(
+			await discoverWith(
+				{ 'src/lib/index.ts': '' },
+				{
+					'.': {
+						import: { types: './dist/index.d.mts', default: './dist/index.mjs' },
+						require: { types: './dist/index.d.ts', default: './dist/index.js' }
+					}
+				}
+			),
+			['src/lib/index.ts']
+		);
+	});
+
 	test('discovers concrete exports', async () => {
 		await withTestDir(async (dir) => {
 			await mkdir(join(dir, 'src/lib'), { recursive: true });
@@ -750,6 +824,120 @@ describe('discoverFromExports', () => {
 		});
 	});
 
+	test('a string `exports` finds its source', async () => {
+		assert.deepStrictEqual(
+			await discoverWith({ 'src/lib/index.ts': '', 'src/lib/other.ts': '' }, './dist/index.js'),
+			['src/lib/index.ts']
+		);
+	});
+
+	test('a `svelte` condition that names a built .js finds its TypeScript source', async () => {
+		assert.deepStrictEqual(
+			await discoverWith(
+				{ 'src/lib/index.ts': '', 'src/lib/a.ts': '', 'src/lib/plain.js': '' },
+				{
+					'.': { types: './dist/index.d.ts', svelte: './dist/index.js' },
+					'./a': { svelte: './dist/a.js', default: './dist/a.js' },
+					'./plain': { svelte: './dist/plain.js' }
+				}
+			),
+			['src/lib/a.ts', 'src/lib/index.ts', 'src/lib/plain.js']
+		);
+	});
+
+	test('nested `import` and `require` conditions find the source of the `import` one', async () => {
+		assert.deepStrictEqual(
+			await discoverWith(
+				{ 'src/lib/index.ts': '' },
+				{
+					'.': {
+						import: { types: './dist/index.d.ts', default: './dist/index.js' },
+						require: { types: './dist/index.d.cts', default: './dist/index.cjs' }
+					}
+				}
+			),
+			['src/lib/index.ts']
+		);
+	});
+
+	test('a wildcard after part of a name crosses directories', async () => {
+		const files = {
+			'src/lib/icon-a.ts': '',
+			'src/lib/icon-b/c.ts': '',
+			'src/lib/icon-b/d/e.ts': '',
+			'src/lib/icon-b/node_modules/f.ts': '',
+			'src/lib/other/icon-g.ts': '',
+			'src/lib/icon-secret/h.ts': ''
+		};
+		assert.deepStrictEqual(
+			await discoverWith(files, {
+				'./icon-*.js': './dist/icon-*.js',
+				'./icon-secret/*': null
+			}),
+			['src/lib/icon-a.ts', 'src/lib/icon-b/c.ts', 'src/lib/icon-b/d/e.ts']
+		);
+		// at the project root it stays in one directory, as `*.ts` does there
+		assert.deepStrictEqual(
+			await discoverWith(
+				{ 'da.ts': '', 'dist/db.ts': '' },
+				{ './d*.js': './dist/d*.js' },
+				{ sourceDir: '' }
+			),
+			['da.ts']
+		);
+	});
+
+	test('takes `distDir` and `sourceDir` in any form that `sourceRoot` accepts', async () => {
+		const files = {
+			'src/lib/index.ts': '',
+			'src/lib/x/a.ts': '',
+			'src/lib/x/a.test.ts': '',
+			'src/lib/internal/b.ts': ''
+		};
+		const exports = {
+			'.': './build/index.js',
+			'./t': './build/x/a.test.js',
+			'./*.js': './build/*.js',
+			'./internal/*': null
+		};
+		for (const [distDir, sourceDir] of [
+			['./build', './src/lib'],
+			['build/', 'src/lib/'],
+			['./x/../build/', './src/x/../lib']
+		]) {
+			assert.deepStrictEqual(
+				await discoverWith(files, exports, { distDir, sourceDir, exclude: ['**/*.test.ts'] }),
+				['src/lib/index.ts', 'src/lib/x/a.ts'],
+				`${distDir} ${sourceDir}`
+			);
+		}
+		await withTestDir(async (dir) => {
+			await mkdir(join(dir, 'src/lib'), { recursive: true });
+			await writeFile(join(dir, 'src/lib/index.ts'), '');
+			await writeFile(join(dir, 'package.json'), JSON.stringify({ exports }));
+			const { files } = await discoverFromExports({
+				projectRoot: dir,
+				distDir: join(dir, 'build'),
+				sourceDir: join(dir, 'src/lib')
+			});
+			assert.deepStrictEqual(
+				files?.map((f) => f.id),
+				[join(dir, 'src/lib/index.ts')]
+			);
+		});
+	});
+
+	test('a source directory with glob characters in its name is matched literally', async () => {
+		assert.deepStrictEqual(
+			await discoverWith(
+				{ 'src/(app)/a.ts': '', 'src/(app)/node_modules/b.ts': '' },
+				{ './*.js': './dist/*.js' },
+				{ sourceDir: 'src/(app)' }
+			),
+			['src/(app)/a.ts']
+		);
+	});
+
 	test('deduplicates across .js and .ts patterns', async () => {
 		await withTestDir(async (dir) => {
 			await mkdir(join(dir, 'src/lib'), { recursive: true });
@@ -882,6 +1070,21 @@ describe('discoverFromExports', () => {
 			await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'test' }));
 			const { files } = await discoverFromExports({ projectRoot: dir });
 			assert.isNull(files);
+		});
+	});
+
+	test('a target that names a directory has no source file', async () => {
+		await withTestDir(async (dir) => {
+			await mkdir(join(dir, 'src/lib/utils'), { recursive: true });
+			await writeFile(join(dir, 'src/lib/utils/a.ts'), 'export const a = 1;');
+			await writeFile(
+				join(dir, 'package.json'),
+				JSON.stringify({ exports: { './utils': './dist/utils' } })
+			);
+			assert.deepEqual(await discoverFromExports({ projectRoot: dir }), {
+				files: [],
+				diagnostics: []
+			});
 		});
 	});
 

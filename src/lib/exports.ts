@@ -8,10 +8,10 @@
  * @module
  */
 
-import { readFile, access } from 'node:fs/promises';
+import { readFile, stat } from 'node:fs/promises';
 import { join, relative, resolve } from 'node:path';
 import picomatch from 'picomatch';
-import { glob } from 'tinyglobby';
+import { escapePath, glob } from 'tinyglobby';
 
 import type { SourceFileInfo } from './source.ts';
 import type { Diagnostic } from './diagnostics.ts';
@@ -26,8 +26,8 @@ import { baselineExcludesForBase, hasBaselineExcludedSegment } from './source-co
 /** An entry of package.json `exports` that has a target. */
 export interface ExportEntry {
 	/**
-	 * The key, such as `.` or `./*.js`. When `exports` is written as conditions alone
-	 * (`{"types": …, "default": …}`), each condition is an entry and this is its name.
+	 * The key, such as `.` or `./*.js`. It's `.` when `exports` has no keys: a string, an array, or
+	 * conditions alone (`{"types": …, "default": …}`).
 	 */
 	specifier: string;
 	/** Whether the key has a `*`. */
@@ -37,8 +37,9 @@ export interface ExportEntry {
 	 * `{types: './dist/index.d.ts', default: './dist/index.js'}`. A plain string is under
 	 * `default`.
 	 *
-	 * Nested conditions are flattened to the innermost name, where the last one wins. So
-	 * `{import: {default: './a.js'}, require: {default: './a.cjs'}}` is `{default: './a.cjs'}`.
+	 * Nested conditions are flattened to the innermost name, where the last one wins, except that a
+	 * `.cjs` or `.d.cts` target never replaces another. So
+	 * `{import: {default: './a.js'}, require: {default: './a.cjs'}}` is `{default: './a.js'}`.
 	 */
 	conditions: Record<string, string>;
 }
@@ -47,16 +48,13 @@ export interface ExportsDiscoveryOptions {
 	/** The project root: absolute, with forward slashes and no trailing slash. */
 	projectRoot: string;
 	/**
-	 * The build output's directory, relative to `projectRoot`. No `./` or trailing slash, or no
-	 * entry matches.
+	 * The build output's directory, relative to `projectRoot`, or absolute inside it.
 	 * @default `'dist'`
 	 */
 	distDir?: string;
 	/**
-	 * The directory that `distDir` is built from, relative to `projectRoot`. No `./` or trailing
-	 * slash: files are still found with one, but blocked keys, and `exclude` on an entry that names
-	 * one file, stop applying. `''` is `projectRoot` itself, where a `./*.js` entry finds only
-	 * top-level files.
+	 * The directory that `distDir` is built from, relative to `projectRoot`, or absolute inside it.
+	 * `''` is `projectRoot` itself, where a `./*.js` entry finds only top-level files.
 	 * @default `'src/lib'`
 	 */
 	sourceDir?: string;
@@ -91,8 +89,8 @@ export interface ParsedExports {
 	 */
 	blocked: Array<string>;
 	/**
-	 * Whether package.json has `exports` as an object. It's `false` for a string
-	 * (`"exports": "./dist/index.js"`), and for a package.json that is missing or malformed.
+	 * Whether package.json has `exports`: an object, an array, or a string that isn't empty. It's
+	 * `false` for a package.json that is missing or malformed.
 	 */
 	hasExports: boolean;
 }
@@ -123,14 +121,14 @@ export const parsePackageExports = async (projectRoot: string): Promise<ParsedEx
 	}
 
 	const exportsField = pkg.exports;
-	if (!exportsField || typeof exportsField !== 'object') {
+	if (!exportsField || (typeof exportsField !== 'object' && typeof exportsField !== 'string')) {
 		return { entries: [], blocked: [], hasExports: false };
 	}
 
 	const entries: Array<ExportEntry> = [];
 	const blocked: Array<string> = [];
 
-	for (const [specifier, value] of Object.entries(exportsField as Record<string, unknown>)) {
+	for (const [specifier, value] of Object.entries(toSubpathExports(exportsField))) {
 		// Skip package.json self-reference
 		if (specifier === './package.json') continue;
 
@@ -160,6 +158,18 @@ export const parsePackageExports = async (projectRoot: string): Promise<ParsedEx
 	}
 
 	return { entries, blocked, hasExports: true };
+};
+
+/**
+ * The `exports` field keyed by subpath. As in Node, a string, an array, or an object with no key
+ * that starts with `.` is the target of the `.` key.
+ */
+const toSubpathExports = (exportsField: string | object): Record<string, unknown> => {
+	if (typeof exportsField === 'string' || Array.isArray(exportsField)) return { '.': exportsField };
+	const keys = Object.keys(exportsField);
+	return keys.length > 0 && !keys.some((k) => k.startsWith('.'))
+		? { '.': exportsField }
+		: (exportsField as Record<string, unknown>);
 };
 
 /**
@@ -195,9 +205,10 @@ const flattenConditions = (value: unknown, prefix?: string): Record<string, stri
 		// `conditions[key]`); avoids prototype keys leaking into membership/lookup.
 		const result: Record<string, string> = Object.create(null);
 		for (const [key, nested] of Object.entries(value as Record<string, unknown>)) {
-			const flattened = flattenConditions(nested, key);
-			if (flattened) {
-				Object.assign(result, flattened);
+			for (const [name, path] of Object.entries(flattenConditions(nested, key) ?? {})) {
+				// A `.cjs` leads to no source that is analyzed, so it never replaces another target
+				if (name in result && /\.c[jt]s$/.test(path)) continue;
+				result[name] = path;
 			}
 		}
 		return Object.keys(result).length > 0 ? result : null;
@@ -283,10 +294,10 @@ export const createBlockedSpecifierChecker = (
  * isn't checked.
  *
  * `.js` becomes `.ts` and `.mjs` becomes `.mts`, and any other extension stays. A `.js` can also
- * come from a `.tsx`, `.js`, or `.jsx` source, which `discoverFromExports` looks for too. Under the
- * `svelte` condition every extension stays, `.js` included.
+ * come from a `.tsx`, `.js`, or `.jsx` source, which `discoverFromExports` looks for too.
  *
  * @param distPath - a target from `exports`, which can have a `*`
+ * @param options.distDir - with no `./` or trailing slash, or every result is `null`
  *
  * @example
  * ```ts
@@ -318,11 +329,6 @@ export const mapDistToSource = (
 	// `fileExists` check.
 	const relPath = normalized.slice(distDir.length + 1);
 	const sourceBase = sourceDir ? `${sourceDir}/${relPath}` : relPath;
-
-	// Extension mapping based on condition
-	if (condition === 'svelte') {
-		return sourceBase;
-	}
 
 	if (sourceBase.endsWith('.css')) {
 		return sourceBase;
@@ -382,14 +388,17 @@ const selectCondition = (conditions: Record<string, string>): [string, string] |
  * A wildcard entry like `./*.js` finds files at any depth. It also finds the other sources that a
  * `.js` can stand for, which include `.svelte` and `.css` files.
  *
- * An entry whose source file isn't found is skipped without a diagnostic. That happens to a
- * `svelte` condition that names a `.js` file built from TypeScript (`"svelte": "./dist/index.js"`),
- * since `mapDistToSource` keeps its extension.
+ * An entry whose source file isn't found is skipped without a diagnostic.
  */
 export const discoverFromExports = async (
 	options: ExportsDiscoveryOptions
 ): Promise<ExportsDiscoveryResult> => {
-	const { projectRoot, distDir = 'dist', sourceDir = 'src/lib', exclude } = options;
+	const { projectRoot, exclude } = options;
+	// The one form that the prefix checks below match
+	const toRelativeDir = (dir: string): string =>
+		toPosixPath(relative(projectRoot, resolve(projectRoot, toPosixPath(dir))));
+	const distDir = toRelativeDir(options.distDir ?? 'dist');
+	const sourceDir = toRelativeDir(options.sourceDir ?? 'src/lib');
 
 	const parsed = await parsePackageExports(projectRoot);
 	if (!parsed.hasExports) return { files: null, diagnostics: [] };
@@ -499,20 +508,21 @@ const resolveConcreteExport = async (
 };
 
 /**
- * A mapped wildcard path as a glob that crosses directories, as the `*` of `exports` does:
- * `src/lib/*.ts` becomes `src/lib/**\/*.ts`. Without that, nested modules are silently missed.
+ * A mapped wildcard path as globs that cross directories, as the `*` of `exports` does:
+ * `src/lib/*.ts` becomes `src/lib/**\/*.ts`, and `src/lib/icon-*.ts` also gets
+ * `src/lib/icon-*\/**\/*.ts`. Without that, nested modules are silently missed.
  *
- * Two forms stay as they are, and find files in one directory only:
- *
- * - a `*` after part of a name (`src/lib/icon-*.ts`)
- * - a `*` at the project root (`*.ts`, from an empty `sourceDir`), which would take in the build
- *   output too
+ * A `*` at the project root (`*.ts`, from an empty `sourceDir`) finds files in one directory only,
+ * since it would take in the build output too.
  */
-const toRecursiveExportGlob = (pattern: string): string => {
+const toRecursiveExportGlobs = (pattern: string): Array<string> => {
 	const split = splitAtFirstStar(pattern);
-	if (split === null) return pattern;
-	if (split.before.endsWith('/')) return `${split.before}**/*${split.after}`;
-	return pattern;
+	if (split === null) return [pattern];
+	const { after } = split;
+	const before = escapePath(split.before);
+	if (before.endsWith('/')) return [`${before}**/*${after}`];
+	const sameDirectory = `${before}*${after}`;
+	return before.includes('/') ? [sameDirectory, `${before}*/**/*${after}`] : [sameDirectory];
 };
 
 /**
@@ -566,7 +576,7 @@ const expandWildcardExport = async (
 	// it so nested modules aren't silently dropped. A `.ts`-mapped pattern also
 	// matches TSX/Svelte/JS/JSX/CSS sources, a `.mts` one `.mjs`
 	// (`tsExtensionVariants`).
-	const patterns = tsExtensionVariants(toRecursiveExportGlob(mappedPattern));
+	const patterns = toRecursiveExportGlobs(mappedPattern).flatMap(tsExtensionVariants);
 
 	// Blocked-key checking: reconstruct the specifier this entry would resolve
 	// a file under and ask the best-match checker. A path whose specifier can't
@@ -637,8 +647,7 @@ const createSpecifierForSourcePath = (
 
 const fileExists = async (path: string): Promise<boolean> => {
 	try {
-		await access(path);
-		return true;
+		return (await stat(path)).isFile();
 	} catch {
 		return false;
 	}

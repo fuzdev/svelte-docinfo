@@ -25,9 +25,9 @@ import { discoverFromExports } from './exports.ts';
  * How source files are found.
  *
  * - `'auto'`, the default: from package.json `exports`, or by glob when that finds none
- * - `'exports'`: from `exports` only. It throws when that finds none, and when there are several
- *   source paths with `projectRoot` as their source root, since a `dist` path can't be mapped back
- *   to one of several.
+ * - `'exports'`: from `exports` only. It throws when that finds none, when none of those can be
+ *   read, and when there are several source paths with `projectRoot` as their source root, since a
+ *   `dist` path can't be mapped back to one of several.
  * - `'glob'`: by glob only
  *
  * With `include`, `'auto'` goes straight to globs, and `'exports'` throws.
@@ -63,7 +63,7 @@ export interface DiscoverSourceFilesOptions {
 
 	/**
 	 * The build output's directory, which `exports` paths are mapped back from. It's relative to
-	 * `projectRoot`, with no `./` or trailing slash.
+	 * `projectRoot`, or absolute inside it.
 	 * @default `'dist'`
 	 */
 	distDir?: string;
@@ -161,13 +161,20 @@ export const discoverSourceFiles = async (
 			} else if (effectiveStrategy === 'exports') {
 				// Strict mode: no fallback. Throw with a message that names the
 				// failure mode so users can fix the package.json or relax the strictness.
+				const unreadable = exportsFiles !== null && exportsDiagnostics.length > 0;
 				const reason =
 					exportsFiles === null
 						? 'no `exports` field found in package.json'
-						: '`exports` field present but resolved to no source files';
+						: unreadable
+							? '`exports` field present but none of its source files could be read ' +
+								`(${exportsDiagnostics.map((d) => `${d.file}: ${d.message}`).join('; ')})`
+							: '`exports` field present but resolved to no source files';
 				throw new Error(
-					`discovery: 'exports' failed — ${reason}. ` +
-						`Use discovery: 'auto' (default) to fall back to glob, or fix the package.json exports mapping.`
+					`discovery: 'exports' failed — ${reason}.` +
+						// The mapping isn't at fault, and the glob of `'auto'` throws on an unreadable file it finds
+						(unreadable
+							? ''
+							: " Use discovery: 'auto' (default) to fall back to glob, or fix the package.json exports mapping.")
 				);
 			} else if (exportsFiles === null) {
 				log?.info('No package.json exports found, falling back to glob patterns');

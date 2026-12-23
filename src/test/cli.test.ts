@@ -11,7 +11,7 @@
  * - Log wiring (discovery/diagnostic messages on stderr)
  */
 
-import { test, assert, describe, beforeAll } from 'vitest';
+import { test, assert, describe, beforeAll, vi } from 'vitest';
 import { readFile, chmod } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -242,6 +242,36 @@ describe('runCli', { timeout: 15_000 }, () => {
 			stderr.some((e) => e.startsWith('error:')),
 			`CLI errors should appear on stderr as "error: <msg>" even when quiet, got: ${stderr.join('; ')}`
 		);
+	});
+
+	test('returns 2 on a project root that is missing or a file, below a tsconfig', async () => {
+		await withTestProject(SIMPLE_PROJECT, async (projectRoot) => {
+			for (const path of ['nope', 'src/lib/math.ts']) {
+				const { exitCode, stdout, stderr } = await runCliCapture([
+					'node',
+					'svelte-docinfo',
+					join(projectRoot, path)
+				]);
+				assert.strictEqual(exitCode, 2, path);
+				assert.deepStrictEqual(stdout, []);
+				assert.ok(
+					stderr.some((e) => e.startsWith('error:') && e.includes(join(projectRoot, path))),
+					stderr.join('; ')
+				);
+			}
+		});
+	});
+
+	test('--help says that --output is relative to the working directory', async () => {
+		const write = vi.spyOn(process.stdout, 'write').mockReturnValue(true);
+		let help: string;
+		try {
+			assert.strictEqual((await runCliCapture(['node', 'svelte-docinfo', '--help'])).exitCode, 0);
+			help = write.mock.calls.map(([chunk]) => String(chunk)).join('');
+		} finally {
+			write.mockRestore();
+		}
+		assert.match(help, /--output <file>\s+Output file, relative to the\s+working\s+directory/);
 	});
 
 	test('returns 2 on an unknown flag', async () => {

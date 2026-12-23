@@ -20,7 +20,7 @@
  */
 
 import { Command, CommanderError, type OptionValues } from 'commander';
-import { writeFile, readFile } from 'node:fs/promises';
+import { writeFile, readFile, stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import picomatch from 'picomatch';
 
@@ -83,8 +83,7 @@ export interface CliOptions {
 	discovery?: Discovery;
 	/**
 	 * `--dist-dir`: the build output's directory, which package.json `exports` paths are mapped
-	 * back from. It's relative to the project root, with no `./` or trailing slash. In another
-	 * form it matches nothing, and `'auto'` falls back to a glob. Without it, `dist`.
+	 * back from. It's relative to the project root, or absolute inside it. Without it, `dist`.
 	 */
 	distDir?: string;
 	/**
@@ -191,7 +190,11 @@ export const runCli = async (argv: Array<string> = process.argv): Promise<number
 				'node_modules and dot-directories below a source dir are always excluded regardless)',
 			collect
 		)
-		.option('-o, --output <file>', 'Output file (default: stdout; pass `-` for explicit stdout)')
+		.option(
+			'-o, --output <file>',
+			'Output file, relative to the working directory ' +
+				'(default: stdout; pass `-` for explicit stdout)'
+		)
 		.option('--no-resolve-dependencies', 'Disable dependency resolution')
 		.option(
 			'--discovery <mode>',
@@ -295,6 +298,11 @@ Examples:
 				};
 
 				const resolvedRoot = resolve(projectRoot);
+				// Without this, a tsconfig in a parent directory lets a mistyped path pass as an
+				// empty project.
+				if (!(await stat(resolvedRoot).catch(() => null))?.isDirectory()) {
+					throw new Error(`Project root is not a directory: "${resolvedRoot}"`);
+				}
 
 				// Stderr logger — `--quiet` only mutes info; warnings and errors always print
 				// so silent CI runs still surface actionable signal.

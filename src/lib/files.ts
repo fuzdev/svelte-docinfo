@@ -7,7 +7,7 @@
 
 import { readFile } from 'node:fs/promises';
 import { resolve, isAbsolute } from 'node:path';
-import { glob } from 'tinyglobby';
+import { escapePath, glob } from 'tinyglobby';
 
 import type { SourceFileInfo } from './source.ts';
 import { toPosixPath } from './paths.ts';
@@ -45,7 +45,7 @@ const SOURCE_FILE_EXTENSIONS = 'ts,mts,tsx,js,mjs,jsx,svelte,css,json';
 
 /**
  * The include patterns that find the files under some source paths, by the extensions that are
- * analyzed by default. `''` is the project root.
+ * analyzed by default. `''` is the project root. Glob characters in a path are escaped.
  *
  * @example
  * ```ts
@@ -58,7 +58,7 @@ const SOURCE_FILE_EXTENSIONS = 'ts,mts,tsx,js,mjs,jsx,svelte,css,json';
  */
 export const deriveIncludePatterns = (sourcePaths: ReadonlyArray<string>): Array<string> =>
 	sourcePaths.map((p) =>
-		p ? `${p}/**/*.{${SOURCE_FILE_EXTENSIONS}}` : `**/*.{${SOURCE_FILE_EXTENSIONS}}`
+		p ? `${escapePath(p)}/**/*.{${SOURCE_FILE_EXTENSIONS}}` : `**/*.{${SOURCE_FILE_EXTENSIONS}}`
 	);
 
 export interface GlobFilesOptions {

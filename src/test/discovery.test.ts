@@ -8,9 +8,15 @@
  */
 
 import { test, assert, describe } from 'vitest';
+import { chmod } from 'node:fs/promises';
+import { join } from 'node:path';
 
 import { discoverSourceFiles } from '#lib/discovery.ts';
-import { createSourceOptions } from '#lib/source-config.ts';
+import {
+	createSourceOptions,
+	createSourceOptionsWithInclude,
+	isSource
+} from '#lib/source-config.ts';
 
 import { withTestProject } from './test-helpers.ts';
 
@@ -165,6 +171,71 @@ describe('discoverSourceFiles', () => {
 
 				assert.strictEqual(files.length, 2);
 				assert.ok(files.every((f) => f.id.includes('/src/lib/')));
+			}
+		);
+	});
+
+	test('an escaped include finds files that are source, without their node_modules', async () => {
+		await withTestProject(
+			{
+				'src/routes/[slug]/a.ts': '',
+				'src/routes/[slug]/node_modules/b.ts': '',
+				'src/routes/s/c.ts': ''
+			},
+			async (projectRoot) => {
+				const include = ['src/routes/\\[slug\\]/**/*.ts'];
+				const sourceOptions = createSourceOptionsWithInclude(projectRoot, undefined, include);
+				const { files } = await discoverSourceFiles({ sourceOptions, include });
+				assert.deepStrictEqual(
+					files.map((f) => f.id),
+					[`${projectRoot}/src/routes/[slug]/a.ts`]
+				);
+				assert.ok(isSource(files[0]!.id, sourceOptions));
+			}
+		);
+	});
+
+	test('a source path with glob characters in its name is matched literally (glob mode)', async () => {
+		for (const sourcePath of ['src/routes/(app)', 'src/{x}']) {
+			await withTestProject(
+				{ [`${sourcePath}/a.ts`]: '', [`${sourcePath}/node_modules/b.ts`]: '' },
+				async (projectRoot) => {
+					const sourceOptions = createSourceOptions(projectRoot, { sourcePaths: [sourcePath] });
+					const { files } = await discoverSourceFiles({ sourceOptions, discovery: 'glob' });
+					assert.deepStrictEqual(
+						files.map((f) => f.id),
+						[`${projectRoot}/${sourcePath}/a.ts`]
+					);
+				}
+			);
+		}
+	});
+
+	test("'exports' says why when no file it found can be read", async () => {
+		await withTestProject(
+			{
+				'src/lib/index.ts': '',
+				'package.json': JSON.stringify({ exports: { '.': './dist/index.js' } })
+			},
+			async (projectRoot) => {
+				const file = join(projectRoot, 'src/lib/index.ts');
+				await chmod(file, 0o000);
+				let caught: Error | undefined;
+				try {
+					await discoverSourceFiles({
+						sourceOptions: createSourceOptions(projectRoot),
+						discovery: 'exports'
+					});
+				} catch (err) {
+					caught = err as Error;
+				} finally {
+					await chmod(file, 0o644);
+				}
+				assert.ok(caught, 'Expected discoverSourceFiles to throw');
+				assert.match(caught.message, /EACCES/);
+				assert.match(caught.message, /src\/lib\/index\.ts/);
+				assert.notMatch(caught.message, /resolved to no source files/);
+				assert.notMatch(caught.message, /fix the package\.json/);
 			}
 		);
 	});

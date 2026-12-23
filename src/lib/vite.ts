@@ -142,8 +142,7 @@ export interface VitePluginSvelteDocinfoOptions {
 	discovery?: Discovery;
 	/**
 	 * The build output's directory, which package.json `exports` paths are mapped back from. It's
-	 * relative to `projectRoot`, with no `./` or trailing slash. In another form it matches
-	 * nothing, and `'auto'` falls back to a glob. Discovery by glob doesn't use it.
+	 * relative to `projectRoot`, or absolute inside it. Discovery by glob doesn't use it.
 	 *
 	 * @default `'dist'`
 	 */

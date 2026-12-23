@@ -13,9 +13,10 @@
 
 import { resolve, relative } from 'node:path';
 import picomatch from 'picomatch';
+import { escapePath } from 'tinyglobby';
 
 import { type AnalyzerType, type SourceFileInfo, getDefaultAnalyzer } from './source.ts';
-import { toPosixPath } from './paths.ts';
+import { isAbsolutePosixPath, toPosixPath } from './paths.ts';
 import { compareStrings } from './postprocess.ts';
 import type { AnalysisLog } from './log.ts';
 
@@ -307,7 +308,8 @@ const toRootRelativePath = (
 ): string => {
 	const posix = toPosixPath(value);
 	const rel = toPosixPath(relative(projectRoot, resolve(projectRoot, posix)));
-	if (rel === '..' || rel.startsWith('../')) {
+	// On Windows, `relative` between two drives is the absolute path
+	if (rel === '..' || rel.startsWith('../') || isAbsolutePosixPath(rel)) {
 		const absoluteHint = posix.startsWith('/')
 			? ' Absolute paths are accepted when they resolve inside projectRoot; for a ' +
 				`project-root-relative path drop the leading slash ("${stripSlashes(posix)}").`
@@ -326,13 +328,19 @@ const toRootRelativePath = (
  * A pattern with no glob syntax is read as a file's path, so its base is the directory above, even
  * when it names a directory: `src` for both `src/foo.ts` and `src/other`.
  *
+ * The base is a path and not a pattern: `src/[slug]` for `src/\[slug\]/**\/*.ts`.
+ *
  * An absolute pattern would lose its leading slash and pass for a relative one. Make it relative
  * first with `normalizeIncludePatterns`.
  */
 export const includePatternBase = (pattern: string): string | null => {
-	const scanned = picomatch.scan(pattern);
+	// A backslash in a pattern is an escape, never a separator. `scan` takes an escaped `{` for the
+	// start of a brace, so hide it. Its `unescape` option misses some escapes in `\[a\]/\[b]`, so
+	// unescape the base here.
+	const hidden = pattern.replace(/\\(.)/g, (escaped, c) => (c === '{' ? '\0' : escaped));
+	const scanned = picomatch.scan(hidden);
 	if (scanned.negated) return null;
-	let base = stripSlashes(toPosixPath(scanned.base));
+	let base = stripSlashes(scanned.base).replace(/\\(.)/g, '$1').replaceAll('\0', '{');
 	if (!scanned.isGlob) {
 		base = base.includes('/') ? base.slice(0, base.lastIndexOf('/')) : '';
 	}
@@ -358,7 +366,8 @@ const normalizeGlobPattern = (pattern: string, projectRoot: string, label: strin
 	}
 	if (!ABSOLUTE_PATTERN_RE.test(rest)) return pattern;
 	if (rest.startsWith(projectRoot + '/')) {
-		return negation + rest.slice(projectRoot.length + 1);
+		// A doubled slash after the root would leave a pattern that is absolute again
+		return negation + rest.slice(projectRoot.length).replace(/^\/+/, '');
 	}
 	throw new Error(
 		`${label} "${pattern}" is absolute and escapes projectRoot "${projectRoot}". ` +
@@ -551,10 +560,10 @@ const BASELINE_EXCLUDE_GLOBS: ReadonlyArray<string> = ['**/node_modules/**', '**
 /**
  * Ignore globs for the files that are never source (see `hasBaselineExcludedSegment`), applied
  * below `base`, a directory relative to the project root. `''` is the root itself. A dot-directory
- * in `base` isn't ignored, so `.hidden/src` can be searched.
+ * in `base` isn't ignored, so `.hidden/src` can be searched. Glob characters in `base` are escaped.
  */
 export const baselineExcludesForBase = (base: string): Array<string> =>
-	BASELINE_EXCLUDE_GLOBS.map((g) => (base ? `${base}/${g}` : g));
+	BASELINE_EXCLUDE_GLOBS.map((g) => (base ? `${escapePath(base)}/${g}` : g));
 
 /**
  * Compiled `exclude` matchers by options object, since `isSource` runs for every file and import.
