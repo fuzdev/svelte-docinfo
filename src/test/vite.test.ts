@@ -78,14 +78,9 @@ describe('svelteDocinfo', () => {
 		assert.equal(plugin.name, 'vite-plugin-svelte-docinfo');
 	});
 
-	// Regression: in build mode (no dev server) the plugin must resolve
-	// dependencies through the session's TS-based default resolver, NOT Rollup's
-	// `this.resolve`. Routing analysis through `this.resolve` mutates the active
-	// build's module graph, so resolving a bare package specifier from the
-	// analyzed source drags the toolchain (vite/rollup/esbuild) into the client
-	// bundle and floods the log with "externalized for browser" warnings. The
-	// recording `this.resolve` mock below must never be called, and the `a → b`
-	// relative edge must still resolve via TS.
+	// In build mode the plugin resolves dependencies through the session's TS-based
+	// default resolver, never `this.resolve`: the mock below must not be called, and
+	// the `a → b` edge must still resolve.
 	test('build mode resolves deps via TS default, never calling this.resolve', async () => {
 		await withTempProject(
 			{

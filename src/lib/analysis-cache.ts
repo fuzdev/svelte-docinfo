@@ -1,12 +1,12 @@
 /**
  * Keeps an analysis's output on disk, for a later start of the Vite plugin to take while it still
- * holds. `vite.ts` says when it does.
+ * holds. The plugin's `cache` option (`vite.ts`) says which starts use it.
  *
  * An analysis is a function of its options, the code that runs it, the files discovery hands it,
- * and what the disk and the import resolver answer it. The first three are compared as hashes. The
- * answers are recorded as the analysis asks, failed lookups included, and asked again before the
- * output is used, so a file that appears where an import looked first counts as a change. Asking
- * them again takes a small part of the time that type checking does.
+ * and what the disk and the import resolver answer it. The first three are compared with the
+ * entry's. The answers are recorded as the analysis asks, failed lookups included, and asked again
+ * before the output is used, so a file that appears where an import looked first counts as a
+ * change. Asking them again takes a small part of the time that type checking does.
  *
  * @internal Not a stable API.
  *
@@ -40,13 +40,16 @@ interface Answers {
 	realpath: Record<string, string>;
 	/** Each directory's subdirectories, joined. */
 	getDirectories: Record<string, string>;
-	/** By the arguments as JSON, the files found, hashed. */
+	/** The files found, hashed, by the call's arguments as JSON. */
 	readDirectory: Record<string, string>;
 	/** By importing file, then by specifier. */
 	resolve: Record<string, Record<string, string | null>>;
 }
 
-/** An analysis's output, as the text the plugin serves. */
+/**
+ * An analysis's output, as the text the plugin serves. Each text has to be a single line, since an
+ * entry is read by line.
+ */
 export interface CachedOutput {
 	modulesJson: string;
 	diagnosticsJson: string;
@@ -55,8 +58,8 @@ export interface CachedOutput {
 /** Records what one analysis asks. */
 export interface AnswerRecorder {
 	/**
-	 * `ts.sys`, recording. Until `finish` it gives each question the answer it first gave, so the
-	 * analysis sees one state of the disk.
+	 * `ts.sys`, recording. Until `finish` a repeated question gets its first answer, except
+	 * `readDirectory`, which lists again.
 	 */
 	system: ts.System;
 	/** Wraps a resolver to record what it answers. */
@@ -225,10 +228,14 @@ export interface AnalysisCache {
 	 * The stored output, or `null` when there is none that still holds.
 	 *
 	 * @param inputs - identifies the files that discovery found, contents included
-	 * @param resolver - what answers the imports, when it isn't the session's default
+	 * @param resolver - what answers the imports, or `null` for the session's default. With `null`,
+	 *   an entry that recorded imports doesn't hold
 	 */
 	read: (inputs: string, resolver: ImportResolver | null) => Promise<CachedOutput | null>;
-	/** Stores an output, in place of the last one. */
+	/**
+	 * Stores an output, in place of the last one. Rejects when it can't be written, and the last one
+	 * stays.
+	 */
 	write: (inputs: string, answers: Answers, output: CachedOutput) => Promise<void>;
 }
 

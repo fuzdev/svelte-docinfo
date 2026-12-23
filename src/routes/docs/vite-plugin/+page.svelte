@@ -176,7 +176,7 @@ svelteDocinfo({
 			like a build or <code>vitest run</code>, takes it when everything the analysis read is
 			unchanged: the source files, every type they reach (packages included), the tsconfig, the
 			plugin's options, and where each import resolves. Any difference analyzes the whole project
-			again. <code>vite dev</code> always analyzes.
+			again. A <code>vite dev</code> that watches always analyzes.
 		</p>
 		<p>
 			Nothing is kept from an analysis that logged a warning, or with a function for
@@ -201,10 +201,10 @@ svelteDocinfo({
 			against discovery again.
 		</p>
 		<p>
-			Any change to the output reloads the page, even one that only shifts a declaration's source
-			line, instead of letting Svelte HMR update components in place. Importers build state from the
-			data (like a layout building a library from <code>modules</code>), so re-running the module
-			alone would leave them stale.
+			Once the browser has loaded the module, any change to the output reloads the page, even one
+			that only shifts a declaration's source line, instead of letting Svelte HMR update components
+			in place. Importers build state from the data (like a layout building a library from
+			<code>modules</code>), so re-running the module alone would leave them stale.
 		</p>
 	</TomeSection>
 </TomeContent>

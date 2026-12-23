@@ -384,7 +384,7 @@ export const widenSourcePathsForInclude = (
 
 /**
  * `createSourceOptions` for a project with `include` patterns: the directory each pattern starts
- * from joins `sourcePaths`, so that the files it finds are documented.
+ * from joins `sourcePaths`.
  *
  * This can change module paths, since a `sourceRoot` left out is derived from the wider list. With
  * an include of `src/other/**`, `src/lib/a.ts` becomes `lib/a.ts` instead of `a.ts`. A pattern with

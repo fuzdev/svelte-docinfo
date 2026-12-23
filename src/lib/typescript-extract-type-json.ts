@@ -2,11 +2,11 @@
  * Builds the `TypeJson` trees that go beside the flat type strings.
  *
  * `resolveTypeInfo` gives the tree for a type at a declaration, and `resolveWrittenTypeInfo` the
- * tree for a type node whose flat string is its own source text. `buildTypeJson` walks the
- * checker's type. Two things the checker loses are put back: a name it dropped
- * (`recoveredReference`), and the order a union was written in (`writtenUnionMemberTypes`). Where a
- * site has an annotation, the tree follows it instead of what the checker computes from it
- * (`followWrittenAnnotation`). What a tree means to its reader is on `TypeJson` in `types.ts`.
+ * tree for a type node as written. `buildTypeJson` walks the checker's type. Two things the checker
+ * loses are put back: a name it dropped (`recoveredReference`), and the order a union was written
+ * in (`writtenUnionMemberTypes`). Where a site has an annotation, the tree follows it instead of
+ * what the checker computes from it (`followWrittenAnnotation`). What a tree means to its reader is
+ * on `TypeJson` in `types.ts`.
  *
  * The flat strings have to read a type the way the trees do, so the rules that both need are here,
  * and the other extractors import them: `optionalWideningTarget`, `referenceSymbolName`,
@@ -146,10 +146,7 @@ const printType = (type: ts.Type, checker: ts.TypeChecker, strip = true): string
 		: printTypeText(type, checker, { checkerDefaults: true, strip });
 };
 
-/**
- * Checkers whose program sets `exactOptionalPropertyTypes`. `createExtractContext` registers them.
- * An unregistered checker prints with the `undefined` stripped.
- */
+/** The checkers marked by `registerExactOptionalChecker`. */
 const exactOptionalCheckers = new WeakSet<ts.TypeChecker>();
 
 /**
@@ -172,8 +169,8 @@ const DEFAULT_PRINT_CUT = 320;
  * `exactOptionalPropertyTypes`, where the author wrote it.
  *
  * The rest of the text has to match `typeToString`'s, so this mirrors it: the same flags, comments
- * removed, and the same cut (`DEFAULT_PRINT_CUT`). Neither the elision nor the cut reads
- * `noErrorTruncation`, as the checker's do.
+ * removed, and the same cut (`DEFAULT_PRINT_CUT`). The checker lifts its elision and its cut under
+ * `noErrorTruncation`, which isn't read here.
  *
  * @param options.checkerDefaults - use the flags `typeToString` has when given none
  * @param options.strip - `false` returns `typeToString`'s own text
@@ -357,8 +354,9 @@ const hasNullMember = (type: ts.Type): boolean =>
  *   `undefined` out of what it builds or prints. `getNonNullableType` would drop the `null` too.
  * - **One member besides `undefined`**: that member. `getNonNullableType` would make a bare type
  *   parameter (`c?: E`) `NonNullable<E>`.
- * - **Any other union**: `getNonNullableType`, which keeps the alias, and keeps a union of
- *   functions callable.
+ * - **Any other union**: `getNonNullableType`, which usually keeps the alias, and keeps a union of
+ *   functions callable. It makes a type parameter that allows `null` or `undefined`
+ *   `NonNullable<E>`.
  *
  * Under `exactOptionalPropertyTypes` the checker adds nothing to an optional property, so a site
  * that prints a property's type or builds its tree passes its flag through `optionalWidened`.
@@ -391,11 +389,12 @@ const declaredSymbolName = (symbol: ts.Symbol): string => {
 };
 
 /**
- * The name of the type's symbol (`declaredSymbolName`), or `undefined` when it has none or is
- * anonymous. TypeScript names the symbols of anonymous shapes with a leading `__` (`__type`,
- * `__object`, `__function`). Test for one with this and not `ObjectFlags.Anonymous`, which a mapped
- * type doesn't have.
+ * The name of the type's symbol (`declaredSymbolName`), or `undefined` when it has none or one that
+ * starts with `__`, as TypeScript names the symbols of anonymous shapes (`__type`, `__object`,
+ * `__function`). Test for an anonymous shape with this and not `ObjectFlags.Anonymous`, which a
+ * mapped type doesn't have.
  */
+// TODO a declared name that starts with `__` (`interface __Foo`) counts as anonymous too
 export const namedSymbolName = (type: ts.Type): string | undefined => {
 	const symbol: ts.Symbol | undefined = type.symbol;
 	return symbol?.name && !symbol.name.startsWith('__') ? declaredSymbolName(symbol) : undefined;
@@ -436,7 +435,8 @@ const isValueSideType = (type: ts.Type, checker: ts.TypeChecker): boolean => {
  * access or a conditional type does (`type Foo = Infer<typeof Foo>`). The checker then prints the
  * type's structure wherever `Foo` is used.
  *
- * - A type with a name of its own (`type A = B`) isn't lost, nor is a built-in or literal type.
+ * - A type with a name of its own (`type A = B`, `namedSymbolName`) isn't lost, nor is a built-in
+ *   or literal type.
  * - An alias that svelte2tsx generated doesn't count as a name (`linkableAliasSymbol`).
  * - A dropped alias over an array reads as not lost, because the array's symbol is named `Array`.
  *   So it never enters the alias registry, and no `alias_lost` reports it.
@@ -877,7 +877,7 @@ const recoveredReference = (
 };
 
 /**
- * The name of a generic instantiation (`Map` for `Map<string, B>`, `Snippet` for
+ * The name of a generic instantiation (`Map` for `Map<string, B>`, `Array` for `B[]`, `Snippet` for
  * `Snippet<[a: string]>`), or `undefined` for a type that has no name of its own or no type
  * arguments, such as a tuple or a non-generic interface.
  */
@@ -1202,13 +1202,13 @@ const buildUnion = (
 		memberTypes = memberTypes.filter((t) => !(t.flags & ts.TypeFlags.Undefined));
 	}
 
-	// Collapse the checker's boolean expansion (`true | false`) back to `boolean`,
-	// at the position of the first literal. Without this an optional `boolean`
-	// prop would surface as a `'true' | 'false'` literal union after the
-	// widening strip. A lone boolean literal stays a literal. Neither slot list
-	// keeps `boolean` whole (it isn't a named union, so even an `origin` lists
-	// `false` and `true` as separate entries); a written `boolean` places both
-	// literals together, so the collapse lands at its written position.
+	// Collapse the checker's boolean expansion (`true | false`) back to
+	// `boolean`, at the position of the first literal. Without this
+	// `boolean | null` would list both literals beside `null`. A lone boolean
+	// literal stays a literal. Neither slot list keeps `boolean` whole (it
+	// isn't a named union, so even an `origin` lists `false` and `true` as
+	// separate entries); a written `boolean` places both literals together, so
+	// the collapse lands at its written position.
 	const booleanLiterals = memberTypes.filter((t) => !!(t.flags & ts.TypeFlags.BooleanLiteral));
 	const collapseBoolean = booleanLiterals.length >= 2;
 
@@ -1423,15 +1423,12 @@ const buildTypeJson = (
 			: { kind: 'intersection', alias, members };
 	}
 
-	// after union/intersection so a union of callables keeps its members; a
-	// named generic instantiation falls through to the object branch's
-	// reference emission even when callable, so `Snippet<[...]>` keeps its type
-	// args (`refName` is checked first — flag/symbol reads plus resolved type
-	// arguments, while `getCallSignatures` instantiates the type's whole
-	// member table). Recovery consults before the terminal `function` node —
-	// anonymous callables are exactly the shapes that blow the text budget, and
-	// an aliased function type (`Handler`) declines via the nameless gate, so
-	// callability stays the classification for everything a checker can name
+	// after unions and intersections, so a union of callables keeps its members.
+	// A generic interface or class is a reference even when callable, so
+	// `Snippet<[...]>` keeps its type arguments. Any other callable is a
+	// `function`, unless recovery names it, which it does only where the checker
+	// has no name (`Handler` has one). `refName` is tested first because
+	// `getCallSignatures` costs more
 	const refName = referenceSymbolName(type, checker);
 	if (refName === undefined && type.getCallSignatures().length > 0) {
 		return (
@@ -1443,11 +1440,8 @@ const buildTypeJson = (
 	}
 
 	if (type.flags & ts.TypeFlags.Object) {
-		// aliased shapes reference by the alias name — the alias is the linkable
-		// identity, and its own declaration carries the structure (`type Foo =
-		// {...}` nested surfaces as `{kind: 'reference', name: 'Foo'}`)
-		// (a svelte2tsx-generated alias is no alias here — see `linkableAliasSymbol`
-		// — so its shape falls through to recovery and the structural branches)
+		// the alias is what a reader can link, and its own declaration has the
+		// structure
 		const aliasSymbol = linkableAliasSymbol(type);
 		if (aliasSymbol && aliasSymbol.name !== options.skipAliasName) {
 			const aliasArgs = withoutDefaultTypeArgs(
@@ -1465,12 +1459,9 @@ const buildTypeJson = (
 			return { kind: 'reference', name: aliasSymbol.name };
 		}
 
-		// one consult for every nameless object shape, tuples included — tuple
-		// references carry no symbol and recover at the cap, so consulting here
-		// keeps sub-cap tuples consistent with capped ones. Arrays and named
-		// instantiations decline via the nameless gate (`Array`/`ReadonlyArray`/
-		// the instantiation's own symbol), so their structural branches below
-		// still run
+		// before the tuple branch, since a tuple has no name. An array or a
+		// named instantiation has one, so it isn't recovered and reaches its
+		// branch below
 		const recovered = recoveredReference(type, recovery, depth);
 		if (recovered) return recovered;
 
@@ -1598,9 +1589,8 @@ const REDUNDANT_WITH_MEMBERS = new Set<TypeJson['kind']>(['object', 'function'])
 
 export interface ResolveTypeInfoOptions {
 	/**
-	 * The alias's own name, at a type alias's declaration. The tree is then of the alias's
-	 * definition: it doesn't follow `writtenNode`, and it isn't a reference to the alias, nor to
-	 * the one the alias registry has for the type.
+	 * The alias's own name, at a type alias's declaration. The tree then doesn't follow
+	 * `writtenNode`, and its root takes no name from the alias registry.
 	 */
 	ownAliasName?: string;
 	/**
@@ -1609,14 +1599,15 @@ export interface ResolveTypeInfoOptions {
 	 */
 	writtenNode?: ts.TypeNode;
 	/**
-	 * Emit the node whatever its shape, for a position that has to carry one:
-	 * a heritage entry, whose trees align by index with the text entries. With
-	 * `followWritten: false` only.
+	 * Emit the node whatever its shape, for a position that has to carry one, such as a heritage
+	 * entry, whose trees align by index with the text entries. A followed
+	 * annotation can still give `undefined`, so pass `followWritten: false` with a `writtenNode`.
 	 */
 	always?: boolean;
 	/**
 	 * Whether the tree follows `writtenNode` where it says something other than the checker's
-	 * reading (`followWrittenAnnotation`). With `false`, only names and order come from it.
+	 * reading (`followWrittenAnnotation`). With `false` the root doesn't, though union members and
+	 * tuple elements still do (`followWrittenMember`).
 	 * @default true
 	 */
 	followWritten?: boolean;
@@ -1670,18 +1661,14 @@ export const resolveTypeInfo = (
 		skipAliasName: ownAliasName
 	});
 	if (options?.always || hasTypeStructure(node) || recovery.followed) return node;
-	// a recovered bare reference at the root carries the name the flat string
-	// lost — re-derived with root semantics (depth 0, member-set eligibility
-	// matching the build) so this check can't disagree with the build above
+	// derived again as the build derived it at the root, so the two agree
 	if (
 		node.kind === 'reference' &&
 		recoveredReference(target, recovery, 0, dropUndefined) !== undefined
 	) {
 		return node;
 	}
-	// a reference whose type arguments were all its defaults (`withoutDefaultTypeArgs`)
-	// stands against a flat string printing them, so the bare name says less
-	// (an empty-tuple default, `Snippet<[]>`, aside: every `children` prop has one)
+	// `Snippet<[]>` aside, since every `children` prop has one
 	if (node.kind === 'reference' && !node.typeArgs && ownAliasName === undefined) {
 		const printed = printType(target, checker, false);
 		if (printed.startsWith(node.name + '<') && !printed.endsWith('<[]>')) return node;
@@ -1707,13 +1694,15 @@ export interface WrittenTypeContext {
 
 /**
  * The tree for a type node, for a field whose flat string is the node's source text: a generic's
- * constraint or default, a heritage entry, a braced `@throws` type.
+ * constraint or default, a heritage entry, a braced `@throws` type. It also finds the name of the
+ * function type that a callable property is written with, which its flat string expands.
  *
  * - **A reference** has the name and the type arguments written, each argument read this way too,
  *   and never the defaults the checker fills in. A name imported under another is given as
  *   exported. An alias of a union or intersection, written without arguments, is that union or
- *   intersection with its members. Where the checker read through a name that no reader could look
- *   up (`isLinkableEntity`), its reading stands.
+ *   intersection with its members where the checker names the type by that alias, and else a
+ *   reference. Where the checker read through a name that no reader could look up
+ *   (`isLinkableEntity`), its reading stands.
  * - **An array**, however it's spelled, has the element written.
  * - **A computed type** (`isOpaqueWrittenType`: `keyof A`, `typeof a`, `A['b']`) is
  *   `{kind: 'other'}` over its source text under `always`, and otherwise absent.
@@ -1913,9 +1902,11 @@ const WRITTEN_NAMED_FLAGS =
 	ts.SymbolFlags.TypeAlias | ts.SymbolFlags.Interface | ts.SymbolFlags.Class;
 
 /**
- * A computed type's source text. It's verbatim, except that a `typeof` of a name imported under
- * another has the name its module exports, as a written reference does (`specifierExportedName`).
+ * A computed type's source text. It's verbatim, except that a type that is itself a `typeof` of a
+ * name imported under another has the name its module exports, as a written reference does
+ * (`specifierExportedName`).
  */
+// TODO a `typeof` inside the type (`keyof typeof v`) keeps the local name
 const opaqueWrittenText = (node: ts.TypeNode, checker: ts.TypeChecker): string => {
 	const text = node.getText();
 	if (!ts.isTypeQueryNode(node)) return text;
@@ -2052,7 +2043,10 @@ const NOT_FOLLOWED: unique symbol = Symbol('not followed');
 const FLAT_NAME_MATCHER =
 	/^[\p{ID_Start}_$][\p{ID_Continue}$]*(?:\.[\p{ID_Start}_$][\p{ID_Continue}$]*)*$/u;
 
-/** Names JSDoc reads as other types than the ones they name. */
+/**
+ * Names that `followWrittenAnnotation` and `writtenLiteralNode` don't follow in JSDoc, which reads
+ * some as another type: `String` as `string`, `Object<string, V>` as an index signature.
+ */
 const JSDOC_REMAPPED_NAMES: ReadonlySet<string> = new Set([
 	'Object',
 	'String',
@@ -2086,12 +2080,12 @@ const isNamedReading = (node: TypeJson | undefined): boolean =>
  * - **An intersection over a union** (`A & {b: 1}`) is an `intersection` of the written members,
  *   where the checker makes a union of intersections.
  * - **An object or function type** is `writtenLiteralNode`'s where it has one, at the root too.
- * - **Any other type** isn't followed as a whole: a union's members and a tuple's elements each
- *   follow their own nodes (`followWrittenMember`).
+ * - **Any other type** isn't followed as a whole: a union's members and a tuple's elements follow
+ *   their own nodes (`followWrittenMember`).
  *
  * An annotation that doesn't have the site's own type isn't followed, such as the `Snippet<[…]>`
- * that a snippet's parameters are given. Neither is a `typeof` of a package's value, since the docs
- * don't have that value.
+ * that a snippet's parameters are given. Neither is a `typeof` of a name from a package or a
+ * `.d.ts` (`queriesExternalValue`), since the docs don't have that value.
  *
  * @param member - whether `node` is a union member or tuple element. It has no flat string of its
  * own, so a computed type that the checker prints as written keeps its node.
@@ -2156,8 +2150,8 @@ const followWrittenAnnotation = (
 	if (isWrittenReference(written) || writtenArrayElement(written)) {
 		const nameNode = isWrittenReference(written) ? writtenNameNode(written) : undefined;
 		if (nameNode && isSvelte2tsxInternal(nameNode.getText())) return NOT_FOLLOWED;
-		// JSDoc remaps these names (`{Object<K, V>}` is an index signature,
-		// `{String}` is `string`), so the written name isn't the type
+		// JSDoc reads some of these names as other types, so the written name may
+		// not be the type
 		if (
 			nameNode &&
 			(written.flags & ts.NodeFlags.JSDoc) !== 0 &&
@@ -2202,6 +2196,9 @@ const followWrittenAnnotation = (
 /**
  * The tree for a union member or tuple element from its written node, as `followWrittenAnnotation`
  * reads a site's (`keyof A | null` keeps `keyof A`), or `undefined` to keep the usual build.
+ *
+ * A computed type whose union the checker flattened into the one around it (`A['b'] | null`, where
+ * `A['b']` is `'x' | 'y'`) has no member of its own to follow.
  */
 const followWrittenMember = (
 	node: ts.TypeNode,
@@ -2210,9 +2207,6 @@ const followWrittenMember = (
 	recovery: NameRecovery,
 	optional: boolean
 ): TypeJson | undefined => {
-	// a recursive alias's members are its own written nodes again
-	// (`type R = string | Array<R>`), and a followed member starts its own
-	// depth count, so a node already being followed builds as usual instead
 	if (followingMembers.has(node)) return undefined;
 	followingMembers.add(node);
 	try {
@@ -2292,15 +2286,15 @@ const SPELLING_ONLY_NAMES: ReadonlySet<string> = new Set(['Array', 'ReadonlyArra
  * that the source has. A dropped alias is lost that way (`{ theme: Theme }` prints all of `Theme`),
  * and so is a computed type. `undefined` when no name is lost.
  *
- * The text is the source's, printed as the checker prints: on one line, without comments or the
- * `undefined` of optional positions (as in `printTypeText`). Names are as their modules export
- * them. A computed type that the checker names, or a generic that the alias registry names, has
- * that name, as in `followWrittenAnnotation`. `MAX_TERMINAL_TEXT` doesn't apply.
+ * The text is the source's, reprinted without comments or the `undefined` of optional positions
+ * (as in `printTypeText`). Names are as their modules export them. A computed type that the checker
+ * names, or a generic that the alias registry names, has that name, as in
+ * `followWrittenAnnotation`. `MAX_TERMINAL_TEXT` doesn't apply.
  *
  * `undefined` also when the text would have a name that a reader can't look up: a private type or
  * value that the checker prints another way, a name svelte2tsx generated, or a `typeof` in a Svelte
- * component's script, which may be svelte2tsx's. JSDoc-only syntax, or a name JSDoc remaps
- * (`{Object}`), makes it `undefined` too.
+ * component's script, which may be svelte2tsx's. JSDoc-only syntax, or in JSDoc a name in
+ * `JSDOC_REMAPPED_NAMES`, makes it `undefined` too.
  */
 const writtenLiteralNode = (
 	node: ts.TypeNode,
@@ -2529,6 +2523,7 @@ const writtenLiteralNode = (
 	result.dispose();
 	if (declined || !transformed) return undefined;
 	if (lost.length === 0) return undefined;
+	// TODO a tuple inside prints over several lines, where the checker prints one
 	const text = TEXT_PRINTER.printNode(
 		ts.EmitHint.Unspecified,
 		stripOptionalWidening(transformed, !exactOptionalCheckers.has(checker)),
@@ -2554,9 +2549,10 @@ const printsAsWritten = (type: ts.Type, written: ts.TypeNode, checker: ts.TypeCh
 };
 
 /**
- * Whether a written `typeof` queries a value declared outside the project (a
- * package or a `.d.ts`), whose name a reader can't look up in the docs.
+ * Whether a written `typeof` of a name (`typeof a.b`) queries a value declared outside the project
+ * (a package or a `.d.ts`), whose name a reader can't look up in the docs.
  */
+// TODO `typeof import('pkg').v` isn't caught, so it's followed
 const queriesExternalValue = (node: ts.TypeNode, checker: ts.TypeChecker): boolean => {
 	if (!ts.isTypeQueryNode(node)) return false;
 	// the leftmost name (`a` in `typeof a.b.c`) is the declaration queried into

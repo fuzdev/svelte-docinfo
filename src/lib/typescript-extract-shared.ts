@@ -447,9 +447,8 @@ export const extractSignatureParameters = (
 		if (tsdocParams && docName) {
 			for (const [key, value] of Object.entries(tsdocParams)) {
 				if (paramKeyRoot(key) === docName && key !== docName) {
-					// Null-prototype map: the sliced sub-path is source-derived and is
-					// emitted as `propertyDescriptions`; a `@param obj.__proto__` key on a
-					// plain object would pollute the prototype on write.
+					// Null-prototype map: the sub-path comes from source, and a plain object
+					// would lose a `__proto__` key.
 					const subPath = key.slice(docName.length).replace(/^\./, '');
 					(propertyDescriptions ??= Object.create(null))[subPath] = value;
 				}

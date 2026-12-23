@@ -398,8 +398,9 @@
 							<strong>Trigger:</strong> the source map svelte2tsx produced for a
 							<code>.svelte</code> file couldn't be parsed. <strong>Consequence:</strong> analysis
 							continues without position mapping: other diagnostics for the file omit
-							<code>line</code>/<code>column</code>, and declaration <code>sourceLine</code>s point
-							into the generated TypeScript. <strong>Ingest-time.</strong>
+							<code>line</code>/<code>column</code>, the <code>sourceLine</code>s of
+							<code>&lt;script module&gt;</code> exports point into the generated TypeScript, and
+							the component's is 1. <strong>Ingest-time.</strong>
 						</td>
 					</tr>
 					<tr>

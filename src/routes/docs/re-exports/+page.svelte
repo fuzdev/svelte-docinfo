@@ -71,8 +71,8 @@
 			When svelte2tsx fails to transform <code>Button.svelte</code>,
 			<Code lang="ts" inline content={`export {default as Button} from './Button.svelte'`} /> gives
 			a <code>partial</code> component. A
-			<Code lang="svelte" inline content={'<' + 'script module>'} /> name re-exported from it is a
-			variable with no type and no <code>aliasOf</code>.
+			<Code lang="svelte" inline content={'<' + 'script module>'} /> name re-exported from it is
+			usually a variable with no type and no <code>aliasOf</code>.
 		</p>
 	</TomeSection>
 

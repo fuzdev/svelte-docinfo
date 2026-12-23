@@ -480,8 +480,8 @@ const dedentHtmlComment = (rawContent: string): string => {
 };
 
 /**
- * The module comment that a component has in HTML: the first `<!-- … -->` with a line starting
- * `@module`, parsed as a script's is (`parseModuleComment`). One that holds nothing but the tag is
+ * The module comment that a component has in HTML: the first `<!-- … -->` that `hasModuleTag`
+ * accepts, parsed as a script's is (`parseModuleComment`). One that holds nothing but the tag is
  * passed over. `undefined` when none is left.
  */
 export const extractHtmlModuleComment = (svelteSource: string): TsdocParsedComment | undefined => {

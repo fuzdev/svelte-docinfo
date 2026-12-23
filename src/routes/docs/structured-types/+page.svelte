@@ -71,9 +71,9 @@
 			default isn't filled in. A computed type (<Code lang="ts" inline content="keyof A" />,
 			<Code lang="ts" inline content="typeof a" />, <Code lang="ts" inline content="A['b']" />) is
 			an <code>other</code> node over its source text, even as the whole type, since the flat string
-			prints what it computes to. A union's members and a tuple's elements follow their own written
-			types the same way (<Code lang="ts" inline content="keyof A | null" /> keeps
-			<code>keyof A</code>), and an object or function type whose checker printing loses a name the
+			prints what it computes to. A union's members and a tuple's elements usually follow their own
+			written types the same way (<Code lang="ts" inline content="keyof A | null" /> keeps
+			<code>keyof A</code>). An object or function type whose checker printing loses a name the
 			source wrote reads as the written type, even as the whole type:
 			<Code lang="ts" inline content={'theme?: { theme: Theme }'} /> is
 			<Code lang="ts" inline content={'{ theme: Theme; }'} /> where the flat string expands
@@ -83,8 +83,8 @@
 		</p>
 		<p>
 			A type alias's own declaration still documents its definition, a <code>typeof</code> over a
-			package's value keeps the checker's expansion, and a module-private alias's name gives way to
-			what it stands for, since nothing could link it.
+			name imported from a package keeps the checker's expansion, and a module-private alias's name
+			gives way to what it stands for, since nothing could link it.
 		</p>
 	</TomeSection>
 
@@ -112,7 +112,7 @@
 				(<Code lang="ts" inline content={'Snippet<[a: string]>'} />), and other callables are
 				<code>function</code> nodes. Object literal and function types are <code>object</code> and
 				<code>function</code> nodes carrying the checker's text, or, where that loses a name the
-				source wrote (an expanded lost alias), the written type printed on one line:
+				source wrote (an expanded lost alias), the written type:
 				<Code lang="ts" inline content={'{ theme: Theme; }'} />.
 			</li>
 			<li>

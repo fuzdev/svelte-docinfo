@@ -1408,8 +1408,8 @@ const warnAliasLost = (node: TypeAliasLike, name: string, ctx: ExtractContext): 
 };
 
 /**
- * The parsed module comment of a file: the first doc comment with a line that starts with
- * `@module`, at the top of the file or before a top-level statement. One after the last statement
+ * The parsed module comment of a file: the first doc comment that `hasModuleTag`
+ * accepts, at the top of the file or before a top-level statement. One after the last statement
  * isn't found.
  *
  * `toModuleDocFields` picks out the fields that `ModuleJson` has, and `warnModuleCommentTags` warns

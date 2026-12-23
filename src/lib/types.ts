@@ -1066,8 +1066,8 @@ const TypeDeclarationJsonEntries = {
 	/**
 	 * The type the alias stands for, as a tree of the checker's reading, so `keyof A` gives the
 	 * keys. `typeSignature` is usually only the alias's name, so this is where a union's members
-	 * are. The tree is then present whatever its shape, except for an object or function type,
-	 * which `members` describes. Where `typeSignature` prints the definition, it is absent as any
+	 * are. The tree is then present, except for an object or function type that isn't a
+	 * reference with type arguments, which `members` describes. Where `typeSignature` prints the definition, it is absent as any
 	 * other tree is (see `TypeJson`).
 	 */
 	typeInfo: s.optional(TypeJson),

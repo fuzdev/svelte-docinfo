@@ -31,7 +31,7 @@ test('normalizeResolveImport gives bare functions a fresh identity per call', ()
 	assert.notEqual(x.identity, y.identity);
 });
 
-test('normalizeResolveImport passes a token-paired resolver through unchanged', () => {
+test('normalizeResolveImport passes an `ImportResolver` through unchanged', () => {
 	const resolver: ImportResolver = { resolve: () => null, identity: 'stable' };
 	assert.equal(normalizeResolveImport(resolver), resolver);
 });

@@ -150,7 +150,7 @@ export interface AnalysisSession {
 	 * Add files, or replace their content. The session's other files stay. When the promise
 	 * resolves, `query` and `getProgram` see the change.
 	 *
-	 * A problem in a file doesn't throw. It is reported in `diagnostics`.
+	 * A component that doesn't parse doesn't throw. It is reported in `diagnostics`.
 	 *
 	 * @throws Error when a component is loaded and Svelte is older than 5
 	 */

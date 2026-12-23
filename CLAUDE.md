@@ -58,26 +58,27 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     root (the flat string can print the expansion; a `typeof` query's head as the name its
     module exports, `opaqueWrittenText`), and a written intersection the checker
     distributed over a union is an `intersection` of the written members. A written union's
-    members and a written tuple's elements each follow their own written node
-    (`followWrittenMember`; `keyof A | null` keeps `keyof A`), where that reads as
-    something other than the usual build (`followedOver`), and a followed member keeps a
-    tree its flat string would otherwise stand in for. A written union or tuple whose type
-    is written two ways at one site (`[keyof A | null, 'a' | null]` over one `'a' | null`)
-    orders but never follows (`WrittenUnionEntry.ambiguous`). An object or function type literal
+    members and a written tuple's elements usually follow their own written nodes
+    (`followWrittenMember`; `keyof A | null` keeps `keyof A`),
+    where that reads as something other than the usual build (`followedOver`), and a
+    followed member keeps a tree its flat string would otherwise stand in for. A written
+    union or tuple whose type is written two ways at one site
+    (`[keyof A | null, 'a' | null]` over one `'a' | null`) orders but never follows
+    (`WrittenUnionEntry.ambiguous`). An object or function type literal
     whose checker printing loses a name the source wrote (a lost alias, a computed type)
-    is terminal text printed from the written node (`writtenLiteralNode`: one line,
-    comments dropped, import renames resolved, a computed subtype the checker names by
-    that name), at the root too; one the checker prints with every written name keeps
-    the checker's text, or stays absent at the root. A name the
+    is terminal text printed from the written node (`writtenLiteralNode`: comments dropped,
+    import renames resolved, a computed subtype the checker names by that name), at the root
+    too; one the checker prints with every written name keeps the checker's text, or stays
+    absent at the root. A name the
     usual reading already carries wins: a registry hit over a written generic
     (`Infer<typeof S>` stays `SOutput`), a checker alias or flat-string name over computed
     text (`A['b']` stays `B`). Not followed: a type-alias declaration root (it documents
     its definition), an annotation that isn't the site's own type (a snippet parameter's),
-    JSDoc's remapped names (`{Object<K, V>}`, `{String}`), a `typeof` over a value from a
-    package or `.d.ts`, any `typeof` in a Svelte component's script (svelte2tsx writes
-    its own for legacy props), svelte2tsx's names, a module-private alias the checker reads
-    through (`type P = Box` reads as `Box`; a dropped one written without type arguments
-    is still recovered by name), and the members of an alias's right-hand side (they order
+    the names in `JSDOC_REMAPPED_NAMES` when written in JSDoc, a `typeof` over a name from a
+    package or `.d.ts`, any `typeof` in a Svelte component's script (svelte2tsx writes its
+    own for legacy props), svelte2tsx's names, a module-private alias the checker reads
+    through (`type P = Box` reads as `Box`; a dropped one written without type arguments is
+    still recovered by name), and the members of an alias's right-hand side (they order
     a union, but only a site's own annotation is followed). A tree the flat string already matches stays absent; a bare written reference whose flat
     string prints filled-in defaults keeps its node.
   - **Default type arguments** — a reference drops trailing type arguments identical to
@@ -107,7 +108,7 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
   entry contributes (`z.infer<typeof S>`, `Omit<Base, 'a'>`), projected as the alias path
   projects the same type; a named interface or class base keeps its members
   (`extractComputedHeritageMembers`). Literal member names are unquoted
-  (`memberNameText`), in brackets too (`['a']`); a property with any other computed name is
+  (`memberNameText`), in brackets too (`['a']`); an interface property with any other computed name is
   skipped, and a method keeps its source text.
   - **JS classes** read as the checker does: JSDoc modifiers (`extractModifiers`),
     `@implements`/`@extends {Base<T>}` heritage, and `this.x = …` assignments as `variable`
@@ -342,7 +343,7 @@ topic guides and references; `tomes.ts` orders them). Examples: `examples/vite/`
     `isSource(file) || session.has(file)`).
   - Only the files discovery selected are inputs. Other edits pass with the context role,
     and an `add` re-runs discovery, aiming at dev output that matches a cold build of the
-    same tree. Changed output reloads the page (no HMR boundary: the module is data).
+    same tree. Changed output reloads the page if the browser loaded the module (no HMR boundary: the module is data).
   - Types live in the root `virtual-svelte-docinfo.d.ts`; its header explains why.
   - `analysis-cache.ts` (`@internal`, not in the barrel) — the output kept on disk for a
     start that watches nothing. It holds by asking again everything the analysis asked
@@ -811,7 +812,7 @@ semantics and reports unresolvable stars instead of guessing. Lock-in tests:
   `#f00`) warns.
 - Silently dropped: indirect external re-exports, unresolvable specifiers, the type-only
   marker of `export type * from` and of a renamed value (`export type {c as d} from`).
-- A `<script module>` name re-exported from a component with no virtual documents as a
+- A `<script module>` name re-exported from a component with no virtual usually documents as a
   bare `kind: 'variable'`.
 - A virtual-less component re-exported through a non-relative specifier (a `paths` alias
   like `$lib/…`) still depends on the ambient `*.svelte` module: a bare `variable`, or an
