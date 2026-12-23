@@ -11,15 +11,7 @@
  * @module
  */
 
-/**
- * A path with every backslash turned into a forward slash.
- *
- * @example
- * ```ts
- * toPosixPath('C:\\proj\\src\\lib\\foo.ts') // => 'C:/proj/src/lib/foo.ts'
- * toPosixPath('/home/user/proj/foo.ts') // => '/home/user/proj/foo.ts'
- * ```
- */
+/** A path with every backslash turned into a forward slash. */
 export const toPosixPath = (p: string): string => (p.includes('\\') ? p.replace(/\\/g, '/') : p);
 
 /**
@@ -28,12 +20,6 @@ export const toPosixPath = (p: string): string => (p.includes('\\') ? p.replace(
  *
  * `QUOTED_ABSOLUTE_PATH_RE` in `analyze-core.ts` finds the same paths inside a text. Change the two
  * together.
- *
- * @example
- * ```ts
- * isAbsolutePosixPath('C:/proj/foo.ts') // => true
- * isAbsolutePosixPath('src/lib/foo.ts') // => false
- * ```
  */
 export const isAbsolutePosixPath = (p: string): boolean =>
 	p.startsWith('/') || /^[A-Za-z]:\//.test(p);

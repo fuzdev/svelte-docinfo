@@ -44,8 +44,9 @@ export const loadFile = async (path: string, projectRoot: string): Promise<Sourc
 const SOURCE_FILE_EXTENSIONS = 'ts,mts,tsx,js,mjs,jsx,svelte,css,json';
 
 /**
- * The include patterns that find the files under some source paths, by the extensions that are
- * analyzed by default. `''` is the project root. Glob characters in a path are escaped.
+ * Globs for the files under `sourcePaths` that have an extension analyzed by default. They don't
+ * find a dotfile, such as `.config.ts`. A source path of `''` is the project root. Glob characters
+ * in a path are escaped.
  *
  * @example
  * ```ts
@@ -66,7 +67,8 @@ export interface GlobFilesOptions {
 	projectRoot: string;
 	/**
 	 * Globs for the files to read. One that starts with `!` takes files away from the others. A bare
-	 * directory stands for the files below it, of any extension.
+	 * directory stands for the files below it, of any extension. Make an absolute pattern relative
+	 * first (`normalizeIncludePatterns`), or `node_modules` below it isn't skipped.
 	 */
 	include: ReadonlyArray<string>;
 	/**
@@ -134,8 +136,6 @@ export const globFiles = async (options: GlobFilesOptions): Promise<Array<Source
 	// the crawl's order varies run to run; sort so logs and diagnostics are stable
 	filePaths.sort(compareStrings);
 
-	// Bounded concurrency to keep FD pressure under the typical ulimit on
-	// large projects. See `concurrency.ts`.
 	return mapConcurrent(filePaths, MAX_FILE_CONCURRENCY, async (id) => {
 		const content = await readFile(id, 'utf-8');
 		return { id: toPosixPath(id), content };

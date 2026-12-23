@@ -60,7 +60,7 @@
 			<code>include</code> globs replace discovery (they collapse
 			<Code lang="ts" inline content="'auto'" /> to glob, and combining them with
 			<Code lang="ts" inline content="'exports'" /> throws). Each pattern's static base joins the
-			source paths, so the files it finds are documented; a pattern with no base
+			source paths, so files outside <code>src/lib</code> can be documented; a pattern with no base
 			(<code>**/*.ts</code>) makes the whole project source.
 		</p>
 	</TomeSection>
@@ -80,7 +80,8 @@
 		<p>
 			The CLI's <code>--exclude</code> always replaces the defaults. Beneath any
 			<code>exclude</code>, <code>node_modules</code> and dot-directories below a source path are
-			never source; <code>dist</code> and <code>build</code> are ordinary names.
+			never source, unless <code>sourcePaths</code> or an <code>include</code> pattern starts inside
+			one; <code>dist</code> and <code>build</code> are ordinary names.
 		</p>
 		<p>
 			<strong><code>src/lib/internal/</code></strong> holds modules that ship for public modules to

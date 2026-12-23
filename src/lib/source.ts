@@ -18,8 +18,10 @@ export type AnalyzerType = 'typescript' | 'svelte' | 'css' | 'json';
 
 /**
  * A file to analyze, with its content, wherever that comes from: the disk, a build tool, or an
- * editor's buffer. TypeScript and JS files it imports that aren't supplied are read from disk. So
- * are components, except by `analyze`: supply those, or their types are lost.
+ * editor's buffer. TypeScript and JS files it imports that aren't supplied are read from disk.
+ *
+ * `analyze` reads no components, and a session only those that
+ * `AnalysisSessionOptions.contextClosure` covers. Supply the others, or their types can be lost.
  */
 export interface SourceFileInfo {
 	/** The absolute path. Windows separators are accepted. */
@@ -32,12 +34,11 @@ export interface SourceFileInfo {
 	 *
 	 * A session takes the list as complete and doesn't check it against `content`. A path the file
 	 * doesn't import still becomes a dependency, and an import missing here is left out of the
-	 * output without a warning. If it's a component that isn't supplied, its types are lost too. So
-	 * include type-only imports, and files that `exclude` leaves out. Only documented files reach
-	 * the output's `dependencies`, so paths in `node_modules` do no harm.
+	 * output without a warning. If it's a component that isn't supplied, its types can be lost too.
+	 * So include type-only imports, and files that `exclude` leaves out. Only documented files
+	 * reach the output's `dependencies`, so paths in `node_modules` do no harm.
 	 *
-	 * A session treats the file as changed when the list differs from the last one, in order too. A
-	 * new array with the same paths in the same order counts as unchanged.
+	 * A session treats the file as changed when the list differs from the last one, in order too.
 	 */
 	dependencies?: ReadonlyArray<string>;
 }
@@ -59,14 +60,7 @@ export const getDefaultAnalyzer = (path: string): AnalyzerType | null => {
 	return null;
 };
 
-/**
- * A component's name: its file name without `.svelte`.
- *
- * @example
- * ```ts
- * getComponentName('components/Button.svelte') // => 'Button'
- * ```
- */
+/** A component's name: its file name without `.svelte`. */
 export const getComponentName = (modulePath: string): string =>
 	modulePath.replace(/^.*\//, '').replace(/\.svelte$/, '');
 
@@ -75,8 +69,7 @@ const JAVASCRIPT_EXTENSIONS = ['.js', '.mjs', '.jsx'];
 
 /**
  * Whether a path is TypeScript or JS: `.ts`, `.mts`, `.tsx`, `.js`, `.mjs`, or `.jsx`. Declaration
- * files (`.d.ts`, `.d.mts`) don't count, and neither do `.cjs` and `.cts`, since CommonJS exports
- * aren't read (see the `commonjs_unsupported` diagnostic).
+ * files (`.d.ts`, `.d.mts`) don't count, and neither do `.cjs` and `.cts`.
  */
 export const isTypescript = (path: string): boolean =>
 	JAVASCRIPT_EXTENSIONS.some((ext) => path.endsWith(ext)) ||

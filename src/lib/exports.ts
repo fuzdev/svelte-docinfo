@@ -2,8 +2,7 @@
  * Finds a package's source files from the `exports` of its package.json, by mapping each `dist`
  * path back to the source it was built from.
  *
- * `parsePackageExports` reads the field, `mapDistToSource` maps one path, and `discoverFromExports`
- * does the whole job, which `discoverSourceFiles` tries before globs.
+ * `discoverFromExports` does the whole job, and `discoverSourceFiles` tries it before globs.
  *
  * @module
  */
@@ -49,13 +48,13 @@ export interface ExportsDiscoveryOptions {
 	projectRoot: string;
 	/**
 	 * The build output's directory, relative to `projectRoot`, or absolute inside it.
-	 * @default `'dist'`
+	 * @default 'dist'
 	 */
 	distDir?: string;
 	/**
 	 * The directory that `distDir` is built from, relative to `projectRoot`, or absolute inside it.
 	 * `''` is `projectRoot` itself, where a `./*.js` entry finds only top-level files.
-	 * @default `'src/lib'`
+	 * @default 'src/lib'
 	 */
 	sourceDir?: string;
 	/**
@@ -90,7 +89,7 @@ export interface ParsedExports {
 	blocked: Array<string>;
 	/**
 	 * Whether package.json has `exports`: an object, an array, or a string that isn't empty. It's
-	 * `false` for a package.json that is missing or malformed.
+	 * `false` for a package.json that is missing or isn't valid JSON.
 	 */
 	hasExports: boolean;
 }
@@ -106,8 +105,8 @@ const CONDITION_PRIORITY = ['svelte', 'default', 'import', 'require'];
 // Parsing
 
 /**
- * Read the `exports` of a project's package.json. A missing or malformed package.json doesn't throw
- * (see `ParsedExports.hasExports`).
+ * Read the `exports` of a project's package.json. A file that is missing or isn't valid JSON
+ * doesn't throw (see `ParsedExports.hasExports`).
  *
  * @param projectRoot - the directory that has the package.json
  */
@@ -129,7 +128,6 @@ export const parsePackageExports = async (projectRoot: string): Promise<ParsedEx
 	const blocked: Array<string> = [];
 
 	for (const [specifier, value] of Object.entries(toSubpathExports(exportsField))) {
-		// Skip package.json self-reference
 		if (specifier === './package.json') continue;
 
 		// A literal null target is Node's explicit exclusion — record it so
@@ -338,8 +336,6 @@ export const mapDistToSource = (
 		return sourceBase;
 	}
 
-	// .js → .ts and .mjs → .mts (primary); the caller falls back through
-	// `SOURCE_EXTENSION_VARIANTS` (.tsx, .js, .jsx; .mjs) by existence
 	if (sourceBase.endsWith('.js')) {
 		return sourceBase.replace(/\.js$/, '.ts');
 	}
@@ -436,8 +432,6 @@ export const discoverFromExports = async (
 	const { discovered } = ctx;
 	if (discovered.size === 0) return { files: [], diagnostics: [] };
 
-	// Load file contents with bounded concurrency to keep FD pressure under
-	// the typical ulimit on large projects. See `concurrency.ts`.
 	const diagnostics: Array<Diagnostic> = [];
 	const absPaths = Array.from(discovered.keys()).sort(compareStrings);
 	const results = await mapConcurrent(
@@ -486,8 +480,6 @@ const resolveConcreteExport = async (
 	const absPath = toPosixPath(resolve(projectRoot, sourcePath));
 	if (discovered.has(absPath)) return;
 
-	// Check existence — the mapped path first, then its fallbacks in
-	// TypeScript's resolution order (`./x.js` → `x.ts`, `x.tsx`, `x.js`, `x.jsx`)
 	if (await fileExists(absPath)) {
 		discovered.set(absPath, sourcePath);
 		return;
@@ -572,16 +564,8 @@ const expandWildcardExport = async (
 	const mappedPattern = mapDistToSource(distPath, condition, mappingOptions);
 	if (!mappedPattern) return;
 
-	// The exports `*` crosses directory separators; a glob `*` does not — widen
-	// it so nested modules aren't silently dropped. A `.ts`-mapped pattern also
-	// matches TSX/Svelte/JS/JSX/CSS sources, a `.mts` one `.mjs`
-	// (`tsExtensionVariants`).
 	const patterns = toRecursiveExportGlobs(mappedPattern).flatMap(tsExtensionVariants);
 
-	// Blocked-key checking: reconstruct the specifier this entry would resolve
-	// a file under and ask the best-match checker. A path whose specifier can't
-	// be reconstructed (degenerate multi-`*` pattern, unmatched shape) fails
-	// open — the file stays discovered, matching the pre-blocking behavior.
 	const toSpecifier =
 		isBlockedSpecifier && createSpecifierForSourcePath(mappedPattern, entrySpecifier);
 	const isBlockedPath =
@@ -604,8 +588,6 @@ const expandWildcardExport = async (
 		// Posixify before keying, as every stored path is.
 		const absPath = toPosixPath(rawAbsPath);
 		if (discovered.has(absPath)) continue;
-		// Compute relative source path from absolute. Both sides are POSIX
-		// at this point, so the slice produces a forward-slash relative path.
 		const relPath = absPath.slice(projectRoot.length + 1);
 		if (isBlockedPath?.(relPath)) continue;
 		discovered.set(absPath, relPath);

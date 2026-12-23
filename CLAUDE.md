@@ -363,9 +363,9 @@ expose every module's full API.
 `analyzeCore` runs, in order:
 
 0. **Pre-passes** — a file the dispatch would skip (`findModuleSkip`, `module_skipped`)
-   leaves the emitted set with every edge naming it, so output never references a module
-   it lacks; then `buildAliasRegistry` over the emitted set, Svelte modules read through
-   their virtuals.
+   leaves the emitted set with every edge naming it, so no edge points at a skipped file;
+   then `buildAliasRegistry` over the emitted set, Svelte modules read through their
+   virtuals.
 1. **Module analysis** — dispatch by file type (TS, Svelte, CSS, JSON), collecting
    declarations and re-export facts; a Svelte file whose transform failed gets a `partial`
    placeholder.
@@ -395,8 +395,8 @@ expose every module's full API.
 
 - **Modes** — `'auto'` (default: `package.json` exports, falling back to globs),
   `'exports'` (strict: throws when exports is missing or resolves to no source files, or
-  when several `sourcePaths` share no common prefix), `'glob'`. `include` collapses
-  `'auto'` to glob; combining it with `'exports'` throws.
+  when several `sourcePaths` have the project root as their source root), `'glob'`.
+  `include` collapses `'auto'` to glob; combining it with `'exports'` throws.
 - **Extensions** — exports discovery maps a `dist` `.js` to `.ts`, then `.tsx`, `.js`,
   `.jsx` sources, and `.mjs` to `.mts`, then `.mjs` (`SOURCE_EXTENSION_VARIANTS`);
   `generateImport` inverts it. Globs take every `isTypescript` extension.
@@ -539,7 +539,7 @@ plugin, a future LSP); `analyze()`/`analyzeFromFiles()` wrap single-use sessions
   each batch the session ingests, transitively, the in-root analyzable targets it doesn't
   own. They emit nothing and add no edges but stay version-tracked, which keeps
   `internal/` edits live and is the only way an unsupplied Svelte dependency gets a virtual
-  (else its types are `any`). Each ingest call sets the role (`SetFileOptions.context`):
+  (else its types can be lost). Each ingest call sets the role (`SetFileOptions.context`):
   inputs by default, so supplying a context file promotes it.
 - **Deferred resolutions** — a specifier that resolved to nothing isn't final. Before it
   next uses a resolver after the owned set changes, the session calls the resolver's

@@ -26,8 +26,7 @@ import { discoverFromExports } from './exports.ts';
  *
  * - `'auto'`, the default: from package.json `exports`, or by glob when that finds none
  * - `'exports'`: from `exports` only. It throws when that finds none, when none of those can be
- *   read, and when there are several source paths with `projectRoot` as their source root, since a
- *   `dist` path can't be mapped back to one of several.
+ *   read, and when there are several source paths with `projectRoot` as their source root.
  * - `'glob'`: by glob only
  *
  * With `include`, `'auto'` goes straight to globs, and `'exports'` throws.
@@ -57,14 +56,14 @@ export interface DiscoverSourceFilesOptions {
 
 	/**
 	 * How to look for files (see `Discovery`).
-	 * @default `'auto'`
+	 * @default 'auto'
 	 */
 	discovery?: Discovery;
 
 	/**
 	 * The build output's directory, which `exports` paths are mapped back from. It's relative to
 	 * `projectRoot`, or absolute inside it.
-	 * @default `'dist'`
+	 * @default 'dist'
 	 */
 	distDir?: string;
 
@@ -81,7 +80,8 @@ export interface DiscoverSourceFilesResult {
 
 /**
  * Find and read a project's source files, without analyzing them. `sourceOptions.exclude` applies,
- * and below a source path, `node_modules` and dot-directories are skipped whatever it says.
+ * and so does the rule for `node_modules` and dot-directories, whatever `exclude` says
+ * (`hasBaselineExcludedSegment`).
  *
  * @throws Error when `include` has an absolute pattern outside `projectRoot`, when `'exports'`
  *   fails or is combined with `include` (see `Discovery`), or when a file found by glob can't be
@@ -102,9 +102,6 @@ export const discoverSourceFiles = async (
 	// and its anchored baseline ignores see projectRoot-relative patterns.
 	const include = options.include && normalizeIncludePatterns(options.include, projectRoot);
 
-	// Reject contradictory configurations early. `include` parameterizes glob,
-	// so combining it with strict `'exports'` is a user error rather than a
-	// silent override.
 	if (discovery === 'exports' && include) {
 		throw new Error(
 			"discovery: 'exports' is incompatible with `include` — `include` is a glob filter. " +
@@ -112,9 +109,7 @@ export const discoverSourceFiles = async (
 		);
 	}
 
-	// `include` collapses 'auto' to glob immediately — exports-discovery has
-	// no concept of include patterns, so honoring `include` under 'auto' would
-	// silently drop the user's filter on packages that have an `exports` field.
+	// Exports discovery takes no `include`, so `'auto'` would silently drop it
 	const effectiveStrategy: Discovery = discovery === 'auto' && include ? 'glob' : discovery;
 
 	let files: Array<SourceFileInfo> | null = null;
@@ -123,15 +118,8 @@ export const discoverSourceFiles = async (
 	if (effectiveStrategy === 'exports' || effectiveStrategy === 'auto') {
 		const sourceDir = getSourceRoot(sourceOptions);
 
-		// Exports discovery is single-`sourceDir`-only: it maps every dist path
-		// through one source-dir prefix. When `sourcePaths.length > 1` and the
-		// auto-derived (or explicit) `sourceRoot` is `''`, every dist entry
-		// would resolve to project-root-relative paths instead of the user's
-		// actual subdirs — exports discovery cannot represent the layout.
-		// Short-circuit instead of letting it silently produce zero files
-		// (under 'auto' that falls through harmlessly to glob, but under
-		// 'exports' it would throw the misleading generic "resolved to no
-		// source files" error).
+		// Not tried for several source paths with the project root as their source root, though `''`
+		// would map a `dist` that is built from the project root
 		if (sourceOptions.sourcePaths.length > 1 && sourceDir === '') {
 			if (effectiveStrategy === 'exports') {
 				throw new Error(
@@ -159,8 +147,6 @@ export const discoverSourceFiles = async (
 				files = exportsFiles;
 				log?.info(`Discovered ${files.length} source files from package.json exports`);
 			} else if (effectiveStrategy === 'exports') {
-				// Strict mode: no fallback. Throw with a message that names the
-				// failure mode so users can fix the package.json or relax the strictness.
 				const unreadable = exportsFiles !== null && exportsDiagnostics.length > 0;
 				const reason =
 					exportsFiles === null
@@ -186,10 +172,7 @@ export const discoverSourceFiles = async (
 		}
 	}
 
-	// Fall back to glob-based discovery (auto fallback or explicit glob mode).
-	// Derive include from `sourceOptions.sourcePaths` when none is supplied so
-	// custom `sourcePaths` (e.g. `['packages/foo']`) discover files instead of
-	// silently defaulting to `src/lib`.
+	// `'glob'`, or the fallback of `'auto'`
 	if (!files) {
 		files = await globFiles({
 			projectRoot,

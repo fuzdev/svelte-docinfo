@@ -53,7 +53,8 @@
 				</li>
 				<li>
 					<Code lang="ts" inline content="discovery: 'exports'" /> when <code>exports</code> is
-					missing or resolves to no files, or when the source paths share no common prefix
+					missing or resolves to no files, or when several source paths have the project root as
+					their source root
 				</li>
 				<li>a name collision under <Code lang="ts" inline content="onDuplicates: 'throw'" /></li>
 			</ul>

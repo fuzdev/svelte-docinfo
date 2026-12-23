@@ -90,8 +90,8 @@ const {modules, diagnostics} = await analyze({
 		<p>
 			Each <DeclarationLink name="SourceFileInfo" /> is an absolute <code>id</code> and its
 			<code>content</code>. Files outside the source paths (default <code>src/lib</code>) inform
-			types but emit no module. TS files you leave out are read from disk for their types, but a
-			component you leave out types as <code>any</code>, so pass every component the analyzed code
+			types but emit no module. TS files you leave out are read from disk for their types, but the
+			types of a component you leave out can be lost, so pass every component the analyzed code
 			imports. <TomeLink slug="build-tools" /> covers pre-resolved dependencies and custom import
 			resolution.
 		</p>

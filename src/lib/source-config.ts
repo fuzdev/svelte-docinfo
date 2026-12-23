@@ -3,7 +3,7 @@
  *
  * `ModuleSourceOptions` answers both, and `createSourceOptions` builds it. The options apply at two
  * stages: discovery uses them to choose what to read, and `isSource` to choose what the output
- * documents. Two filters hold at both: `exclude`, and a baseline that no option turns off
+ * documents. Two filters hold at both: `exclude`, and a baseline that `exclude` can't turn off
  * (`hasBaselineExcludedSegment`).
  *
  * @see `source.ts` for the checks that need no options, such as `isTypescript`
@@ -28,14 +28,6 @@ import type { AnalysisLog } from './log.ts';
  *
  * Every path and pattern is relative to `projectRoot`. An absolute one is accepted inside
  * `projectRoot` and refused outside it. That makes `'/src/lib'` an error: write `'src/lib'`.
- *
- * @example
- * ```ts
- * const options = createSourceOptions(process.cwd(), {
- *   sourcePaths: ['src/lib', 'src/routes'],
- *   sourceRoot: 'src',
- * });
- * ```
  */
 export interface ModuleSourceOptions {
 	/**
@@ -47,7 +39,7 @@ export interface ModuleSourceOptions {
 	 * The directories whose files are documented, relative to `projectRoot`. There must be at least
 	 * one, and each must be inside `projectRoot`. `'.'` is the whole project.
 	 *
-	 * @default `['src/lib']`
+	 * @default ['src/lib']
 	 */
 	sourcePaths: Array<string>;
 	/**
@@ -75,9 +67,10 @@ export interface ModuleSourceOptions {
 	 * package ships for its public ones to import. To add to the default instead of replacing it,
 	 * pass a function where an `ExcludeOption` is accepted.
 	 *
-	 * `node_modules` and dot-directories below a source path are never source, whatever this says.
+	 * `node_modules` and dot-directories have a rule of their own, which holds whatever this says
+	 * (`hasBaselineExcludedSegment`).
 	 *
-	 * @default `['**\/*.{test,spec}.{ts,mts,tsx,js,mjs,jsx}', '**\/internal/**']`
+	 * @default ['**\/*.{test,spec}.{ts,mts,tsx,js,mjs,jsx}', '**\/internal/**']
 	 */
 	exclude: Array<string>;
 	/**
@@ -100,7 +93,7 @@ export interface ModuleSourceOptions {
 	 * getAnalyzerType: (path) => (path.endsWith('.d.ts') ? 'typescript' : getDefaultAnalyzer(path))
 	 * ```
 	 *
-	 * @default `getDefaultAnalyzer`
+	 * @default getDefaultAnalyzer
 	 */
 	getAnalyzerType: (path: string) => AnalyzerType | null;
 }
@@ -201,26 +194,14 @@ const resolveExcludeOption = (exclude: ExcludeOption | undefined): Array<string>
  *   path
  */
 export const normalizeSourceOptions = (options: ModuleSourceOptions): ModuleSourceOptions => {
-	// Normalize projectRoot: resolve to absolute, posixify, strip trailing slash.
-	// Posixify after `resolve` because `path.resolve` returns native separators
-	// on Windows; everything internal compares against forward-slash form.
+	// After `resolve`, which returns native separators on Windows
 	let projectRoot = toPosixPath(resolve(options.projectRoot));
 	if (projectRoot.length > 1 && projectRoot.endsWith('/')) {
 		projectRoot = projectRoot.slice(0, -1);
 	}
 
-	// Normalize sourcePaths through resolve+relative: posixify (in case a
-	// Windows user supplies `'src\\lib'`), collapse `.`/`..` segments so the
-	// textual prefix checks in `isSource`/`extractPath` see canonical entries
-	// (`src/../lib` → `lib`, `.` → `''`), and accept absolute entries that
-	// resolve inside the project root by storing them root-relative (matching
-	// `loadFile`'s treatment of path inputs). An entry that resolves outside
-	// the project root throws: out-of-root modules are unrepresentable
-	// (`ModuleJson.path` is relative to `sourceRoot` and cannot name a file
-	// outside the root), so the config would be silently dead — discovery finds
-	// the files, ingest accepts them, and the query-time source gate drops every
-	// one with no trace beyond its info log. Include-pattern widening re-runs
-	// `createSourceOptions`, so an out-of-root include base fails here too.
+	// An entry outside the root has to throw. Its files would be found and ingested, and then
+	// dropped by `isSource` with only an info log.
 	const sourcePaths = options.sourcePaths.map((p) =>
 		toRootRelativePath(
 			p,
@@ -233,7 +214,6 @@ export const normalizeSourceOptions = (options: ModuleSourceOptions): ModuleSour
 		)
 	);
 
-	// Validate sourcePaths non-empty
 	if (sourcePaths.length === 0) {
 		throw new Error(
 			'ModuleSourceOptions.sourcePaths must have at least one entry. ' +
@@ -241,10 +221,6 @@ export const normalizeSourceOptions = (options: ModuleSourceOptions): ModuleSour
 		);
 	}
 
-	// Normalize sourceRoot the same way. `.` (the ergonomic CLI form) and `''`
-	// (the shell-quoting form) both resolve to the project-root sentinel `''`,
-	// which `extractPath` interprets as "strip projectRoot only" (module paths
-	// stay project-relative).
 	let sourceRoot =
 		options.sourceRoot === undefined
 			? undefined
@@ -256,15 +232,10 @@ export const normalizeSourceOptions = (options: ModuleSourceOptions): ModuleSour
 						'must stay inside the project root.'
 				);
 
-	// Auto-derive sourceRoot for multiple sourcePaths when not explicitly provided.
-	// Empty common prefix is a valid result — `extractPath` will produce
-	// project-relative module paths (e.g., `lib/foo.ts`, `routes/page.svelte`)
-	// instead of stripping a common directory prefix.
 	if (sourceRoot === undefined && sourcePaths.length > 1) {
 		sourceRoot = deriveCommonPrefix(sourcePaths);
 	}
 
-	// Validate sourceRoot prefix constraint (if sourceRoot is set — either explicit or auto-derived)
 	if (sourceRoot !== undefined && sourceRoot !== '') {
 		for (const sourcePath of sourcePaths) {
 			if (sourcePath !== sourceRoot && !sourcePath.startsWith(sourceRoot + '/')) {
@@ -276,12 +247,8 @@ export const normalizeSourceOptions = (options: ModuleSourceOptions): ModuleSour
 		}
 	}
 
-	// Normalize exclude globs the same way include patterns normalize at the
-	// discovery seams: an in-root absolute pattern relativizes (textual prefix
-	// strip — glob metacharacters aren't path segments), an out-of-root one
-	// throws. Keeps the stages agreeing: tinyglobby's glob `ignore` honors
-	// absolute excludes at discovery, while `isSource` and the concrete-export
-	// check match root-relative paths and would silently never exclude.
+	// The glob's `ignore` honors an absolute pattern, but `isSource` and the check of a single
+	// export match relative paths
 	const exclude = options.exclude.map((p) => normalizeGlobPattern(p, projectRoot, 'exclude glob'));
 
 	return { ...options, projectRoot, sourcePaths, sourceRoot, exclude };
@@ -397,6 +364,8 @@ export const normalizeIncludePatterns = (
  *
  * Returns `sourcePaths` itself when there is nothing to add. Otherwise the result still has to be
  * validated, and `sourceRoot` derived from it, as `createSourceOptionsWithInclude` does.
+ *
+ * @param include - relative patterns, as `normalizeIncludePatterns` returns them
  */
 export const widenSourcePathsForInclude = (
 	sourcePaths: ReadonlyArray<string>,
@@ -517,8 +486,6 @@ export const extractPath = (sourceId: string, options: ModuleSourceOptions): str
 	// the caller's path system uses. `options.projectRoot` is already POSIX.
 	const posixId = toPosixPath(sourceId);
 	const effectiveRoot = getSourceRoot(options);
-	// Build the full prefix: projectRoot + '/' + sourceRoot + '/'
-	// When sourceRoot is empty, prefix is just projectRoot + '/'
 	const prefix = effectiveRoot
 		? options.projectRoot + '/' + effectiveRoot + '/'
 		: options.projectRoot + '/';
@@ -531,8 +498,9 @@ export const extractPath = (sourceId: string, options: ModuleSourceOptions): str
 };
 
 /**
- * Whether a file is inside a `node_modules` or a dot-directory (`.svelte-kit`, `.git`), and so is
- * never source. A dotfile such as `.config.ts` is not, since only directories count.
+ * Whether a file is inside a `node_modules` or a dot-directory (`.svelte-kit`, `.git`), and so
+ * isn't source under the source path that `relPath` is relative to. `false` for a dotfile such as
+ * `.config.ts`, since only directories count.
  *
  * Pass the path relative to the source path, not to `projectRoot`. That is what lets a source path
  * that is itself in a dot-directory (`.hidden/src`) work.
@@ -558,9 +526,9 @@ export const hasBaselineExcludedSegment = (relPath: string): boolean => {
 const BASELINE_EXCLUDE_GLOBS: ReadonlyArray<string> = ['**/node_modules/**', '**/.*/**'];
 
 /**
- * Ignore globs for the files that are never source (see `hasBaselineExcludedSegment`), applied
- * below `base`, a directory relative to the project root. `''` is the root itself. A dot-directory
- * in `base` isn't ignored, so `.hidden/src` can be searched. Glob characters in `base` are escaped.
+ * The rule of `hasBaselineExcludedSegment` as ignore globs, applied below `base`, a directory
+ * relative to the project root. `''` is the root itself. A dot-directory in `base` isn't ignored,
+ * so `.hidden/src` can be searched. Glob characters in `base` are escaped.
  */
 export const baselineExcludesForBase = (base: string): Array<string> =>
 	BASELINE_EXCLUDE_GLOBS.map((g) => (base ? `${escapePath(base)}/${g}` : g));
@@ -612,10 +580,8 @@ export const isSource = (path: string, options: ModuleSourceOptions): boolean =>
 		const fullPrefix =
 			sourcePath === '' ? options.projectRoot + '/' : options.projectRoot + '/' + sourcePath + '/';
 		if (!posixPath.startsWith(fullPrefix)) return false;
-		// Always-on baseline, relative to the matched sourcePath: node_modules
-		// and dot-directory segments below it are never source. Per-sourcePath
-		// so a broader scope (a widened `''`) can't veto a specific opt-in
-		// (`.hidden/src`) — see `hasBaselineExcludedSegment`.
+		// Checked per source path, so that a broader one (a widened `''`) can't veto a more
+		// specific one, such as `.hidden/src`
 		return !hasBaselineExcludedSegment(posixPath.slice(fullPrefix.length));
 	});
 	if (!inSourceDir) return false;
@@ -645,7 +611,6 @@ export const extractDependencies = (
 	const dependencies: Array<string> = [];
 	const dependents: Array<string> = [];
 
-	// Extract dependencies (files this module imports) if provided
 	if (sourceFile.dependencies) {
 		for (const depId of sourceFile.dependencies) {
 			if (isSource(depId, options)) {
@@ -654,7 +619,6 @@ export const extractDependencies = (
 		}
 	}
 
-	// Extract dependents (files that import this module) if provided
 	if (sourceFile.dependents) {
 		for (const dependentId of sourceFile.dependents) {
 			if (isSource(dependentId, options)) {
@@ -663,7 +627,6 @@ export const extractDependencies = (
 		}
 	}
 
-	// Sort for deterministic output
 	dependencies.sort(compareStrings);
 	dependents.sort(compareStrings);
 

@@ -109,7 +109,8 @@ svelteDocinfo({
   // Exclude globs. An array replaces the default
   // ['**/*.{test,spec}.{ts,mts,tsx,js,mjs,jsx}', '**/internal/**']; a callback extends
   // it. Replaces sourceOptions.exclude when both are set. node_modules and
-  // dot-directories below a source path are never source.
+  // dot-directories below a source path are never source, unless sourcePaths or
+  // an include pattern starts inside one.
   exclude: (defaults) => [...defaults, '**/*.gen.ts'],
 
   // Discovery strategy: 'auto' | 'exports' | 'glob'. Default: 'auto'.
