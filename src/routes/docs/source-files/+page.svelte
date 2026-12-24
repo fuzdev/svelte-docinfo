@@ -24,7 +24,8 @@
 			(default <code>src/lib</code>) and match no <code>exclude</code> pattern. This page covers how
 			files are found and scoped; the options are the same across the
 			<TomeLink slug="vite-plugin">Vite plugin</TomeLink>, the <TomeLink slug="cli">CLI</TomeLink>
-			(as flags), and the <TomeLink slug="js-api">JS API</TomeLink>.
+			(as flags), and the <TomeLink slug="js-api">JS API</TomeLink>, except that the CLI has no flag
+			for <code>getAnalyzerType</code>, <code>compilerOptions</code>, or <code>rootFileNames</code>.
 		</p>
 	</section>
 
